@@ -1,0 +1,44 @@
+export const SETTINGS: [string, string][] = [
+  ['instrumentType', 'Instrument Type'],
+  ['region', 'Region'],
+  ['universe', 'Universe'],
+  ['language', 'Language'],
+  ['decay', 'Decay'],
+  ['delay', 'Delay'],
+  ['truncation', 'Truncation'],
+  ['neutralization', 'Neutralization'],
+  ['pasteurization', 'Pasteurization'],
+  ['nanHandling', 'NaN Handling'],
+  ['unitHandling', 'Unit Handling'],
+  ['maxTrade', 'Max Trade'],
+  ['maxPosition', 'Max Position'],
+]
+
+export function SettingsList({
+  settings,
+  labels,
+  superAlpha = false,
+}: {
+  settings: Record<string, unknown>
+  labels: Record<string, string>
+  superAlpha?: boolean
+}) {
+  const shown: [string, string][] = superAlpha
+    ? [...SETTINGS, ['componentActivation', 'Component Activation']]
+    : SETTINGS
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="text-body-compact font-medium text-ink">Simulation Settings</h3>
+      <dl className="flex flex-wrap gap-x-6 gap-y-3">
+        {shown.map(([key, title]) => (
+          <div key={key} className="flex flex-col gap-0.5">
+            <dt className="text-caption whitespace-nowrap text-ink-subtle">{title}</dt>
+            <dd className="num text-body whitespace-nowrap text-ink">
+              {labels[key] ?? String(settings[key] ?? '')}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  )
+}

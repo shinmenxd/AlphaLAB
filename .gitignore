@@ -1,0 +1,8 @@
+target/
+node_modules/
+.venv/
+*.log
+session.json
+llm_keys.json
+.DS_Store
+Thumbs.db
