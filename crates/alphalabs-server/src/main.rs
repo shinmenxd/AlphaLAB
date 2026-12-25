@@ -675,8 +675,8 @@ async fn api_llm_models_del(State(state): State<Arc<AppState>>) -> StatusCode {
 async fn api_llm_provider_models(Path(provider): Path<String>) -> Json<Value> {
     let models = match provider.as_str() {
         "gemini" => vec![
-            json!({ "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "requestsPerMinute": 15, "requestsPerDay": 1500, "resetTimezone": "America/Los_Angeles" }),
-            json!({ "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "requestsPerMinute": 5, "requestsPerDay": 100, "resetTimezone": "America/Los_Angeles" }),
+            json!({ "id": "gemini-flash-latest", "label": "Gemini Flash Latest", "requestsPerMinute": 15, "requestsPerDay": 1500, "resetTimezone": "America/Los_Angeles" }),
+            json!({ "id": "gemini-pro-latest", "label": "Gemini Pro Latest", "requestsPerMinute": 5, "requestsPerDay": 100, "resetTimezone": "America/Los_Angeles" }),
         ],
         "groq" => vec![
             json!({ "id": "llama-3.3-70b-versatile", "label": "Llama 3.3 70B", "requestsPerMinute": 30, "requestsPerDay": 1000, "resetTimezone": "UTC" }),
@@ -734,7 +734,7 @@ async fn api_chat(
 
     let reply_text = if let Some(key) = gemini_key {
         let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key={key}"
         );
         let payload = json!({
             "contents": [{
@@ -765,7 +765,7 @@ async fn api_chat(
         "catalogNote": null,
         "datasets": [],
         "dropped": [],
-        "model": "gemini-2.5-flash",
+        "model": "gemini-flash-latest",
         "picks": [],
         "reasoning": reasoning,
         "reply": reply_text,
