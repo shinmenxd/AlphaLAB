@@ -3,7 +3,9 @@ import {
   ArrowUpIcon,
   CheckIcon,
   CopyIcon,
+  MessageSquareIcon,
   PencilIcon,
+  PlusIcon,
   SparklesIcon,
   Trash2Icon,
   XIcon,
@@ -20,6 +22,13 @@ interface Message {
   text: string
 }
 
+interface ChatThread {
+  id: string
+  title: string
+  messages: Message[]
+  updatedAt: number
+}
+
 const MODELS = [
   { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
   { id: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite' },
@@ -34,34 +43,74 @@ const STARTERS = [
 ]
 
 const STORAGE_KEY = 'alpha-labs-chatbox-history-v1'
+const THREADS_KEY = 'alpha-labs-chatbox-threads-v1'
 const MODEL_KEY = 'alpha-labs-chatbox-model-v1'
 
-function loadLocalMessages(): Message[] {
+function loadLocalThreads(): ChatThread[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
+    const raw = localStorage.getItem(THREADS_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+    }
+    const legacy = localStorage.getItem(STORAGE_KEY)
+    if (legacy) {
+      const msgs = JSON.parse(legacy)
+      if (Array.isArray(msgs) && msgs.length > 0) {
+        return [
+          {
+            id: `chat-${Date.now()}`,
+            title: String(msgs[0]?.text ?? 'Saved Chat').slice(0, 36),
+            messages: msgs,
+            updatedAt: Date.now(),
+          },
+        ]
+      }
+    }
   } catch {
-    return []
+    // ignore
   }
+  return []
 }
 
 export function SandboxScreen() {
-  const [messages, setMessages] = useState<Message[]>(loadLocalMessages)
+  const [threads, setThreads] = useState<ChatThread[]>(loadLocalThreads)
+  const [activeId, setActiveId] = useState<string>(() => {
+    const initial = loadLocalThreads()
+    return initial[0]?.id ?? `chat-${Date.now()}`
+  })
   const [input, setInput] = useState('')
   const [model, setModel] = useState<string>(() => localStorage.getItem(MODEL_KEY) || MODELS[0].id)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const endRef = useRef<HTMLDivElement>(null)
 
+  const activeThread = threads.find((t) => t.id === activeId)
+  const messages = activeThread?.messages ?? []
+
+  const setMessages = (updater: Message[] | ((prev: Message[]) => Message[])) => {
+    setThreads((prev) => {
+      const existing = prev.find((t) => t.id === activeId)
+      const prevMsgs = existing?.messages ?? []
+      const nextMsgs = typeof updater === 'function' ? updater(prevMsgs) : updater
+      const title =
+        nextMsgs.find((m) => m.role === 'user')?.text.slice(0, 36) || existing?.title || 'New Chat'
+      if (existing) {
+        return prev.map((t) =>
+          t.id === activeId ? { ...t, title, messages: nextMsgs, updatedAt: Date.now() } : t,
+        )
+      }
+      return [{ id: activeId, title, messages: nextMsgs, updatedAt: Date.now() }, ...prev]
+    })
+  }
+
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(messages))
+      localStorage.setItem(THREADS_KEY, JSON.stringify(threads))
     } catch {
       // ignore storage quota errors
     }
-  }, [messages])
+  }, [threads])
 
   useEffect(() => {
     try {
@@ -72,14 +121,28 @@ export function SandboxScreen() {
   }, [model])
 
   useEffect(() => {
-    if (messages.length > 0) return
+    if (threads.length > 0) return
     http
       .get<Message[]>('/api/chat/threads')
       .then((rows) => {
-        if (Array.isArray(rows) && rows.length > 0) setMessages(rows)
+        if (Array.isArray(rows) && rows.length > 0) {
+          const id = `chat-${Date.now()}`
+          const title = rows.find((m) => m.role === 'user')?.text.slice(0, 36) || 'Saved Chat'
+          setThreads([{ id, title, messages: rows, updatedAt: Date.now() }])
+          setActiveId(id)
+        }
       })
       .catch(() => {})
   }, [])
+
+  const openNewChat = () => {
+    if (ask.isPending) return
+    const freshId = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    setActiveId(freshId)
+    setEditingId(null)
+    setEditDraft('')
+    setInput('')
+  }
 
   const ask = useMutation({
     mutationFn: (text: string) => http.post<{ reply: string }>('/api/chat', { text, model }),
@@ -138,24 +201,67 @@ export function SandboxScreen() {
               ))}
             </select>
           </div>
-          {messages.length > 0 && (
+          <div className="flex items-center gap-1.5">
             <Button
               size="sm"
-              variant="ghost"
-              onClick={() => {
-                setMessages([])
-                try {
-                  localStorage.removeItem(STORAGE_KEY)
-                } catch {}
-                void http.del('/api/chat/threads').catch(() => {})
-              }}
-              aria-label="Clear chat"
+              variant="secondary"
+              onClick={openNewChat}
+              disabled={ask.isPending}
+              aria-label="New chat"
             >
-              <Trash2Icon className="size-3.5" aria-hidden />
-              Clear
+              <PlusIcon className="size-3.5" aria-hidden />
+              New Chat
             </Button>
-          )}
+            {threads.length > 0 && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setThreads([])
+                  setActiveId(`chat-${Date.now()}`)
+                  try {
+                    localStorage.removeItem(THREADS_KEY)
+                    localStorage.removeItem(STORAGE_KEY)
+                  } catch {}
+                  void http.del('/api/chat/threads').catch(() => {})
+                }}
+                aria-label="Clear chat"
+              >
+                <Trash2Icon className="size-3.5" aria-hidden />
+                Clear
+              </Button>
+            )}
+          </div>
         </div>
+
+        {threads.some((t) => t.messages.length > 0) && (
+          <div className="flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5">
+            {threads
+              .filter((t) => t.messages.length > 0)
+              .map((t) => {
+                const isCurrent = t.id === activeId
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveId(t.id)
+                      setEditingId(null)
+                    }}
+                    className={cn(
+                      'flex max-w-[200px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-caption transition-colors',
+                      isCurrent
+                        ? 'border-hairline-strong bg-surface-2 text-ink'
+                        : 'border-hairline bg-surface-1 text-ink-subtle hover:border-hairline-strong hover:text-ink',
+                    )}
+                  >
+                    <MessageSquareIcon className="size-3 shrink-0" aria-hidden />
+                    <span className="truncate">{t.title}</span>
+                  </button>
+                )
+              })}
+          </div>
+        )}
 
         <Panel className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
           {messages.length === 0 ? (
