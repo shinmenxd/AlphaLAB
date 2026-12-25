@@ -4,11 +4,30 @@ Local quantitative research studio for WorldQuant BRAIN, built with a **Rust (Ax
 
 ## Features
 
-- **Dashboard & BRAIN Metrics:** Live account status, daily simulation quota tracking, quarterly/competition goals, BRAIN Genius & Performance metrics (Value Factor, Osmosis, Combined Alpha Score, Combined Power Pool Alpha, Community Points), Tie Breaker Criteria, and simulation/submission activity heatmaps.
-- **Alphas & Portfolio:** Syncs stored and submittable alphas directly from your WorldQuant BRAIN account with submission check details, cumulative PnL charts, and portfolio correlation/returns analysis.
-- **Data Explorer & Sync:** Browse datasets and equity data fields across regions, delays, and universes.
-- **Research Labs & Utilities:** Search Lab, Template Lab, Evolution Lab, LLM Power Pool Lab, LLM Remix Lab, Super Alpha Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas.
-- **Alpha Chatbox:** Interactive FastExpr assistant powered by Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`) with inline message editing and a local FastExpr fallback.
+### 1. Dashboard & BRAIN Genius Metrics
+Live account status, daily simulation quota tracking, quarterly/competition goals, BRAIN Genius & Performance metrics (Value Factor, Osmosis, Combined Alpha Score, Combined Power Pool Alpha, Community Points), Tie Breaker Criteria, and simulation/submission activity heatmaps.
+
+![Dashboard & BRAIN Genius Metrics](docs/screenshots/dashboard.png)
+
+### 2. Stored & Submittable Alphas
+Syncs stored and submittable alphas directly from your WorldQuant BRAIN account with submission check details, cumulative PnL charts, and portfolio correlation/returns analysis.
+
+![Stored Alphas](docs/screenshots/stored-alphas.png)
+
+![Submittable Alphas & Top Picks](docs/screenshots/submittable-alphas.png)
+
+### 3. Data Explorer & Sync
+Browse datasets and equity data fields across regions, delays, and universes.
+
+![Data Explorer](docs/screenshots/data-explorer.png)
+
+### 4. Alpha Chatbox
+Interactive FastExpr assistant with a collapsible Recents sidebar, multi-thread local history, inline message editing, and Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`) + local FastExpr fallback.
+
+![Alpha Chatbox](docs/screenshots/alpha-chatbox.png)
+
+### 5. Research Labs & Utilities
+Includes Search Lab, Template Lab, Evolution Lab, LLM Power Pool Lab, LLM Remix Lab, Super Alpha Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas.
 
 ## Project Structure
 
@@ -18,6 +37,7 @@ crates/
   alphalabs-server/   # Axum HTTP/WebSocket server, BRAIN API client, LLM proxy
 frontend/             # React + TypeScript + Vite + Tailwind CSS source
 web/                  # Compiled static frontend assets served by Axum
+docs/screenshots/     # Feature screenshots
 ```
 
 ## Running Locally
@@ -39,3 +59,4 @@ npm run build
 
 - **WorldQuant BRAIN:** Sign in from the UI (`Account -> Sign In`). Credentials and session state are stored locally in `%LOCALAPPDATA%\AlphaLAB\session.json`.
 - **Gemini API:** Add your API key under **LLM Integration -> Keys**. Keys are stored locally in `%LOCALAPPDATA%\AlphaLAB\llm_keys.json`.
+- **Chat History:** Saved locally in browser `localStorage` and `%LOCALAPPDATA%\AlphaLAB\chat_history.json`.
