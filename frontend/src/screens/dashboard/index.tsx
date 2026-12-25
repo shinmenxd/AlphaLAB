@@ -13,7 +13,6 @@ type QuarterStanding = components['schemas']['QuarterStanding']
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
 import { ErrorNotice, LINK, Page, Panel, Progress, Skeleton, TEXT_TONE, type Tone } from '@/ui/kit'
-import { AlphaSandbox } from './alpha-sandbox'
 import { GettingStarted } from './getting-started'
 import { GoalsAndTiers } from './goals-and-tiers'
 import { RunToday } from './run-today'
@@ -150,8 +149,6 @@ export function DashboardScreen() {
           }
         />
       </div>
-
-      <AlphaSandbox />
 
       <SignalsChart />
 

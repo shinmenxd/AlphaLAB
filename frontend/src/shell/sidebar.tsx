@@ -7,9 +7,9 @@ import {
   FolderOpenIcon,
   LifeBuoyIcon,
   LogOutIcon,
+  MessageSquareTextIcon,
   PanelLeftIcon,
   PowerIcon,
-  SendIcon,
   SettingsIcon,
   ShieldCheckIcon,
 } from 'lucide-react'
@@ -172,13 +172,13 @@ export function Sidebar({
           href={FEEDBACK_URL}
           target="_blank"
           rel="noopener noreferrer"
-          aria-label="Send Feedback"
-          title="Send Feedback"
+          aria-label="Give Feedback"
+          title="Give Feedback"
           className="flex h-10 shrink-0 items-center gap-3 rounded-pill px-3 text-ink-muted transition-all duration-200 hover:bg-surface-3 hover:text-ink"
         >
-          <SendIcon className="size-4 shrink-0" aria-hidden />
+          <MessageSquareTextIcon className="size-4 shrink-0" aria-hidden />
           <span className="truncate text-body-compact font-medium opacity-0 transition-opacity duration-200 group-hover/dock:opacity-100">
-            Send Feedback
+            Give Feedback
           </span>
         </a>
         <UpdateBadge collapsed />

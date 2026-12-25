@@ -212,6 +212,12 @@ const pyramids = createRoute({
   component: lazyRouteComponent(() => import('@/screens/pyramids'), 'PyramidsScreen'),
 })
 
+const sandbox = createRoute({
+  getParentRoute: () => root,
+  path: '/sandbox',
+  component: lazyRouteComponent(() => import('@/screens/sandbox'), 'SandboxScreen'),
+})
+
 const routeTree = root.addChildren([
   index,
   dashboard,
@@ -234,6 +240,7 @@ const routeTree = root.addChildren([
   alpha,
   ai.addChildren([aiIndex, aiTab, aiThread]),
   pyramids,
+  sandbox,
   sync,
 ])
 
