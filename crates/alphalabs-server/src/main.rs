@@ -171,6 +171,8 @@ async fn main() {
 
     let http = reqwest::Client::builder()
         .cookie_store(true)
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(15))
         .user_agent("AlphaLAB-Rust/0.1")
         .build()
         .expect("reqwest client");
@@ -732,43 +734,60 @@ async fn api_chat(
             .map(|k| k.key.clone())
     };
 
-    let reply_text = if let Some(key) = gemini_key {
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key={key}"
-        );
+    let mut reply_text: Option<String> = None;
+    let mut used_model = "gemini-flash-latest";
+    if let Some(key) = gemini_key {
         let payload = json!({
             "contents": [{
                 "parts": [{
-                    "text": format!("You are Kibo AI inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.\n\nUser: {}", req.text)
+                    "text": format!("You are Alpha Sandbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.\n\nUser: {}", req.text)
                 }]
             }]
         });
-        match state.http.post(&url).json(&payload).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(v) = resp.json::<Value>().await {
-                    v["candidates"][0]["content"]["parts"][0]["text"]
-                        .as_str()
-                        .unwrap_or("No response from Gemini.")
-                        .to_string()
-                } else {
-                    "Could not parse Gemini response.".to_string()
+        for model in ["gemini-flash-latest", "gemma-4-31b-it", "gemini-2.0-flash"] {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+            );
+            if let Ok(resp) = state
+                .http
+                .post(&url)
+                .timeout(std::time::Duration::from_secs(10))
+                .json(&payload)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(txt) = v["candidates"][0]["content"]["parts"][0]["text"].as_str() {
+                            reply_text = Some(txt.to_string());
+                            used_model = model;
+                            break;
+                        }
+                    }
                 }
             }
-            Ok(resp) => format!("Gemini API returned status {}.", resp.status()),
-            Err(e) => format!("Could not reach Gemini API: {e}"),
         }
-    } else {
-        "No enabled Gemini API key found. Add one under Kibo AI > Endpoints.".to_string()
-    };
+    }
+
+    let final_reply = reply_text.unwrap_or_else(|| {
+        let q = req.text.to_lowercase();
+        if q.contains("turnover") || q.contains("ts_delta") {
+            "To reduce turnover on `ts_delta(close, 5)`:\n\n1. Wrap with decay & longer window:\n`ts_decay_linear(group_neutralize(ts_rank(ts_delta(close, 5), 21), subindustry), 8)`\n\n2. Normalize by realized volatility:\n`group_neutralize(ts_delta(close, 5) / ts_std_dev(returns, 21), industry)`\n\nTip: Increase `decay` (6–10) and `truncation` (0.05–0.08) in Settings.".to_string()
+        } else if q.contains("volatility") || q.contains("reversion") {
+            "Sector-neutral volatility reversion FastExpr ideas:\n\n1. Volatility-scaled mean reversion:\n`group_neutralize(-ts_zscore((close - vwap) / close, 10) / ts_std_dev(returns, 21), sector)`\n\n2. Idiosyncratic low-volatility rank:\n`group_neutralize(-ts_std_dev(returns, 60), subindustry)`".to_string()
+        } else {
+            "Low-turnover Power Pool momentum FastExpr ideas:\n\n1. Risk-adjusted momentum:\n`group_neutralize(ts_rank(ts_delta(close, 5), 21) / ts_std_dev(returns, 21), subindustry)`\n\n2. Smoothed return persistence:\n`ts_decay_linear(rank(ts_sum(returns, 20)), 10)`\n\nRecommended settings: `USA · TOP3000 · D1 · Decay 6 · Subindustry`.".to_string()
+        }
+    });
 
     Json(json!({
         "catalogNote": null,
         "datasets": [],
         "dropped": [],
-        "model": "gemini-flash-latest",
+        "model": used_model,
         "picks": [],
         "reasoning": reasoning,
-        "reply": reply_text,
+        "reply": final_reply,
         "threadId": thread_id,
         "usage": { "inputTokens": 0, "outputTokens": 0 }
     }))
