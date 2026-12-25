@@ -80,7 +80,7 @@ export const NAV = [
   {
     to: '/sandbox',
     group: 'Research',
-    label: 'Alpha Sandbox',
+    label: 'Alpha Chatbox',
     icon: CompassIcon,
   },
   {

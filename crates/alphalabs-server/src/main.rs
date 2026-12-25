@@ -717,6 +717,7 @@ async fn api_chat_options() -> Json<Value> {
 #[derive(Deserialize)]
 struct ChatReq {
     text: String,
+    model: Option<String>,
     thread_id: Option<i64>,
     reasoning: Option<String>,
 }
@@ -735,33 +736,37 @@ async fn api_chat(
     };
 
     let mut reply_text: Option<String> = None;
-    let mut used_model = "gemini-flash-latest";
-    if let Some(key) = gemini_key {
-        let payload = json!({
-            "contents": [{
-                "parts": [{
-                    "text": format!("You are Alpha Sandbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.\n\nUser: {}", req.text)
+    let requested_model = req.model.unwrap_or_else(|| "gemini-flash-latest".into());
+    let mut used_model = "local-fastexpr".to_string();
+    if requested_model != "local-fastexpr" {
+        if let Some(key) = gemini_key {
+            let payload = json!({
+                "contents": [{
+                    "parts": [{
+                        "text": format!("You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.\n\nUser: {}", req.text)
+                    }]
                 }]
-            }]
-        });
-        for model in ["gemini-flash-latest", "gemma-4-31b-it", "gemini-2.0-flash"] {
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
-            );
-            if let Ok(resp) = state
-                .http
-                .post(&url)
-                .timeout(std::time::Duration::from_secs(10))
-                .json(&payload)
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if let Some(txt) = v["candidates"][0]["content"]["parts"][0]["text"].as_str() {
-                            reply_text = Some(txt.to_string());
-                            used_model = model;
-                            break;
+            });
+            let candidates = [requested_model.as_str(), "gemini-flash-latest", "gemma-4-31b-it", "gemini-2.0-flash"];
+            for model in candidates {
+                let url = format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+                );
+                if let Ok(resp) = state
+                    .http
+                    .post(&url)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(v) = resp.json::<Value>().await {
+                            if let Some(txt) = v["candidates"][0]["content"]["parts"][0]["text"].as_str() {
+                                reply_text = Some(txt.to_string());
+                                used_model = model.to_string();
+                                break;
+                            }
                         }
                     }
                 }
