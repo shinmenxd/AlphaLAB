@@ -1,15 +1,41 @@
 # AlphaLAB
 
-Pure-Rust quantitative research studio for WorldQuant BRAIN, powered by **Axum** (`crates/alphalabs-server`), **alphalabs-core**, and a **React + TypeScript + Vite + Tailwind CSS** frontend.
+Local quantitative research studio for WorldQuant BRAIN, built with a **Rust (Axum)** backend and a **React + TypeScript** frontend.
 
 ## Features
-- **Pure Matte Black UI & Slide-Out Pill Dock:** Floating pill navigation dock with smooth hover expansion and 13 original modules (`Overview`, `Compute Grid`, `Signal Fields`, `Alpha Studio`, `Quant Utilities`, `Run Queue`, `Signal Vault`, `Live Book`, `Arena`, `Category Map`, `Cloud Bridge`, `Kibo AI`).
-- **WorldQuant BRAIN Integration:** Live BRAIN authentication (`/api/auth/login`, `/api/auth/verify`, `/api/auth/logout`) with persistent local session storage and live competitions sync.
-- **Alpha Tiering & Live Book:** Automatic classification (`Power Pool`, `Regular`, `unsubmit`) with green/blue/red row highlighting and cumulative PnL + drawdown charts.
-- **Kibo AI:** Supports Google Gemini, Freemodel.in (1M free tokens), Ollama, LM Studio, and custom OpenAI-compatible endpoints, plus a live FastExpr Copilot.
+
+- **Dashboard & BRAIN Metrics:** Live account status, daily simulation quota tracking, quarterly/competition goals, BRAIN Genius & Performance metrics (Value Factor, Osmosis, Combined Alpha Score, Combined Power Pool Alpha, Community Points), Tie Breaker Criteria, and simulation/submission activity heatmaps.
+- **Alphas & Portfolio:** Syncs stored and submittable alphas directly from your WorldQuant BRAIN account with submission check details, cumulative PnL charts, and portfolio correlation/returns analysis.
+- **Data Explorer & Sync:** Browse datasets and equity data fields across regions, delays, and universes.
+- **Research Labs & Utilities:** Search Lab, Template Lab, Evolution Lab, LLM Power Pool Lab, LLM Remix Lab, Super Alpha Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas.
+- **Alpha Chatbox:** Interactive FastExpr assistant powered by Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`) with inline message editing and a local FastExpr fallback.
+
+## Project Structure
+
+```text
+crates/
+  alphalabs-core/     # Core domain types, FastExpr validation, alpha classification
+  alphalabs-server/   # Axum HTTP/WebSocket server, BRAIN API client, LLM proxy
+frontend/             # React + TypeScript + Vite + Tailwind CSS source
+web/                  # Compiled static frontend assets served by Axum
+```
 
 ## Running Locally
+
+### 1. Start the server
 ```bash
 cargo run --release -p alphalabs-server
 ```
 Then open `http://127.0.0.1:8080`.
+
+### 2. Build the frontend (optional, for UI development)
+```bash
+cd frontend
+npm install
+npm run build
+```
+
+## Configuration
+
+- **WorldQuant BRAIN:** Sign in from the UI (`Account -> Sign In`). Credentials and session state are stored locally in `%LOCALAPPDATA%\AlphaLAB\session.json`.
+- **Gemini API:** Add your API key under **LLM Integration -> Keys**. Keys are stored locally in `%LOCALAPPDATA%\AlphaLAB\llm_keys.json`.
