@@ -4,6 +4,7 @@ import {
   CheckIcon,
   CopyIcon,
   MessageSquareIcon,
+  PanelLeftIcon,
   PencilIcon,
   PlusIcon,
   SparklesIcon,
@@ -14,7 +15,7 @@ import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { http } from '@/api/http'
 import { cn } from '@/lib/cn'
-import { Button, Page, Panel } from '@/ui/kit'
+import { Button, Page } from '@/ui/kit'
 
 interface Message {
   id: number
@@ -83,6 +84,7 @@ export function SandboxScreen() {
   const [model, setModel] = useState<string>(() => localStorage.getItem(MODEL_KEY) || MODELS[0].id)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState('')
+  const [sidebarOpen, setSidebarOpen] = useState(true)
   const endRef = useRef<HTMLDivElement>(null)
 
   const activeThread = threads.find((t) => t.id === activeId)
@@ -181,41 +183,88 @@ export function SandboxScreen() {
     ask.mutate(trimmed)
   }
 
+  const savedThreads = threads.filter((t) => t.messages.length > 0)
+
+  const deleteThread = (id: string) => {
+    setThreads((prev) => prev.filter((t) => t.id !== id))
+    if (activeId === id) {
+      setActiveId(`chat-${Date.now()}`)
+      setEditingId(null)
+    }
+  }
+
   return (
-    <Page className="flex h-[calc(100svh-4rem)] flex-col">
-      <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-1">
-          <div className="flex items-center gap-2.5">
-            <SparklesIcon className="size-4 text-primary" aria-hidden />
-            <h1 className="text-body font-semibold text-ink">Alpha Chatbox</h1>
-            <select
-              aria-label="Select AI Model"
-              value={model}
-              onChange={(e) => setModel(e.target.value)}
-              className="rounded-lg border border-hairline bg-surface-2 px-2.5 py-1 text-caption text-ink-muted outline-none transition-colors hover:border-hairline-strong hover:text-ink"
-            >
-              {MODELS.map((m) => (
-                <option key={m.id} value={m.id} className="bg-surface-2 text-ink">
-                  {m.label}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="flex items-center gap-1.5">
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={openNewChat}
-              disabled={ask.isPending}
-              aria-label="New chat"
-            >
-              <PlusIcon className="size-3.5" aria-hidden />
-              New Chat
-            </Button>
-            {threads.length > 0 && (
-              <Button
-                size="sm"
-                variant="ghost"
+    <Page className="flex h-[calc(100svh-4rem)] flex-col overflow-hidden">
+      <div className="flex min-h-0 flex-1 gap-3">
+        {sidebarOpen && (
+          <aside className="hidden w-64 shrink-0 flex-col rounded-2xl border border-hairline bg-surface-1 p-3 md:flex">
+            <div className="mb-3 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={openNewChat}
+                disabled={ask.isPending}
+                className="flex flex-1 items-center gap-2 rounded-xl border border-hairline bg-surface-2 px-3 py-2 text-caption font-medium text-ink transition-colors hover:border-hairline-strong hover:bg-surface-3 disabled:opacity-50"
+              >
+                <PlusIcon className="size-3.5" aria-hidden />
+                New chat
+              </button>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                aria-label="Hide chat sidebar"
+                className="flex size-8 items-center justify-center rounded-xl text-ink-subtle transition-colors hover:bg-surface-2 hover:text-ink"
+              >
+                <PanelLeftIcon className="size-4" aria-hidden />
+              </button>
+            </div>
+
+            <div className="mb-1.5 px-2 text-[11px] font-medium tracking-wider text-ink-subtle uppercase">
+              Recents
+            </div>
+            <div className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto">
+              {savedThreads.length === 0 ? (
+                <p className="px-2 py-4 text-caption text-ink-subtle">No saved chats yet.</p>
+              ) : (
+                savedThreads.map((t) => {
+                  const isCurrent = t.id === activeId
+                  return (
+                    <div
+                      key={t.id}
+                      className={cn(
+                        'group flex items-center gap-1 rounded-xl px-2.5 py-2 text-caption transition-colors',
+                        isCurrent
+                          ? 'bg-surface-2 text-ink font-medium'
+                          : 'text-ink-muted hover:bg-surface-2/60 hover:text-ink',
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveId(t.id)
+                          setEditingId(null)
+                        }}
+                        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                      >
+                        <MessageSquareIcon className="size-3.5 shrink-0 text-ink-subtle" aria-hidden />
+                        <span className="truncate">{t.title}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Delete chat"
+                        onClick={() => deleteThread(t.id)}
+                        className="opacity-0 transition-opacity group-hover:opacity-100 text-ink-subtle hover:text-ink"
+                      >
+                        <Trash2Icon className="size-3.5" aria-hidden />
+                      </button>
+                    </div>
+                  )
+                })
+              )}
+            </div>
+
+            {savedThreads.length > 0 && (
+              <button
+                type="button"
                 onClick={() => {
                   setThreads([])
                   setActiveId(`chat-${Date.now()}`)
@@ -225,182 +274,217 @@ export function SandboxScreen() {
                   } catch {}
                   void http.del('/api/chat/threads').catch(() => {})
                 }}
-                aria-label="Clear chat"
+                className="mt-2 flex items-center justify-center gap-1.5 rounded-xl border border-hairline px-3 py-1.5 text-caption text-ink-subtle transition-colors hover:border-hairline-strong hover:text-ink"
               >
                 <Trash2Icon className="size-3.5" aria-hidden />
-                Clear
-              </Button>
+                Clear history
+              </button>
             )}
-          </div>
-        </div>
-
-        {threads.some((t) => t.messages.length > 0) && (
-          <div className="flex items-center gap-1.5 overflow-x-auto px-1 pb-0.5">
-            {threads
-              .filter((t) => t.messages.length > 0)
-              .map((t) => {
-                const isCurrent = t.id === activeId
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveId(t.id)
-                      setEditingId(null)
-                    }}
-                    className={cn(
-                      'flex max-w-[200px] shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-caption transition-colors',
-                      isCurrent
-                        ? 'border-hairline-strong bg-surface-2 text-ink'
-                        : 'border-hairline bg-surface-1 text-ink-subtle hover:border-hairline-strong hover:text-ink',
-                    )}
-                  >
-                    <MessageSquareIcon className="size-3 shrink-0" aria-hidden />
-                    <span className="truncate">{t.title}</span>
-                  </button>
-                )
-              })}
-          </div>
+          </aside>
         )}
 
-        <Panel className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
-          {messages.length === 0 ? (
-            <div className="m-auto flex max-w-lg flex-col items-center gap-4 text-center">
-              <span className="flex size-10 items-center justify-center rounded-pill border border-hairline bg-surface-2 text-primary">
-                <SparklesIcon className="size-5" aria-hidden />
-              </span>
-              <div>
-                <h2 className="text-title font-semibold text-ink">What alpha should we build?</h2>
-                <p className="mt-1 text-caption text-ink-subtle">
-                  Ask for FastExpr ideas, factor combinations, or turnover/Sharpe improvements.
-                </p>
-              </div>
-              <div className="flex flex-wrap justify-center gap-2">
-                {STARTERS.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    onClick={() => send(s)}
-                    className="rounded-lg border border-hairline bg-surface-2 px-3 py-2 text-left text-caption text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : (
-            messages.map((m) => (
-              <div
-                key={m.id}
-                className={cn(
-                  'group flex flex-col gap-1.5',
-                  m.role === 'user' ? 'items-end' : 'items-start',
-                )}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="flex items-center justify-between gap-2 px-2 pb-2">
+            <div className="flex items-center gap-2">
+              {!sidebarOpen && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarOpen(true)}
+                  aria-label="Show chat sidebar"
+                  className="flex size-8 items-center justify-center rounded-xl text-ink-subtle transition-colors hover:bg-surface-2 hover:text-ink"
+                >
+                  <PanelLeftIcon className="size-4" aria-hidden />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openNewChat}
+                disabled={ask.isPending}
+                aria-label="New chat"
+                className="flex items-center gap-1.5 rounded-xl border border-hairline bg-surface-2 px-2.5 py-1 text-caption text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink md:hidden"
               >
-                {m.role === 'user' && editingId === m.id ? (
-                  <div className="flex w-full max-w-[85%] flex-col gap-2 rounded-lg border border-hairline-strong bg-surface-2 p-2.5">
-                    <textarea
-                      rows={2}
-                      value={editDraft}
-                      onChange={(e) => setEditDraft(e.target.value)}
-                      className="w-full resize-none bg-transparent text-body-compact text-ink outline-none"
-                    />
-                    <div className="flex justify-end gap-1.5">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => {
-                          setEditingId(null)
-                          setEditDraft('')
-                        }}
-                      >
-                        <XIcon className="size-3.5" aria-hidden />
-                        Cancel
-                      </Button>
-                      <Button size="sm" variant="primary" onClick={() => saveEdit(m.id)}>
-                        <CheckIcon className="size-3.5" aria-hidden />
-                        Save &amp; Send
-                      </Button>
-                    </div>
+                <PlusIcon className="size-3.5" aria-hidden />
+                New chat
+              </button>
+              <select
+                aria-label="Select AI Model"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
+                className="rounded-xl border border-hairline bg-surface-1 px-3 py-1.5 text-caption font-medium text-ink outline-none transition-colors hover:border-hairline-strong"
+              >
+                {MODELS.map((m) => (
+                  <option key={m.id} value={m.id} className="bg-surface-2 text-ink">
+                    {m.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span className="hidden text-caption text-ink-subtle sm:inline">Alpha Chatbox</span>
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 py-4">
+            <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-6">
+              {messages.length === 0 ? (
+                <div className="m-auto flex max-w-xl flex-col items-center gap-5 text-center">
+                  <div className="flex size-11 items-center justify-center rounded-2xl border border-hairline bg-surface-2 text-primary">
+                    <SparklesIcon className="size-5" aria-hidden />
                   </div>
-                ) : (
+                  <div>
+                    <h1 className="text-xl font-semibold tracking-tight text-ink">
+                      What alpha should we build?
+                    </h1>
+                    <p className="mt-1.5 text-caption text-ink-subtle">
+                      Ask for FastExpr ideas, factor combinations, or turnover and Sharpe improvements.
+                    </p>
+                  </div>
+                  <div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-3">
+                    {STARTERS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => send(s)}
+                        className="rounded-2xl border border-hairline bg-surface-1 p-3 text-left text-caption text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-2 hover:text-ink"
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                messages.map((m) => (
                   <div
+                    key={m.id}
                     className={cn(
-                      'max-w-[85%] rounded-lg px-3.5 py-2.5 text-body-compact whitespace-pre-wrap',
-                      m.role === 'user'
-                        ? 'bg-surface-3 text-ink'
-                        : 'border border-hairline bg-surface-2/60 text-ink',
+                      'group flex flex-col gap-1.5',
+                      m.role === 'user' ? 'items-end' : 'items-start',
                     )}
                   >
-                    {m.text}
+                    {m.role === 'user' && editingId === m.id ? (
+                      <div className="flex w-full max-w-[80%] flex-col gap-2 rounded-2xl border border-hairline-strong bg-surface-2 p-3">
+                        <textarea
+                          rows={2}
+                          value={editDraft}
+                          onChange={(e) => setEditDraft(e.target.value)}
+                          className="w-full resize-none bg-transparent text-body-compact text-ink outline-none"
+                        />
+                        <div className="flex justify-end gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => {
+                              setEditingId(null)
+                              setEditDraft('')
+                            }}
+                          >
+                            <XIcon className="size-3.5" aria-hidden />
+                            Cancel
+                          </Button>
+                          <Button size="sm" variant="primary" onClick={() => saveEdit(m.id)}>
+                            <CheckIcon className="size-3.5" aria-hidden />
+                            Save &amp; Send
+                          </Button>
+                        </div>
+                      </div>
+                    ) : m.role === 'user' ? (
+                      <div className="max-w-[80%] rounded-2xl border border-hairline bg-surface-2 px-4 py-2.5 text-body-compact whitespace-pre-wrap text-ink">
+                        {m.text}
+                      </div>
+                    ) : (
+                      <div className="flex w-full items-start gap-3">
+                        <span className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border border-hairline bg-surface-2 text-primary">
+                          <SparklesIcon className="size-3.5" aria-hidden />
+                        </span>
+                        <div className="min-w-0 flex-1 pt-0.5 text-body-compact leading-relaxed whitespace-pre-wrap text-ink">
+                          {m.text}
+                        </div>
+                      </div>
+                    )}
+
+                    <div
+                      className={cn(
+                        'flex items-center gap-2',
+                        m.role === 'user' ? 'px-1' : 'pl-10',
+                      )}
+                    >
+                      {m.role === 'user' && editingId !== m.id && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingId(m.id)
+                            setEditDraft(m.text)
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-ink-subtle transition-colors hover:text-ink"
+                        >
+                          <PencilIcon className="size-3" aria-hidden />
+                          Edit
+                        </button>
+                      )}
+                      {m.role === 'assistant' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(m.text)
+                            toast.success('Copied')
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-ink-subtle transition-colors hover:text-ink"
+                        >
+                          <CopyIcon className="size-3" aria-hidden />
+                          Copy
+                        </button>
+                      )}
+                    </div>
                   </div>
-                )}
-
-                <div className="flex items-center gap-2 px-1">
-                  {m.role === 'user' && editingId !== m.id && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingId(m.id)
-                        setEditDraft(m.text)
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-ink-subtle hover:text-ink"
-                    >
-                      <PencilIcon className="size-3" aria-hidden />
-                      Edit
-                    </button>
-                  )}
-                  {m.role === 'assistant' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard.writeText(m.text)
-                        toast.success('Copied')
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-ink-subtle hover:text-ink"
-                    >
-                      <CopyIcon className="size-3" aria-hidden />
-                      Copy
-                    </button>
-                  )}
+                ))
+              )}
+              {ask.isPending && (
+                <div className="flex items-center gap-3">
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-full border border-hairline bg-surface-2 text-primary">
+                    <SparklesIcon className="size-3.5 animate-pulse" aria-hidden />
+                  </span>
+                  <span className="text-caption text-ink-subtle">Thinking…</span>
                 </div>
-              </div>
-            ))
-          )}
-          {ask.isPending && (
-            <div className="flex items-start">
-              <div className="rounded-lg border border-hairline bg-surface-2/60 px-3.5 py-2.5 text-caption text-ink-subtle">
-                Thinking…
-              </div>
+              )}
+              <div ref={endRef} />
             </div>
-          )}
-          <div ref={endRef} />
-        </Panel>
+          </div>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            send()
-          }}
-          className="flex items-center gap-2 rounded-lg border border-hairline bg-surface-1 p-2 focus-within:border-hairline-strong"
-        >
-          <input
-            type="text"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            placeholder="Message Alpha Chatbox..."
-            className="min-w-0 flex-1 bg-transparent px-2.5 py-1.5 text-body text-ink placeholder:text-ink-subtle focus:outline-none"
-          />
-          <Button
-            type="submit"
-            size="icon-sm"
-            variant="primary"
-            disabled={!input.trim() || ask.isPending}
-            aria-label="Send message"
-          >
-            <ArrowUpIcon className="size-4" aria-hidden />
-          </Button>
-        </form>
+          <div className="mx-auto w-full max-w-3xl px-2 pb-1">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault()
+                send()
+              }}
+              className="flex flex-col gap-2 rounded-2xl border border-hairline-strong bg-surface-1 px-4 py-3 shadow-sm transition-colors focus-within:border-ink-subtle"
+            >
+              <textarea
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault()
+                    send()
+                  }
+                }}
+                placeholder="Message Alpha Chatbox..."
+                className="max-h-40 min-h-[28px] w-full resize-none bg-transparent text-body text-ink placeholder:text-ink-subtle focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-ink-subtle">
+                  Enter to send · Shift+Enter for new line
+                </span>
+                <button
+                  type="submit"
+                  disabled={!input.trim() || ask.isPending}
+                  aria-label="Send message"
+                  className="flex size-8 items-center justify-center rounded-full bg-primary text-on-primary transition-opacity hover:opacity-90 disabled:opacity-35"
+                >
+                  <ArrowUpIcon className="size-4" aria-hidden />
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       </div>
     </Page>
   )
