@@ -37,6 +37,32 @@ struct AppState {
     brain_alphas: RwLock<Vec<Value>>,
     brain_datasets: RwLock<Vec<Value>>,
     brain_fields: RwLock<Vec<Value>>,
+    chat_history: RwLock<Vec<Value>>,
+}
+
+fn chat_history_file_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("AlphaLAB").join("chat_history.json")
+}
+
+fn load_chat_history() -> Vec<Value> {
+    let raw = match std::fs::read_to_string(chat_history_file_path()) {
+        Ok(r) => r,
+        Err(_) => return vec![],
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_chat_history(history: &[Value]) {
+    let path = chat_history_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json_str) = serde_json::to_string_pretty(history) {
+        let _ = std::fs::write(path, json_str);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +243,7 @@ async fn main() {
         brain_alphas: RwLock::new(vec![]),
         brain_datasets: RwLock::new(vec![]),
         brain_fields: RwLock::new(vec![]),
+        chat_history: RwLock::new(load_chat_history()),
         competitions: vec![
             CompetitionInfo {
                 id: "Power Pool".into(),
@@ -303,7 +330,7 @@ async fn main() {
         .route("/api/llm/prompts", get(api_llm_prompts))
         .route("/api/chat", post(api_chat))
         .route("/api/chat/options", get(api_chat_options))
-        .route("/api/chat/threads", get(api_empty_arr))
+        .route("/api/chat/threads", get(api_chat_threads).delete(api_chat_threads_clear))
         .route("/api/search-lab", get(api_empty_obj).post(api_empty_obj))
         .route("/api/template-lab", get(api_empty_obj).post(api_empty_obj))
         .route("/api/template-lab/options", get(api_template_lab_options))
@@ -914,6 +941,14 @@ async fn api_chat(
         }
     });
 
+    {
+        let mut hist = state.chat_history.write().await;
+        let base_id = hist.len() as i64 * 2 + 1;
+        hist.push(json!({ "id": base_id, "role": "user", "text": req.text }));
+        hist.push(json!({ "id": base_id + 1, "role": "assistant", "text": final_reply }));
+        save_chat_history(&hist);
+    }
+
     Json(json!({
         "catalogNote": catalog_note,
         "datasets": [],
@@ -925,6 +960,18 @@ async fn api_chat(
         "threadId": thread_id,
         "usage": { "inputTokens": 0, "outputTokens": 0 }
     }))
+}
+
+async fn api_chat_threads(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let hist = state.chat_history.read().await;
+    Json(json!(*hist))
+}
+
+async fn api_chat_threads_clear(State(state): State<Arc<AppState>>) -> StatusCode {
+    let mut hist = state.chat_history.write().await;
+    hist.clear();
+    save_chat_history(&hist);
+    StatusCode::NO_CONTENT
 }
 
 async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {

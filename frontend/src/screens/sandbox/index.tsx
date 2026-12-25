@@ -33,13 +33,53 @@ const STARTERS = [
   'How can I reduce turnover on ts_delta(close, 5)?',
 ]
 
+const STORAGE_KEY = 'alpha-labs-chatbox-history-v1'
+const MODEL_KEY = 'alpha-labs-chatbox-model-v1'
+
+function loadLocalMessages(): Message[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
 export function SandboxScreen() {
-  const [messages, setMessages] = useState<Message[]>([])
+  const [messages, setMessages] = useState<Message[]>(loadLocalMessages)
   const [input, setInput] = useState('')
-  const [model, setModel] = useState<string>(MODELS[0].id)
+  const [model, setModel] = useState<string>(() => localStorage.getItem(MODEL_KEY) || MODELS[0].id)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const endRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(messages))
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [messages])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MODEL_KEY, model)
+    } catch {
+      // ignore
+    }
+  }, [model])
+
+  useEffect(() => {
+    if (messages.length > 0) return
+    http
+      .get<Message[]>('/api/chat/threads')
+      .then((rows) => {
+        if (Array.isArray(rows) && rows.length > 0) setMessages(rows)
+      })
+      .catch(() => {})
+  }, [])
 
   const ask = useMutation({
     mutationFn: (text: string) => http.post<{ reply: string }>('/api/chat', { text, model }),
@@ -102,7 +142,13 @@ export function SandboxScreen() {
             <Button
               size="sm"
               variant="ghost"
-              onClick={() => setMessages([])}
+              onClick={() => {
+                setMessages([])
+                try {
+                  localStorage.removeItem(STORAGE_KEY)
+                } catch {}
+                void http.del('/api/chat/threads').catch(() => {})
+              }}
               aria-label="Clear chat"
             >
               <Trash2Icon className="size-3.5" aria-hidden />
