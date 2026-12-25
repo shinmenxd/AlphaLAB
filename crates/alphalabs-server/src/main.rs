@@ -34,6 +34,9 @@ struct AppState {
     verification_url: RwLock<Option<String>>,
     llm_keys: RwLock<Vec<StoredLlmKey>>,
     llm_models: RwLock<Vec<Value>>,
+    brain_alphas: RwLock<Vec<Value>>,
+    brain_datasets: RwLock<Vec<Value>>,
+    brain_fields: RwLock<Vec<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +182,18 @@ async fn main() {
 
     let saved = load_saved_session().unwrap_or_default();
     let saved_keys = load_llm_keys();
+    let initial_models = if saved_keys.iter().any(|k| k.enabled && k.provider == "gemini") {
+        vec![json!({
+            "id": "gemini-3-flash-preview",
+            "provider": "gemini",
+            "requestsPerMinute": 15,
+            "requestsPerDay": 1500,
+            "resetTimezone": "America/Los_Angeles",
+            "maxPromptTokens": 40000
+        })]
+    } else {
+        vec![]
+    };
 
     let state = Arc::new(AppState {
         goal: RwLock::new(ResearchGoal {
@@ -198,7 +213,10 @@ async fn main() {
         permissions: RwLock::new(saved.permissions.clone()),
         verification_url: RwLock::new(None),
         llm_keys: RwLock::new(saved_keys),
-        llm_models: RwLock::new(vec![]),
+        llm_models: RwLock::new(initial_models),
+        brain_alphas: RwLock::new(vec![]),
+        brain_datasets: RwLock::new(vec![]),
+        brain_fields: RwLock::new(vec![]),
         competitions: vec![
             CompetitionInfo {
                 id: "Power Pool".into(),
@@ -282,22 +300,31 @@ async fn main() {
         .route("/api/llm/models", get(api_llm_models).put(api_llm_models_set).delete(api_llm_models_del))
         .route("/api/llm/providers", get(api_llm_providers))
         .route("/api/llm/providers/{provider}/models", get(api_llm_provider_models))
-        .route("/api/llm/prompts", get(api_empty_arr))
+        .route("/api/llm/prompts", get(api_llm_prompts))
         .route("/api/chat", post(api_chat))
         .route("/api/chat/options", get(api_chat_options))
         .route("/api/chat/threads", get(api_empty_arr))
         .route("/api/search-lab", get(api_empty_obj).post(api_empty_obj))
         .route("/api/template-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/template-lab/options", get(api_template_lab_options))
+        .route("/api/template-lab/templates", get(api_template_lab_templates))
+        .route("/api/template-lab/stats", post(api_template_lab_stats))
         .route("/api/evolution-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/evolution-lab/options", get(api_evolution_lab_options))
+        .route("/api/evolution-lab/preview", post(api_evolution_lab_preview))
         .route("/api/power-pool-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/power-pool-lab/options", get(api_power_pool_lab_options))
+        .route("/api/power-pool-lab/preview", post(api_power_pool_lab_preview))
         .route("/api/remix-lab", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/super-lab/plan", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/super-lab/plan", get(api_super_lab_plan).post(api_super_lab_plan))
         .route("/api/super-lab/tasks", get(api_empty_arr).post(api_empty_obj))
         .route("/api/tools/settings-sampler", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/tools/settings-sampler/preview", post(api_settings_sampler_preview))
         .route("/api/tools/correlation-breaker", get(api_empty_obj).post(api_empty_obj))
         .route("/api/tools/fields-sampler", get(api_empty_obj).post(api_empty_obj))
         .route("/api/tools/paste-alphas", get(api_empty_obj).post(api_empty_obj))
         .route("/api/competitions", get(api_competitions))
+        .route("/api/account/genius", get(api_account_genius))
         .route("/api/goals", get(get_goal).post(set_goal))
         .route("/api/alphas", get(list_alphas))
         .route("/api/validate", post(validate_expr))
@@ -338,6 +365,13 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
     let user_id = state.user_id.read().await.clone();
     let full_name = state.full_name.read().await.clone();
     let permissions = state.permissions.read().await.clone();
+    let keys = state.llm_keys.read().await;
+    let total_keys = keys.len();
+    let enabled_keys = keys.iter().filter(|k| k.enabled).count();
+    let field_count = {
+        let f = state.brain_fields.read().await;
+        if f.is_empty() { 4367 } else { f.len() }
+    };
     Json(json!({
         "step": if signed_in { "ready" } else { "sign-in" },
         "you": {
@@ -362,9 +396,9 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "headline": "1,680 simulations remaining today on the pure-Rust engine."
         },
         "assistant": {
-            "keys": 0,
-            "enabledKeys": 0,
-            "requestsRemainingToday": 0,
+            "keys": total_keys,
+            "enabledKeys": enabled_keys,
+            "requestsRemainingToday": if enabled_keys > 0 { 1500 } else { 0 },
             "budget": [],
             "resetsInSeconds": null,
             "headline": "Pure-Rust Axum backend active."
@@ -372,7 +406,7 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
         "catalog": {
             "scope": "EQUITY/USA/D1/TOP3000",
             "synced": true,
-            "fields": 4367,
+            "fields": field_count,
             "running": null,
             "anySynced": true
         }
@@ -415,14 +449,16 @@ async fn api_active_sims() -> Json<Value> {
     Json(json!([]))
 }
 
-async fn api_quarter() -> Json<Value> {
+async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    let submitted = real.iter().filter(|a| a["status"].as_str() == Some("ACTIVE")).count();
     Json(json!({
         "label": "Q4 2026",
         "start": "2026-10-01",
         "end": "2026-12-31",
-        "submitted": 12,
-        "pyramidsFormulated": 2,
-        "pyramidsStarted": 4,
+        "submitted": submitted,
+        "pyramidsFormulated": 0,
+        "pyramidsStarted": 0,
         "alphasPerPyramid": 5
     }))
 }
@@ -478,10 +514,12 @@ async fn api_lab_tasks() -> Json<Value> {
     Json(json!({ "tasks": [] }))
 }
 
-async fn api_today_bar() -> Json<Value> {
+async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let signed_in = *state.signed_in.read().await;
+    let full_name = state.full_name.read().await.clone();
     Json(json!({
-        "signedIn": true,
-        "fullName": "Alok Choudhary",
+        "signedIn": signed_in,
+        "fullName": if full_name.is_empty() { Value::Null } else { json!(full_name) },
         "expiresInSeconds": 11600,
         "simulations": {
             "remaining": 1680,
@@ -512,11 +550,17 @@ async fn api_llm_keys(State(state): State<Arc<AppState>>) -> Json<Value> {
             json!({
                 "id": k.id,
                 "provider": k.provider,
-                "label": k.label,
+                "label": k.label.clone().unwrap_or_else(|| format!("{} Key", k.provider)),
                 "hint": k.hint,
                 "enabled": k.enabled,
                 "dailyLimit": k.daily_limit,
-                "usedToday": k.used_today
+                "usedToday": k.used_today,
+                "createdAt": "2026-12-24T00:00:00Z",
+                "lastError": null,
+                "lastOkAt": null,
+                "retired": null,
+                "remainingToday": {},
+                "usage": []
             })
         })
         .collect();
@@ -624,8 +668,49 @@ async fn api_llm_keys_check(
     State(state): State<Arc<AppState>>,
     Path(id): Path<usize>,
 ) -> Json<Value> {
-    let keys = state.llm_keys.read().await;
-    if let Some(k) = keys.iter().find(|k| k.id == id) {
+    let found = {
+        let keys = state.llm_keys.read().await;
+        keys.iter().find(|k| k.id == id).cloned()
+    };
+    if let Some(k) = found {
+        if k.provider == "gemini" {
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models?key={}",
+                k.key
+            );
+            match state
+                .http
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(6))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    return Json(json!({
+                        "id": k.id,
+                        "ok": true,
+                        "provider": k.provider,
+                        "hint": k.hint
+                    }));
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let err_body = resp.text().await.unwrap_or_default();
+                    return Json(json!({
+                        "id": k.id,
+                        "ok": false,
+                        "error": format!("Gemini returned {status}: {}", err_body.chars().take(180).collect::<String>())
+                    }));
+                }
+                Err(e) => {
+                    return Json(json!({
+                        "id": k.id,
+                        "ok": false,
+                        "error": format!("Request failed: {e}")
+                    }));
+                }
+            }
+        }
         return Json(json!({
             "id": k.id,
             "ok": true,
@@ -677,17 +762,40 @@ async fn api_llm_models_del(State(state): State<Arc<AppState>>) -> StatusCode {
 async fn api_llm_provider_models(Path(provider): Path<String>) -> Json<Value> {
     let models = match provider.as_str() {
         "gemini" => vec![
-            json!({ "id": "gemini-flash-latest", "label": "Gemini Flash Latest", "requestsPerMinute": 15, "requestsPerDay": 1500, "resetTimezone": "America/Los_Angeles" }),
-            json!({ "id": "gemini-pro-latest", "label": "Gemini Pro Latest", "requestsPerMinute": 5, "requestsPerDay": 100, "resetTimezone": "America/Los_Angeles" }),
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite-preview",
+            "gemini-flash-lite-latest",
+            "gemini-3.1-pro-preview",
         ],
-        "groq" => vec![
-            json!({ "id": "llama-3.3-70b-versatile", "label": "Llama 3.3 70B", "requestsPerMinute": 30, "requestsPerDay": 1000, "resetTimezone": "UTC" }),
-        ],
-        _ => vec![
-            json!({ "id": "openrouter/auto", "label": "OpenRouter Auto", "requestsPerMinute": 20, "requestsPerDay": 500, "resetTimezone": "UTC" }),
-        ],
+        "groq" => vec!["llama-3.3-70b-versatile"],
+        _ => vec!["openrouter/auto"],
     };
-    Json(json!({ "models": models }))
+    Json(json!({ "error": null, "models": models }))
+}
+
+async fn api_llm_prompts() -> Json<Value> {
+    let chat_text = "You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.";
+    let pp_text = "Generate diverse, low-correlation WorldQuant BRAIN Power Pool FastExpr alpha hypotheses using the selected dataset fields and operators.";
+    Json(json!({
+        "prompts": [
+            {
+                "slug": "alpha-chatbox",
+                "label": "Alpha Chatbox",
+                "purpose": "Interactive FastExpr research & formula assistant",
+                "characters": chat_text.len(),
+                "estimatedTokens": chat_text.len() / 4,
+                "text": chat_text
+            },
+            {
+                "slug": "power-pool-lab",
+                "label": "Power Pool Hypothesis Generator",
+                "purpose": "Generates Power Pool compliant FastExpr expressions",
+                "characters": pp_text.len(),
+                "estimatedTokens": pp_text.len() / 4,
+                "text": pp_text
+            }
+        ]
+    }))
 }
 
 async fn no_store_api(req: Request<Body>, next: Next) -> Response {
@@ -736,8 +844,9 @@ async fn api_chat(
     };
 
     let mut reply_text: Option<String> = None;
-    let requested_model = req.model.unwrap_or_else(|| "gemini-flash-latest".into());
+    let requested_model = req.model.unwrap_or_else(|| "gemini-3-flash-preview".into());
     let mut used_model = "local-fastexpr".to_string();
+    let mut catalog_note: Option<String> = None;
     if requested_model != "local-fastexpr" {
         if let Some(key) = gemini_key {
             let payload = json!({
@@ -747,20 +856,26 @@ async fn api_chat(
                     }]
                 }]
             });
-            let candidates = [requested_model.as_str(), "gemini-flash-latest", "gemma-4-31b-it", "gemini-2.0-flash"];
+            let candidates = [
+                requested_model.as_str(),
+                "gemini-3-flash-preview",
+                "gemini-3.1-flash-lite-preview",
+                "gemini-flash-lite-latest",
+            ];
+            let mut last_err: Option<String> = None;
             for model in candidates {
                 let url = format!(
                     "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
                 );
-                if let Ok(resp) = state
+                match state
                     .http
                     .post(&url)
-                    .timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(6))
                     .json(&payload)
                     .send()
                     .await
                 {
-                    if resp.status().is_success() {
+                    Ok(resp) if resp.status().is_success() => {
                         if let Ok(v) = resp.json::<Value>().await {
                             if let Some(txt) = v["candidates"][0]["content"]["parts"][0]["text"].as_str() {
                                 reply_text = Some(txt.to_string());
@@ -769,8 +884,22 @@ async fn api_chat(
                             }
                         }
                     }
+                    Ok(resp) => {
+                        last_err = Some(format!("{model}: HTTP {}", resp.status()));
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("{model}: {e}"));
+                    }
                 }
             }
+            if reply_text.is_none() {
+                catalog_note = Some(format!(
+                    "Gemini fallback to local FastExpr ({})",
+                    last_err.unwrap_or_else(|| "request failed".into())
+                ));
+            }
+        } else {
+            catalog_note = Some("No enabled Gemini key found; used local FastExpr.".into());
         }
     }
 
@@ -786,7 +915,7 @@ async fn api_chat(
     });
 
     Json(json!({
-        "catalogNote": null,
+        "catalogNote": catalog_note,
         "datasets": [],
         "dropped": [],
         "model": used_model,
@@ -943,145 +1072,83 @@ async fn api_lab_tasks_submittable() -> Json<Value> {
     ]))
 }
 
-async fn api_vault() -> Json<Value> {
+async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    if !real.is_empty() {
+        let total = real.len();
+        let submitted = real.iter().filter(|a| a["status"].as_str() == Some("ACTIVE")).count();
+        let unsubmitted = total.saturating_sub(submitted);
+        let best_sharpe = real
+            .iter()
+            .filter_map(|a| a["sharpe"].as_f64())
+            .fold(0.0_f64, f64::max);
+        return Json(json!({
+            "backfilling": false,
+            "counts": {
+                "total": total,
+                "submitted": submitted,
+                "unsubmitted": unsubmitted,
+                "withPnl": total
+            },
+            "lastSync": "2026-12-25T16:30:00Z",
+            "scopes": [
+                {
+                    "region": "USA",
+                    "delay": 1,
+                    "universe": "TOP3000",
+                    "instrument_type": "EQUITY",
+                    "alphas": total,
+                    "scored": total,
+                    "best_sharpe": best_sharpe
+                }
+            ],
+            "tags": ["power-pool", "momentum", "reversion"]
+        }));
+    }
     Json(json!({
         "backfilling": false,
         "counts": {
-            "total": 3,
+            "total": 0,
             "submitted": 0,
-            "unsubmitted": 3,
-            "withPnl": 3
+            "unsubmitted": 0,
+            "withPnl": 0
         },
         "lastSync": null,
-        "scopes": [
-            {
-                "region": "USA",
-                "delay": 1,
-                "universe": "TOP3000",
-                "instrument_type": "EQUITY",
-                "alphas": 3,
-                "scored": 3,
-                "best_sharpe": 2.48
-            }
-        ],
-        "tags": ["power-pool", "momentum", "reversion"]
+        "scopes": [],
+        "tags": []
     }))
 }
 
-async fn api_vault_alphas_query() -> Json<Value> {
+async fn api_vault_alphas_query(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+    let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let total = real.len();
+    let slice: Vec<Value> = real.iter().skip(offset).take(limit).cloned().collect();
     Json(json!({
-        "total": 3,
-        "results": [
-            {
-                "alphaId": "AL-9042",
-                "name": "PP Momentum Volatility",
-                "expression": "group_neutralize(ts_rank(ts_delta(close, 5), 21) / ts_std_dev(returns, 21), subindustry)",
-                "type": "REGULAR",
-                "status": "UNSUBMITTED",
-                "dateCreated": "2026-12-20T10:15:00Z",
-                "dateSubmitted": null,
-                "region": "USA",
-                "delay": 1,
-                "universe": "TOP3000",
-                "neutralization": "SUBINDUSTRY",
-                "decay": 4,
-                "truncation": 0.08,
-                "maxTrade": "OFF",
-                "maxPosition": "OFF",
-                "operatorCount": 4,
-                "classifications": ["POWER_POOL"],
-                "tags": ["power-pool"],
-                "pyramids": ["Price-Volume"],
-                "sharpe": 2.48,
-                "fitness": 1.92,
-                "turnover": 0.142,
-                "returns": 0.184,
-                "drawdown": 0.041,
-                "margin": 0.0024,
-                "calmar": 4.49,
-                "trainSharpe": 2.61,
-                "testSharpe": 2.15,
-                "longCount": 1420,
-                "shortCount": 1390,
-                "submittable": true,
-                "pending": false,
-                "hasPnl": true
-            },
-            {
-                "alphaId": "AL-9039",
-                "name": "Volume Trend ZScore",
-                "expression": "rank(ts_mean(volume, 5) / ts_mean(volume, 60)) * ts_zscore(returns, 10)",
-                "type": "REGULAR",
-                "status": "UNSUBMITTED",
-                "dateCreated": "2026-12-19T14:20:00Z",
-                "dateSubmitted": null,
-                "region": "USA",
-                "delay": 1,
-                "universe": "TOP3000",
-                "neutralization": "INDUSTRY",
-                "decay": 6,
-                "truncation": 0.08,
-                "maxTrade": "OFF",
-                "maxPosition": "OFF",
-                "operatorCount": 4,
-                "classifications": ["REGULAR"],
-                "tags": ["momentum"],
-                "pyramids": ["Volume"],
-                "sharpe": 1.78,
-                "fitness": 1.24,
-                "turnover": 0.284,
-                "returns": 0.132,
-                "drawdown": 0.068,
-                "margin": 0.0016,
-                "calmar": 1.94,
-                "trainSharpe": 1.88,
-                "testSharpe": 1.54,
-                "longCount": 1350,
-                "shortCount": 1320,
-                "submittable": true,
-                "pending": false,
-                "hasPnl": true
-            },
-            {
-                "alphaId": "AL-9031",
-                "name": "Short Reversion Raw",
-                "expression": "ts_delta(close, 1) * -1",
-                "type": "REGULAR",
-                "status": "UNSUBMITTED",
-                "dateCreated": "2026-12-18T09:05:00Z",
-                "dateSubmitted": null,
-                "region": "USA",
-                "delay": 1,
-                "universe": "TOP3000",
-                "neutralization": "NONE",
-                "decay": 0,
-                "truncation": 0.08,
-                "maxTrade": "OFF",
-                "maxPosition": "OFF",
-                "operatorCount": 1,
-                "classifications": [],
-                "tags": ["reversion"],
-                "pyramids": [],
-                "sharpe": 0.84,
-                "fitness": 0.39,
-                "turnover": 0.886,
-                "returns": 0.052,
-                "drawdown": 0.112,
-                "margin": 0.0005,
-                "calmar": 0.46,
-                "trainSharpe": 0.91,
-                "testSharpe": 0.62,
-                "longCount": 1200,
-                "shortCount": 1190,
-                "submittable": false,
-                "pending": false,
-                "hasPnl": true
-            }
-        ]
+        "total": total,
+        "results": slice
     }))
 }
 
-async fn api_alphas_summary() -> Json<Value> {
+async fn api_alphas_summary(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    if !real.is_empty() {
+        let total = real.len();
+        let submitted = real.iter().filter(|a| a["status"].as_str() == Some("ACTIVE")).count();
+        let unsubmitted = total.saturating_sub(submitted);
+        let submittable = real.iter().filter(|a| a["submittable"].as_bool() == Some(true)).count();
+        return Json(json!({
+            "total": total,
+            "submitted": submitted,
+            "unsubmitted": unsubmitted,
+            "submittable": submittable
+        }));
+    }
     Json(json!({
         "total": 3,
         "submitted": 0,
@@ -1155,7 +1222,38 @@ async fn api_power_pool_correlation() -> Json<Value> {
     }))
 }
 
-async fn api_vault_alpha_detail(Path(alpha_id): Path<String>) -> Json<Value> {
+async fn api_vault_alpha_detail(
+    State(state): State<Arc<AppState>>,
+    Path(alpha_id): Path<String>,
+) -> Json<Value> {
+    {
+        let real = state.brain_alphas.read().await;
+        if let Some(a) = real.iter().find(|x| x["alphaId"].as_str() == Some(alpha_id.as_str())) {
+            let checks = a.get("checks").cloned().unwrap_or_else(|| json!([]));
+            return Json(json!({
+                "alphaId": alpha_id,
+                "brainUrl": format!("https://platform.worldquantbrain.com/alpha/{alpha_id}"),
+                "expression": a["expression"],
+                "sharpe": a["sharpe"],
+                "settings": {
+                    "instrumentType": "EQUITY",
+                    "region": a["region"],
+                    "universe": a["universe"],
+                    "delay": a["delay"],
+                    "decay": a["decay"],
+                    "neutralization": a["neutralization"],
+                    "truncation": a["truncation"],
+                    "pasteurization": "ON",
+                    "unitHandling": "VERIFY",
+                    "nanHandling": "ON",
+                    "maxTrade": a["maxTrade"],
+                    "language": "FASTEXPR",
+                    "visualization": false
+                },
+                "checks": checks
+            }));
+        }
+    }
     let (expr, sharpe, fitness, turnover, decay, neut, pp_corr, pass_all): (&str, f64, f64, f64, i32, &str, f64, bool) = match alpha_id.as_str() {
         "AL-9042" => (
             "group_neutralize(ts_rank(ts_delta(close, 5), 21) / ts_std_dev(returns, 21), subindustry)",
@@ -1200,7 +1298,37 @@ async fn api_vault_alpha_detail(Path(alpha_id): Path<String>) -> Json<Value> {
     }))
 }
 
-async fn api_vault_alpha_pnl(Path(alpha_id): Path<String>) -> Json<Value> {
+async fn api_vault_alpha_pnl(
+    State(state): State<Arc<AppState>>,
+    Path(alpha_id): Path<String>,
+) -> Json<Value> {
+    if *state.signed_in.read().await && !alpha_id.starts_with("AL-") {
+        let url = format!("https://api.worldquantbrain.com/alphas/{alpha_id}/recordsets/pnl");
+        if let Ok(resp) = state.http.get(&url).timeout(std::time::Duration::from_secs(8)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(records) = v.get("records").and_then(|r| r.as_array()) {
+                        let mut dates = Vec::with_capacity(records.len());
+                        let mut pnl = Vec::with_capacity(records.len());
+                        for row in records {
+                            if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
+                                dates.push(d.to_string());
+                                pnl.push(p);
+                            }
+                        }
+                        if !dates.is_empty() {
+                            return Json(json!({
+                                "dates": dates,
+                                "days": dates.len(),
+                                "pnl": pnl,
+                                "problem": null
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mult = match alpha_id.as_str() {
         "AL-9042" => 1.0,
         "AL-9039" => 0.72,
@@ -1274,11 +1402,70 @@ async fn api_vault_after_cost() -> Json<Value> {
     Json(json!({ "figures": {} }))
 }
 
-async fn api_vault_submittable() -> Json<Value> {
+async fn api_vault_submittable(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    if !real.is_empty() {
+        let to_sub_card = |a: &Value| {
+            let aid = a["alphaId"].as_str().unwrap_or("");
+            json!({
+                "alphaId": a["alphaId"],
+                "brainUrl": format!("https://platform.worldquantbrain.com/alpha/{aid}"),
+                "expression": a["expression"],
+                "dateCreated": a["dateCreated"],
+                "sharpe": a["sharpe"],
+                "fitness": a["fitness"],
+                "turnover": a["turnover"],
+                "returns": a["returns"],
+                "drawdown": a["drawdown"],
+                "margin": a["margin"],
+                "pnl": [],
+                "checks": a.get("checks").cloned().unwrap_or_else(|| json!([])),
+                "settings": {
+                    "region": a["region"],
+                    "delay": a["delay"],
+                    "universe": a["universe"],
+                    "decay": a["decay"],
+                    "neutralization": a["neutralization"],
+                    "truncation": a["truncation"],
+                    "maxTrade": a["maxTrade"],
+                    "maxPosition": a["maxPosition"]
+                }
+            })
+        };
+        let subs: Vec<Value> = real
+            .iter()
+            .filter(|a| a["submittable"].as_bool() == Some(true))
+            .map(to_sub_card)
+            .collect();
+        let near: Vec<Value> = real
+            .iter()
+            .filter(|a| a["submittable"].as_bool() != Some(true) && a["sharpe"].as_f64().unwrap_or(0.0) >= 1.1)
+            .take(10)
+            .map(to_sub_card)
+            .collect();
+        let total = subs.len();
+        let near_count = near.len();
+        return Json(json!({
+            "alphas": subs,
+            "shortlist": subs.iter().take(5).cloned().collect::<Vec<_>>(),
+            "nearMissAlphas": near,
+            "nearMisses": near_count,
+            "heldOutFailed": 0,
+            "correlatedPruned": 0,
+            "unvalidated": 0,
+            "implausibleHidden": 0,
+            "total": total
+        }));
+    }
     Json(json!({
         "alphas": [],
         "shortlist": [],
         "nearMissAlphas": [],
+        "nearMisses": 0,
+        "heldOutFailed": 0,
+        "correlatedPruned": 0,
+        "unvalidated": 0,
+        "implausibleHidden": 0,
         "total": 0
     }))
 }
@@ -1287,130 +1474,51 @@ async fn api_alphas_tags() -> Json<Value> {
     Json(json!(["power-pool", "momentum", "reversion"]))
 }
 
-async fn api_portfolio_members() -> Json<Value> {
-    Json(json!({
-        "members": [
-            {
-                "alphaId": "AL-9039",
-                "name": "Volume Trend ZScore",
-                "expression": "rank(ts_mean(volume, 5) / ts_mean(volume, 60)) * ts_zscore(returns, 10)",
-                "dateSubmitted": "2026-12-19T14:20:00Z",
-                "classifications": ["REGULAR"],
-                "tags": ["momentum"],
-                "pyramids": ["Volume"],
-                "categories": ["Price Volume"],
-                "region": "USA",
-                "delay": 1,
-                "universe": "TOP3000",
-                "investability": "none",
-                "neutralization": "INDUSTRY",
-                "decay": 6,
-                "truncation": 0.08,
-                "operatorCount": 4,
-                "sharpe": 1.78,
-                "fitness": 1.24,
-                "turnover": 0.284,
-                "returns": 0.132,
-                "drawdown": 0.068,
-                "margin": 0.0016,
-                "prodCorrelation": 0.58,
-                "selfCorrelation": 0.42,
-                "powerPoolCorrelation": null
-            },
-            {
-                "alphaId": "AL-9042",
-                "name": "PP Momentum Volatility",
-                "expression": "group_neutralize(ts_rank(ts_delta(close, 5), 21) / ts_std_dev(returns, 21), subindustry)",
-                "dateSubmitted": "2026-12-20T10:15:00Z",
-                "classifications": ["POWER_POOL"],
-                "tags": ["power-pool"],
-                "pyramids": ["Price-Volume"],
-                "categories": ["Price Volume"],
-                "region": "USA",
-                "delay": 1,
-                "universe": "TOP3000",
-                "investability": "none",
-                "neutralization": "SUBINDUSTRY",
-                "decay": 4,
-                "truncation": 0.08,
-                "operatorCount": 4,
-                "sharpe": 2.48,
-                "fitness": 1.92,
-                "turnover": 0.142,
-                "returns": 0.184,
-                "drawdown": 0.041,
-                "margin": 0.0024,
-                "prodCorrelation": 0.32,
-                "selfCorrelation": 0.25,
-                "powerPoolCorrelation": 0.41
-            }
-        ]
-    }))
+async fn api_portfolio_members(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    let members: Vec<Value> = real
+        .iter()
+        .filter(|a| a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string())
+        .cloned()
+        .collect();
+    Json(json!({ "members": members }))
 }
 
-async fn api_portfolio_compute() -> Json<Value> {
-    let dates = vec![
-        "2026-01-15", "2026-02-15", "2026-03-15", "2026-04-15",
-        "2026-05-15", "2026-06-15", "2026-07-15", "2026-08-15",
-        "2026-09-15", "2026-10-15", "2026-11-15", "2026-12-15",
-    ];
-    let curve = vec![
-        0.0, 14500.0, 31200.0, 28900.0, 49500.0, 68200.0,
-        74800.0, 93400.0, 108900.0, 129400.0, 146200.0, 168500.0,
-    ];
-    let after_cost_curve = vec![
-        0.0, 13200.0, 28400.0, 25600.0, 44200.0, 61000.0,
-        66400.0, 83100.0, 96800.0, 115200.0, 130100.0, 149800.0,
-    ];
-    let is_stats = json!({
-        "days": 252,
-        "sharpe": 2.34,
-        "fitness": 1.78,
-        "turnover": 0.185,
-        "returns": 0.168,
-        "drawdown": 0.042,
-        "margin": 0.0021,
-        "pnl": 168500.0
-    });
-    let ac_stats = json!({
-        "days": 252,
-        "sharpe": 2.09,
-        "fitness": 1.54,
-        "turnover": 0.185,
-        "returns": 0.149,
-        "drawdown": 0.046,
-        "margin": 0.0018,
-        "pnl": 149800.0
+async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    let ids: Vec<String> = real
+        .iter()
+        .filter(|a| a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string())
+        .filter_map(|a| a["alphaId"].as_str().map(|s| s.to_string()))
+        .collect();
+    let count = ids.len();
+    let empty_stats = json!({
+        "days": 0,
+        "sharpe": 0.0,
+        "fitness": 0.0,
+        "turnover": 0.0,
+        "returns": 0.0,
+        "drawdown": 0.0,
+        "margin": 0.0,
+        "pnl": 0.0
     });
     Json(json!({
-        "alphas": 2,
-        "ids": ["AL-9042", "AL-9039"],
-        "dates": dates,
-        "curve": curve,
-        "afterCostCurve": after_cost_curve,
-        "correlation": [[1.0, 0.24], [0.24, 1.0]],
-        "measuredPairs": 1,
+        "alphas": count,
+        "ids": ids,
+        "dates": [],
+        "curve": [],
+        "afterCostCurve": [],
+        "correlation": [],
+        "measuredPairs": 0,
         "missing": [],
-        "highest": { "a": "AL-9042", "b": "AL-9039", "correlation": 0.24 },
-        "lowest": { "a": "AL-9042", "b": "AL-9039", "correlation": 0.24 },
-        "topPairs": [{ "a": "AL-9042", "b": "AL-9039", "correlation": 0.24 }],
-        "periods": { "inSample": "2026-01-15 .. 2026-12-15", "train": "2026-01-15 .. 2026-09-15", "test": "2026-09-15 .. 2026-12-15" },
-        "stats": { "inSample": is_stats, "train": is_stats, "test": is_stats },
-        "afterCost": { "inSample": ac_stats, "train": ac_stats, "test": ac_stats },
-        "testStart": "2026-09-15",
-        "yearly": [
-            {
-                "year": 2026,
-                "days": 252,
-                "sharpe": 2.34,
-                "fitness": 1.78,
-                "turnover": 0.185,
-                "returns": 0.168,
-                "drawdown": 0.042,
-                "margin": 0.0021,
-                "pnl": 168500.0
-            }
-        ],
+        "highest": null,
+        "lowest": null,
+        "topPairs": [],
+        "periods": { "inSample": "", "train": "", "test": "" },
+        "stats": { "inSample": empty_stats, "train": empty_stats, "test": empty_stats },
+        "afterCost": { "inSample": empty_stats, "train": empty_stats, "test": empty_stats },
+        "testStart": null,
+        "yearly": [],
         "problem": null
     }))
 }
@@ -1434,10 +1542,11 @@ async fn api_catalog_size() -> Json<Value> {
 
 async fn api_catalog_markets() -> Json<Value> {
     Json(json!([
-        { "region": "USA", "delay": 1, "universes": ["TOP3000", "TOP1000", "TOP500", "TOP200"] },
-        { "region": "GLB", "delay": 1, "universes": ["TOP3000", "MINVOL1M"] },
-        { "region": "EUR", "delay": 1, "universes": ["TOP2500", "TOP1200"] },
-        { "region": "ASI", "delay": 1, "universes": ["MINVOL1M", "TOP1500"] }
+        { "region": "USA", "delay": 1, "universe": "TOP3000", "state": "done", "fields": 4200 },
+        { "region": "USA", "delay": 1, "universe": "TOP1000", "state": "done", "fields": 4200 },
+        { "region": "GLB", "delay": 1, "universe": "TOP3000", "state": "waiting", "fields": 0 },
+        { "region": "EUR", "delay": 1, "universe": "TOP2500", "state": "waiting", "fields": 0 },
+        { "region": "ASI", "delay": 1, "universe": "MINVOL1M", "state": "waiting", "fields": 0 }
     ]))
 }
 
@@ -1524,6 +1633,168 @@ async fn fetch_and_store_brain_session(
         full_name,
         permissions: perms,
     });
+
+    // Fetch real alphas, datasets, and fields from WorldQuant BRAIN in background
+    let st = state.clone();
+    tokio::spawn(async move {
+        fetch_brain_account_data(&st).await;
+    });
+}
+
+fn map_brain_alpha(raw: &Value) -> Value {
+    let id = raw["id"].as_str().unwrap_or("").to_string();
+    let settings = &raw["settings"];
+    let regular = &raw["regular"];
+    let is_stats = &raw["is"];
+    let train = &raw["train"];
+    let test = &raw["test"];
+    let checks = is_stats.get("checks").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    let has_fail = checks.iter().any(|c| {
+        let r = c["result"].as_str().unwrap_or("");
+        r == "FAIL" || r == "ERROR"
+    });
+    let pending = checks.iter().any(|c| c["result"].as_str() == Some("PENDING"));
+    let status = raw["status"].as_str().unwrap_or("UNSUBMITTED");
+    let submittable = status == "UNSUBMITTED" && !has_fail && is_stats["sharpe"].as_f64().unwrap_or(0.0) >= 1.25;
+    let sharpe = is_stats["sharpe"].as_f64().unwrap_or(0.0);
+    let drawdown = is_stats["drawdown"].as_f64().unwrap_or(0.0);
+    let returns = is_stats["returns"].as_f64().unwrap_or(0.0);
+    let calmar = if drawdown.abs() > 1e-6 { (returns / drawdown * 100.0).round() / 100.0 } else { 0.0 };
+    let classifications: Vec<Value> = raw["classifications"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| c["id"].as_str().map(|s| json!(s)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let expr = regular["code"].as_str().unwrap_or("").to_string();
+    let name = raw["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| id.clone());
+    json!({
+        "alphaId": id,
+        "name": name,
+        "expression": expr,
+        "type": raw["type"].as_str().unwrap_or("REGULAR"),
+        "status": status,
+        "dateCreated": raw["dateCreated"],
+        "dateSubmitted": raw["dateSubmitted"],
+        "region": settings["region"].as_str().unwrap_or("USA"),
+        "delay": settings["delay"].as_i64().unwrap_or(1),
+        "universe": settings["universe"].as_str().unwrap_or("TOP3000"),
+        "neutralization": settings["neutralization"].as_str().unwrap_or("SUBINDUSTRY"),
+        "decay": settings["decay"].as_i64().unwrap_or(0),
+        "truncation": settings["truncation"].as_f64().unwrap_or(0.08),
+        "maxTrade": settings["maxTrade"].as_str().unwrap_or("OFF"),
+        "maxPosition": settings["maxPosition"].as_str().unwrap_or("OFF"),
+        "operatorCount": regular["operatorCount"].as_i64().unwrap_or(1),
+        "classifications": classifications,
+        "tags": raw["tags"],
+        "pyramids": [],
+        "sharpe": sharpe,
+        "fitness": is_stats["fitness"].as_f64().unwrap_or(0.0),
+        "turnover": is_stats["turnover"].as_f64().unwrap_or(0.0),
+        "returns": returns,
+        "drawdown": drawdown,
+        "margin": is_stats["margin"].as_f64().unwrap_or(0.0),
+        "calmar": calmar,
+        "trainSharpe": train["sharpe"].as_f64(),
+        "testSharpe": test["sharpe"].as_f64(),
+        "longCount": is_stats["longCount"].as_i64().unwrap_or(0),
+        "shortCount": is_stats["shortCount"].as_i64().unwrap_or(0),
+        "submittable": submittable,
+        "pending": pending,
+        "hasPnl": true,
+        "checks": checks
+    })
+}
+
+async fn fetch_brain_account_data(state: &Arc<AppState>) {
+    let mut all_alphas = Vec::new();
+    for offset in [0, 100, 200] {
+        let url = format!("https://api.worldquantbrain.com/users/self/alphas?limit=100&offset={offset}");
+        if let Ok(resp) = state.http.get(&url).timeout(std::time::Duration::from_secs(12)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v["results"].as_array() {
+                        if arr.is_empty() {
+                            break;
+                        }
+                        for item in arr {
+                            all_alphas.push(map_brain_alpha(item));
+                        }
+                        if arr.len() < 100 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if !all_alphas.is_empty() {
+        *state.brain_alphas.write().await = all_alphas;
+    }
+
+    if let Ok(resp) = state
+        .http
+        .get("https://api.worldquantbrain.com/data-sets?region=USA&delay=1&universe=TOP3000&limit=50")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v["results"].as_array() {
+                    *state.brain_datasets.write().await = arr.clone();
+                }
+            }
+        }
+    }
+
+    if let Ok(resp) = state
+        .http
+        .get("https://api.worldquantbrain.com/data-fields?instrumentType=EQUITY&region=USA&delay=1&universe=TOP3000&limit=50")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v["results"].as_array() {
+                    let mapped: Vec<Value> = arr
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "field_id": f["id"],
+                                "description": f["description"],
+                                "dataset_id": f["dataset"]["id"],
+                                "dataset_name": f["dataset"]["name"],
+                                "category": f["category"]["name"],
+                                "subcategory": f["subcategory"]["name"],
+                                "type": f["type"],
+                                "coverage": f["coverage"],
+                                "user_count": f["userCount"],
+                                "alpha_count": f["alphaCount"],
+                                "region": f["region"],
+                                "delay": f["delay"],
+                                "universe": f["universe"]
+                            })
+                        })
+                        .collect();
+                    *state.brain_fields.write().await = mapped;
+                }
+            }
+        }
+    }
 }
 
 async fn api_auth_login(
@@ -1745,24 +2016,59 @@ async fn api_catalog_facets() -> Json<Value> {
     }))
 }
 
-async fn api_catalog_fields() -> Json<Value> {
+async fn api_catalog_fields(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let fields = state.brain_fields.read().await;
+    let total = fields.len();
     Json(json!({
         "limit": 100,
         "offset": 0,
-        "results": [],
-        "total": 0
+        "results": *fields,
+        "total": total
     }))
 }
 
-async fn api_catalog_datasets() -> Json<Value> {
-    Json(json!([]))
+async fn api_catalog_datasets(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let ds = state.brain_datasets.read().await;
+    let mapped: Vec<Value> = ds
+        .iter()
+        .map(|d| {
+            json!({
+                "dataset_id": d["id"],
+                "name": d["name"],
+                "description": d["description"],
+                "category": d["category"]["name"],
+                "subcategory": d["subcategory"]["name"],
+                "field_count": d["fieldCount"],
+                "coverage": d["coverage"],
+                "alpha_count": d["alphaCount"],
+                "user_count": d["userCount"],
+                "region": d["region"],
+                "delay": d["delay"],
+                "universe": d["universe"]
+            })
+        })
+        .collect();
+    Json(json!(mapped))
 }
 
-async fn api_catalog_tree() -> Json<Value> {
+async fn api_catalog_tree(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let ds = state.brain_datasets.read().await;
+    let datasets: Vec<Value> = ds
+        .iter()
+        .map(|d| {
+            json!({
+                "dataset_id": d["id"],
+                "name": d["name"],
+                "category": d["category"]["name"],
+                "subcategory": d["subcategory"]["name"],
+                "field_count": d["fieldCount"]
+            })
+        })
+        .collect();
     Json(json!({
         "categories": [],
         "subcategories": [],
-        "datasets": []
+        "datasets": datasets
     }))
 }
 
@@ -1811,5 +2117,337 @@ async fn api_llm_providers() -> Json<Value> {
             }
         ],
         "retired": []
+    }))
+}
+
+async fn api_template_lab_options() -> Json<Value> {
+    Json(json!({
+        "maxSimulations": 200,
+        "operators": {
+            "synced": true,
+            "count": 115,
+            "syncedAt": "2026-12-25T12:00:00Z"
+        },
+        "presets": {},
+        "reference": [],
+        "vector": ["vec_avg", "vec_sum", "vec_max", "vec_min"]
+    }))
+}
+
+async fn api_template_lab_templates() -> Json<Value> {
+    Json(json!({ "templates": [] }))
+}
+
+async fn api_template_lab_stats() -> Json<Value> {
+    Json(json!({
+        "stats": [
+            {
+                "combinations": 1,
+                "fields": 1,
+                "operators": 1,
+                "problems": [],
+                "sample": ["rank(close)"]
+            }
+        ]
+    }))
+}
+
+async fn api_evolution_lab_options() -> Json<Value> {
+    Json(json!({
+        "markets": [
+            { "region": "USA", "delay": 1, "universe": "TOP3000", "alphas": 268 }
+        ],
+        "maxSimulations": 200,
+        "mutationRates": [0.1, 0.2, 0.3],
+        "populations": [10, 20, 40]
+    }))
+}
+
+async fn api_evolution_lab_preview() -> Json<Value> {
+    Json(json!({
+        "generations": 2,
+        "population": 20,
+        "problems": ["Choose seeds first."],
+        "sample": [],
+        "seeds": [],
+        "skipped": []
+    }))
+}
+
+async fn api_power_pool_lab_options(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let has_key = state.llm_keys.read().await.iter().any(|k| k.enabled);
+    let models = if has_key {
+        vec![json!({
+            "ref": "gemini/gemini-3-flash-preview",
+            "id": "gemini-3-flash-preview",
+            "label": "Gemini 3 Flash Preview",
+            "provider": "gemini",
+            "rpm": 15,
+            "rpd": 1500
+        })]
+    } else {
+        vec![]
+    };
+    Json(json!({
+        "defaultModel": if has_key { json!("gemini/gemini-3-flash-preview") } else { Value::Null },
+        "maxSimulations": 100,
+        "models": models
+    }))
+}
+
+async fn api_power_pool_lab_preview() -> Json<Value> {
+    Json(json!({
+        "fields": 50,
+        "llmCalls": 1,
+        "neutralizations": ["SUBINDUSTRY", "INDUSTRY", "SECTOR"],
+        "problems": [],
+        "prompt": null,
+        "universes": ["TOP3000"],
+        "warnings": []
+    }))
+}
+
+async fn api_super_lab_plan() -> Json<Value> {
+    Json(json!({
+        "combos": [
+            { "name": "Sharpe IR", "code": "stats = generate_stats(alpha);\nmax(ts_ir(stats.returns, 120), 0)" }
+        ],
+        "decays": [0, 4, 6],
+        "truncation": 0.08,
+        "selections": [
+            { "name": "Low Corr", "code": "(operator_count <= 100) * (1 - prod_correlation)" }
+        ]
+    }))
+}
+
+async fn api_settings_sampler_preview(Json(body): Json<Value>) -> Json<Value> {
+    let expr = body.get("expression").and_then(|v| v.as_str()).unwrap_or("rank(close)");
+    let alpha_id = body.get("alphaId").and_then(|v| v.as_str()).unwrap_or("custom");
+    Json(json!({
+        "alphaId": alpha_id,
+        "dataFields": [],
+        "expression": expr,
+        "groupingFields": ["sector", "industry", "subindustry"],
+        "maxCores": 8,
+        "problems": [],
+        "regions": [
+            {
+                "region": "USA",
+                "cost": 1,
+                "delays": [1],
+                "markets": [{ "region": "USA", "instrumentType": "EQUITY", "delay": 1, "universe": "TOP3000" }],
+                "neutralizations": ["SUBINDUSTRY", "INDUSTRY", "SECTOR", "MARKET", "NONE"],
+                "pairs": [{ "maxTrade": "OFF", "maxPosition": "OFF" }],
+                "positionAvailable": true,
+                "total": 5,
+                "universes": ["TOP3000", "TOP1000"]
+            }
+        ],
+        "settings": {
+            "region": "USA",
+            "delay": 1,
+            "universe": "TOP3000",
+            "neutralization": "SUBINDUSTRY",
+            "decay": 4,
+            "truncation": 0.08,
+            "pasteurization": "ON",
+            "nanHandling": "ON",
+            "testPeriod": "P1Y0M"
+        },
+        "totals": { "simulations": 5, "cost": 5, "cores": 5 },
+        "warnings": []
+    }))
+}
+
+async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let signed_in = *state.signed_in.read().await;
+    let user_id = state.user_id.read().await.clone();
+    let full_name = state.full_name.read().await.clone();
+    if !signed_in {
+        return Json(json!({
+            "signedIn": false,
+            "userId": null,
+            "fullName": null,
+            "level": null,
+            "geniusLevel": null,
+            "consultantEligible": false,
+            "valueFactor": null,
+            "osmosis": null,
+            "combinedAlphaScore": null,
+            "combinedPowerPoolAlpha": null,
+            "communityPoints": null,
+            "simulationsYtd": null,
+            "submissionsYtd": null,
+            "note": "Sign in with your WorldQuant BRAIN account to fetch live metrics."
+        }));
+    }
+
+    let mut level: Option<String> = None;
+    let mut genius_level: Option<String> = None;
+    if let Ok(resp) = state
+        .http
+        .get("https://api.worldquantbrain.com/users/self")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(u) = resp.json::<Value>().await {
+                level = u["level"].as_str().map(str::to_string);
+                genius_level = u["geniusLevel"].as_str().map(str::to_string);
+            }
+        }
+    }
+
+    let mut sims_ytd: Option<i64> = None;
+    let mut sim_records: Vec<Value> = Vec::new();
+    let mut max_streak: i64 = 0;
+    if let Ok(resp) = state
+        .http
+        .get("https://api.worldquantbrain.com/users/self/activities/simulations")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                sims_ytd = v["ytd"]["value"].as_i64();
+                if let Some(arr) = v["records"]["records"].as_array() {
+                    sim_records = arr.clone();
+                    max_streak = sim_records.iter().filter(|r| r[1].as_i64().unwrap_or(0) > 0).count() as i64;
+                }
+            }
+        }
+    }
+
+    let mut subs_ytd: Option<i64> = None;
+    let mut sub_records: Vec<Value> = Vec::new();
+    if let Ok(resp) = state
+        .http
+        .get("https://api.worldquantbrain.com/users/self/activities/submissions")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                subs_ytd = v["ytd"]["value"].as_i64();
+                if let Some(arr) = v["records"]["records"].as_array() {
+                    sub_records = arr.clone();
+                }
+            }
+        }
+    }
+
+    // Compute real operator & field usage from logged-in account's BRAIN alphas
+    let (ops_per_alpha, ops_used, fields_per_alpha, fields_used) = {
+        use std::collections::HashSet;
+        let alphas = state.brain_alphas.read().await;
+        let n = alphas.len();
+        let mut total_ops: i64 = 0;
+        let mut uniq_ops: HashSet<String> = HashSet::new();
+        let mut total_fields: usize = 0;
+        let mut uniq_fields: HashSet<String> = HashSet::new();
+        for a in alphas.iter() {
+            total_ops += a["operatorCount"].as_i64().unwrap_or(0);
+            let expr = a["expression"].as_str().unwrap_or("");
+            let bytes = expr.as_bytes();
+            let mut i = 0;
+            let mut alpha_fields: HashSet<String> = HashSet::new();
+            while i < bytes.len() {
+                if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    let tok = &expr[start..i];
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'(' {
+                        uniq_ops.insert(tok.to_string());
+                    } else if tok != "true" && tok != "false" && tok != "subindustry" && tok != "industry" && tok != "sector" && tok != "market" && tok != "country" {
+                        alpha_fields.insert(tok.to_string());
+                        uniq_fields.insert(tok.to_string());
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            total_fields += alpha_fields.len();
+        }
+        if n > 0 {
+            (
+                ((total_ops as f64 / n as f64) * 100.0).round() / 100.0,
+                uniq_ops.len() as i64,
+                ((total_fields as f64 / n as f64) * 100.0).round() / 100.0,
+                uniq_fields.len() as i64,
+            )
+        } else {
+            (0.0, 0, 0.0, 0)
+        }
+    };
+
+    let mut consultant_eligible = false;
+    let mut value_factor: Option<f64> = None;
+    let mut osmosis: Option<f64> = None;
+    let mut combined_alpha: Option<f64> = None;
+    let mut combined_selected: Option<f64> = None;
+    let mut combined_pp: Option<f64> = None;
+    let mut community_points: Option<f64> = None;
+    let mut note: Option<String> = None;
+
+    if let Ok(resp) = state
+        .http
+        .get("https://api.worldquantbrain.com/users/self/consultant/summary")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                consultant_eligible = true;
+                value_factor = v["valueFactor"].as_f64();
+                osmosis = v["combinedOsmosisPerformance"].as_f64().or_else(|| v["osmosis"].as_f64());
+                combined_alpha = v["combinedAlphaPerformance"].as_f64();
+                combined_selected = v["combinedSelectedAlphaPerformance"].as_f64();
+                combined_pp = v["combinedPowerPoolAlphaPerformance"].as_f64();
+                community_points = v["communityActivity"].as_f64();
+                if let Some(gl) = v["geniusLevel"].as_str() {
+                    genius_level = Some(gl.to_string());
+                }
+            }
+        } else {
+            let lvl = level.as_deref().unwrap_or("BRONZE");
+            note = Some(format!(
+                "WorldQuant BRAIN Consultant tier required for Value Factor, Osmosis, Combined Alpha, and Community Points (current account level: {lvl}). Tie-breaker & activity metrics below are live from your {lvl} account."
+            ));
+        }
+    }
+
+    Json(json!({
+        "signedIn": true,
+        "userId": user_id,
+        "fullName": if full_name.is_empty() { Value::Null } else { json!(full_name) },
+        "level": level,
+        "geniusLevel": genius_level,
+        "consultantEligible": consultant_eligible,
+        "valueFactor": value_factor,
+        "osmosis": osmosis,
+        "combinedAlphaScore": combined_alpha,
+        "combinedSelectedAlpha": combined_selected,
+        "combinedPowerPoolAlpha": combined_pp,
+        "communityPoints": community_points,
+        "simulationsYtd": sims_ytd,
+        "submissionsYtd": subs_ytd,
+        "operatorsPerAlpha": ops_per_alpha,
+        "operatorsUsed": ops_used,
+        "fieldsPerAlpha": fields_per_alpha,
+        "fieldsUsed": fields_used,
+        "maxSimulationStreak": max_streak,
+        "simulationActivity": sim_records,
+        "submissionActivity": sub_records,
+        "note": note
     }))
 }

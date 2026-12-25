@@ -201,27 +201,27 @@ const SUBMITTABLE_PILL: Record<
     label: 'Power Pool',
     rank: 2,
     style: {
-      backgroundColor: 'rgba(34, 197, 94, 0.16)',
-      color: '#4ade80',
-      borderColor: 'rgba(34, 197, 94, 0.4)',
+      backgroundColor: 'var(--color-surface-2)',
+      color: 'var(--color-ink)',
+      borderColor: 'var(--color-hairline-strong)',
     },
   },
   regular: {
     label: 'Regular',
     rank: 1,
     style: {
-      backgroundColor: 'rgba(59, 130, 246, 0.16)',
-      color: '#60a5fa',
-      borderColor: 'rgba(59, 130, 246, 0.4)',
+      backgroundColor: 'var(--color-surface-2)',
+      color: 'var(--color-ink-muted)',
+      borderColor: 'var(--color-hairline)',
     },
   },
   unsubmittable: {
     label: 'unsubmit',
     rank: 0,
     style: {
-      backgroundColor: 'rgba(239, 68, 68, 0.16)',
-      color: '#f87171',
-      borderColor: 'rgba(239, 68, 68, 0.4)',
+      backgroundColor: 'transparent',
+      color: 'var(--color-ink-subtle)',
+      borderColor: 'var(--color-hairline)',
     },
   },
 }

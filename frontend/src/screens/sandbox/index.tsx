@@ -21,9 +21,9 @@ interface Message {
 }
 
 const MODELS = [
-  { id: 'gemini-flash-latest', label: 'Gemini Flash Latest' },
-  { id: 'gemma-4-31b-it', label: 'Gemma 4 31B' },
-  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
+  { id: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite' },
+  { id: 'gemini-flash-lite-latest', label: 'Gemini Flash Lite Latest' },
   { id: 'local-fastexpr', label: 'Local FastExpr Engine' },
 ] as const
 

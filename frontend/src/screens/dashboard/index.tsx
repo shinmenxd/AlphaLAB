@@ -10,9 +10,34 @@ import { fmt } from '@/lib/format'
 
 type QuarterStanding = components['schemas']['QuarterStanding']
 
+interface GeniusMetrics {
+  signedIn: boolean
+  userId: string | null
+  fullName: string | null
+  level: string | null
+  geniusLevel: string | null
+  consultantEligible: boolean
+  valueFactor: number | null
+  osmosis: number | null
+  combinedAlphaScore: number | null
+  combinedSelectedAlpha: number | null
+  combinedPowerPoolAlpha: number | null
+  communityPoints: number | null
+  simulationsYtd: number | null
+  submissionsYtd: number | null
+  operatorsPerAlpha: number | null
+  operatorsUsed: number | null
+  fieldsPerAlpha: number | null
+  fieldsUsed: number | null
+  maxSimulationStreak: number | null
+  simulationActivity: [string, number][]
+  submissionActivity: [string, number][]
+  note: string | null
+}
+
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
-import { ErrorNotice, LINK, Page, Panel, Progress, Skeleton, TEXT_TONE, type Tone } from '@/ui/kit'
+import { ErrorNotice, LINK, Metric, Page, Panel, Progress, Skeleton, TEXT_TONE, type Tone } from '@/ui/kit'
 import { GettingStarted } from './getting-started'
 import { GoalsAndTiers } from './goals-and-tiers'
 import { RunToday } from './run-today'
@@ -30,6 +55,12 @@ export function DashboardScreen() {
     queryKey: ['quarter'],
     queryFn: () => http.get<QuarterStanding>('/api/quarter'),
     staleTime: 10 * 60 * 1000,
+  })
+
+  const genius = useQuery({
+    queryKey: ['account', 'genius'],
+    queryFn: () => http.get<GeniusMetrics>('/api/account/genius'),
+    staleTime: 5 * 60 * 1000,
   })
 
   return (
@@ -152,6 +183,117 @@ export function DashboardScreen() {
 
       <SignalsChart />
 
+      <Panel
+        title={`BRAIN Genius & Performance${genius.data?.geniusLevel ? ` · ${genius.data.geniusLevel}` : genius.data?.level ? ` · ${genius.data.level}` : ''}`}
+        description={
+          genius.data?.note ??
+          'Live WorldQuant BRAIN Value Factor, Osmosis, Combined Scores, and Community Points for the logged-in account.'
+        }
+        bodyClassName="flex flex-col gap-4"
+      >
+        {genius.isPending ? (
+          <Skeleton className="h-32" label="Loading account metrics" />
+        ) : genius.isError ? (
+          <ErrorNotice error={genius.error} title="Could not load BRAIN performance metrics" />
+        ) : (
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
+              <Metric
+                boxed
+                label="Value Factor"
+                value={genius.data?.valueFactor != null ? fmt.ratio(genius.data.valueFactor) : '—'}
+                hint={genius.data?.consultantEligible ? 'Live BRAIN Value Factor' : `Level: ${genius.data?.level ?? 'BRONZE'}`}
+              />
+              <Metric
+                boxed
+                label="Osmosis"
+                value={genius.data?.osmosis != null ? fmt.ratio(genius.data.osmosis) : '—'}
+                hint="Combined Osmosis Performance"
+              />
+              <Metric
+                boxed
+                label="Combined Alpha Score"
+                value={genius.data?.combinedAlphaScore != null ? fmt.ratio(genius.data.combinedAlphaScore) : '—'}
+                hint="Combined Alpha Performance"
+              />
+              <Metric
+                boxed
+                label="Combined Selected Alpha"
+                value={genius.data?.combinedSelectedAlpha != null ? fmt.ratio(genius.data.combinedSelectedAlpha) : '—'}
+                hint="Refreshed monthly"
+              />
+              <Metric
+                boxed
+                label="Combined Power Pool Alpha"
+                value={genius.data?.combinedPowerPoolAlpha != null ? fmt.ratio(genius.data.combinedPowerPoolAlpha) : '—'}
+                hint="Combined Power Pool Performance"
+              />
+              <Metric
+                boxed
+                label="Community Points"
+                value={genius.data?.communityPoints != null ? fmt.ratio(genius.data.communityPoints) : '—'}
+                hint={
+                  genius.data?.simulationsYtd != null
+                    ? `${fmt.int(genius.data.simulationsYtd)} sims · ${fmt.int(genius.data.submissionsYtd ?? 0)} submitted`
+                    : 'Community activity'
+                }
+              />
+            </div>
+
+            <div>
+              <h3 className="mb-2 text-xs font-medium tracking-wider text-ink-subtle uppercase">
+                Tie Breaker Criteria
+              </h3>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                <Metric
+                  boxed
+                  label="Operators per Alpha"
+                  value={genius.data?.operatorsPerAlpha != null ? fmt.ratio(genius.data.operatorsPerAlpha) : '—'}
+                />
+                <Metric
+                  boxed
+                  label="Operators used"
+                  value={genius.data?.operatorsUsed != null ? fmt.int(genius.data.operatorsUsed) : '—'}
+                />
+                <Metric
+                  boxed
+                  label="Fields per Alpha"
+                  value={genius.data?.fieldsPerAlpha != null ? fmt.ratio(genius.data.fieldsPerAlpha) : '—'}
+                />
+                <Metric
+                  boxed
+                  label="Fields used"
+                  value={genius.data?.fieldsUsed != null ? fmt.int(genius.data.fieldsUsed) : '—'}
+                />
+                <Metric
+                  boxed
+                  label="Community activity"
+                  value={genius.data?.communityPoints != null ? fmt.ratio(genius.data.communityPoints) : '—'}
+                />
+                <Metric
+                  boxed
+                  label="Max simulation streak"
+                  value={genius.data?.maxSimulationStreak != null ? fmt.int(genius.data.maxSimulationStreak) : '—'}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+              <ActivityHeatmap
+                title="Simulation activity"
+                records={genius.data?.simulationActivity ?? []}
+                tone="sim"
+              />
+              <ActivityHeatmap
+                title="Submission activity"
+                records={genius.data?.submissionActivity ?? []}
+                tone="sub"
+              />
+            </div>
+          </>
+        )}
+      </Panel>
+
       <GoalsAndTiers submitted={quarter.data?.submitted ?? 0} quarterLabel={quarter.data?.label} />
     </Page>
   )
@@ -244,4 +386,67 @@ function StatTile({
 function ResetCountdown({ seconds, since }: { seconds: number; since: number }) {
   const now = useNow(1000)
   return <span className="num">{fmt.countdown(seconds - Math.max(0, (now - since) / 1000))}</span>
+}
+
+function ActivityHeatmap({
+  title,
+  records,
+  tone,
+}: {
+  title: string
+  records: [string, number][]
+  tone: 'sim' | 'sub'
+}) {
+  const byDate = new Map(records.map(([d, v]) => [d, v]))
+  const cells: { date: string; count: number }[] = []
+  const end = new Date('2026-12-31T00:00:00Z')
+  for (let i = 90; i >= 0; i--) {
+    const dt = new Date(end.getTime() - i * 86400_000)
+    const key = dt.toISOString().slice(0, 10)
+    cells.push({ date: key, count: byDate.get(key) ?? 0 })
+  }
+  const activeDays = cells.filter((c) => c.count > 0).length
+  return (
+    <div className="rounded-lg border border-hairline bg-surface-1 p-3">
+      <div className="mb-2 flex items-center justify-between text-caption">
+        <span className="font-medium text-ink">{title}</span>
+        <span className="text-ink-subtle">{fmt.int(activeDays)} active days (Q4 2026)</span>
+      </div>
+      <div className="grid grid-flow-col grid-rows-7 gap-1 overflow-x-auto py-1">
+        {cells.map((c) => {
+          const active = c.count > 0
+          const bgStyle = !active
+            ? undefined
+            : {
+                backgroundColor:
+                  tone === 'sim'
+                    ? c.count > 20
+                      ? '#3b82f6'
+                      : 'rgba(59, 130, 246, 0.55)'
+                    : '#22c55e',
+              }
+          return (
+            <div
+              key={c.date}
+              title={`${c.date}: ${c.count}`}
+              style={bgStyle}
+              className={cn('size-3 rounded-[2px]', !active && 'bg-surface-3')}
+            />
+          )
+        })}
+      </div>
+      <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-subtle">
+        <span className="flex items-center gap-1">
+          <span className="inline-block size-2.5 rounded-[2px] bg-surface-3" /> No activity
+        </span>
+        <span className="flex items-center gap-1">
+          <span
+            style={{ backgroundColor: tone === 'sim' ? '#3b82f6' : '#22c55e' }}
+            className="inline-block size-2.5 rounded-[2px]"
+          />
+          {tone === 'sim' ? 'Simulated' : 'Submitted'}
+        </span>
+      </div>
+    </div>
+  )
 }
