@@ -678,10 +678,6 @@ async fn api_llm_provider_models(Path(provider): Path<String>) -> Json<Value> {
             json!({ "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash", "requestsPerMinute": 15, "requestsPerDay": 1500, "resetTimezone": "America/Los_Angeles" }),
             json!({ "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro", "requestsPerMinute": 5, "requestsPerDay": 100, "resetTimezone": "America/Los_Angeles" }),
         ],
-        "freemodel" => vec![
-            json!({ "id": "deepseek-r1", "label": "DeepSeek R1 (1M Free)", "requestsPerMinute": 30, "requestsPerDay": 2000, "resetTimezone": "UTC" }),
-            json!({ "id": "qwen-2.5-coder-32b", "label": "Qwen 2.5 Coder 32B", "requestsPerMinute": 30, "requestsPerDay": 2000, "resetTimezone": "UTC" }),
-        ],
         "groq" => vec![
             json!({ "id": "llama-3.3-70b-versatile", "label": "Llama 3.3 70B", "requestsPerMinute": 30, "requestsPerDay": 1000, "resetTimezone": "UTC" }),
         ],
@@ -707,7 +703,7 @@ async fn no_store_api(req: Request<Body>, next: Next) -> Response {
 async fn api_chat_options() -> Json<Value> {
     Json(json!({
         "defaultReasoning": "medium",
-        "note": "Powered by Kibo AI (Gemini / Freemodel.in / Local)",
+        "note": "Powered by Kibo AI (Gemini / Local)",
         "reasoning": [
             { "id": "low", "label": "Fast" },
             { "id": "medium", "label": "Balanced" },
@@ -1759,18 +1755,9 @@ async fn api_catalog_pyramids() -> Json<Value> {
 
 async fn api_llm_providers() -> Json<Value> {
     Json(json!({
-        "default": "freemodel",
+        "default": "gemini",
         "paidNote": "",
         "providers": [
-            {
-                "id": "freemodel",
-                "label": "Freemodel.in (1M Free Tokens)",
-                "keyHint": "fm_...",
-                "limitsUrl": "https://freemodel.in",
-                "onboardingUrl": "https://freemodel.in",
-                "paid": false,
-                "tierNote": "1,000,000 free tokens for Alpha generation"
-            },
             {
                 "id": "gemini",
                 "label": "Google Gemini",

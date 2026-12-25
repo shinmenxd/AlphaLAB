@@ -13,11 +13,11 @@ type QuarterStanding = components['schemas']['QuarterStanding']
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
 import { ErrorNotice, LINK, Page, Panel, Progress, Skeleton, TEXT_TONE, type Tone } from '@/ui/kit'
+import { AlphaSandbox } from './alpha-sandbox'
 import { GettingStarted } from './getting-started'
 import { GoalsAndTiers } from './goals-and-tiers'
 import { RunToday } from './run-today'
 import { SignalsChart } from './signals-chart'
-import { WorkInFlight } from './work'
 
 const DAY_SECONDS = 24 * 60 * 60
 const TILE_LINK = cn(LINK, 'whitespace-nowrap')
@@ -151,11 +151,11 @@ export function DashboardScreen() {
         />
       </div>
 
+      <AlphaSandbox />
+
       <SignalsChart />
 
       <GoalsAndTiers submitted={quarter.data?.submitted ?? 0} quarterLabel={quarter.data?.label} />
-
-      <WorkInFlight />
     </Page>
   )
 }

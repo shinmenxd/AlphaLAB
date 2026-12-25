@@ -101,12 +101,6 @@ export function Providers() {
 
 const PRESET_ENDPOINTS = [
   {
-    id: 'freemodel',
-    label: 'Freemodel.in (1M Free Tokens)',
-    baseUrl: 'https://api.freemodel.in/v1',
-    model: 'deepseek-r1',
-  },
-  {
     id: 'ollama',
     label: 'Ollama (Local)',
     baseUrl: 'http://localhost:11434/v1',
@@ -120,7 +114,7 @@ const PRESET_ENDPOINTS = [
   },
   {
     id: 'custom',
-    label: 'Custom 3rd-Party API',
+    label: 'Custom Local / 3rd-Party API',
     baseUrl: '',
     model: '',
   },
@@ -141,9 +135,15 @@ function LocalThirdPartyConnect() {
     }
   })()
 
-  const [preset, setPreset] = useState(saved?.preset ?? 'freemodel')
-  const [baseUrl, setBaseUrl] = useState(saved?.baseUrl ?? 'https://api.freemodel.in/v1')
-  const [model, setModel] = useState(saved?.model ?? 'deepseek-r1')
+  const [preset, setPreset] = useState(
+    saved?.preset && saved.preset !== 'freemodel' ? saved.preset : 'ollama',
+  )
+  const [baseUrl, setBaseUrl] = useState(
+    saved?.baseUrl && !saved.baseUrl.includes('freemodel.in')
+      ? saved.baseUrl
+      : 'http://localhost:11434/v1',
+  )
+  const [model, setModel] = useState(saved?.model ?? 'qwen2.5-coder:14b')
   const [apiKey, setApiKey] = useState(saved?.apiKey ?? '')
   const [connected, setConnected] = useState(saved?.connected ?? false)
 
@@ -180,7 +180,7 @@ function LocalThirdPartyConnect() {
               {connected && <Badge>Connected</Badge>}
             </div>
             <p className="text-caption text-ink-subtle">
-              Connect Freemodel.in (1M free tokens), Ollama, LM Studio, or any OpenAI-compatible endpoint to generate better Alphas.
+              Connect Ollama, LM Studio, or any local OpenAI-compatible endpoint for Alpha generation.
             </p>
           </div>
         </div>
@@ -206,14 +206,14 @@ function LocalThirdPartyConnect() {
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         <Field label="Base URL">
           <Input
-            placeholder="https://api.freemodel.in/v1"
+            placeholder="http://localhost:11434/v1"
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
           />
         </Field>
         <Field label="Model ID">
           <Input
-            placeholder="deepseek-r1"
+            placeholder="qwen2.5-coder:14b"
             value={model}
             onChange={(e) => setModel(e.target.value)}
           />
@@ -221,7 +221,7 @@ function LocalThirdPartyConnect() {
         <Field label="API Key (optional for local)">
           <Input
             type="password"
-            placeholder="fm_..."
+            placeholder="sk-..."
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
           />
