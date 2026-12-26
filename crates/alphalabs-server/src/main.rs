@@ -1773,8 +1773,148 @@ async fn api_catalog_field_search(
     Json(Value::Array(out))
 }
 
+fn infer_field_taxonomy(
+    id: &str,
+    field_meta: &std::collections::HashMap<String, (String, String, String)>,
+    dataset_meta: &std::collections::HashMap<String, (String, String, String)>,
+) -> (String, String, String) {
+    let lower = id.to_ascii_lowercase();
+    if let Some(meta) = field_meta.get(&lower) {
+        return meta.clone();
+    }
+    if let Some((prefix, _)) = lower.split_once('_')
+        && let Some(meta) = dataset_meta.get(prefix)
+    {
+        return meta.clone();
+    }
+    if lower.starts_with("fnd") || lower.starts_with("fn_") {
+        return (
+            "Fundamental".into(),
+            "Financial Statements".into(),
+            lower.split('_').next().unwrap_or("fundamental").to_string(),
+        );
+    }
+    if lower.starts_with("anl") || lower.starts_with("est") {
+        return (
+            "Analyst".into(),
+            "Analyst Estimates".into(),
+            lower.split('_').next().unwrap_or("analyst").to_string(),
+        );
+    }
+    if lower.starts_with("nws") || lower.starts_with("news") {
+        return (
+            "News".into(),
+            "News Data".into(),
+            lower.split('_').next().unwrap_or("news").to_string(),
+        );
+    }
+    if lower.starts_with("opt") {
+        return (
+            "Option".into(),
+            "Option Metrics".into(),
+            lower.split('_').next().unwrap_or("option").to_string(),
+        );
+    }
+    if lower.starts_with("mdl") {
+        return (
+            "Model".into(),
+            "Risk & Factor Models".into(),
+            lower.split('_').next().unwrap_or("model").to_string(),
+        );
+    }
+    if lower.starts_with("scl") || lower.starts_with("snt") || lower.starts_with("social") {
+        return (
+            "Social Media".into(),
+            "Sentiment".into(),
+            lower
+                .split('_')
+                .next()
+                .unwrap_or("social_media")
+                .to_string(),
+        );
+    }
+    if matches!(
+        lower.as_str(),
+        "close"
+            | "open"
+            | "high"
+            | "low"
+            | "volume"
+            | "vwap"
+            | "returns"
+            | "cap"
+            | "adv20"
+            | "sharesout"
+            | "split"
+            | "dividend"
+    ) || lower.starts_with("pv")
+        || lower.starts_with("adv")
+    {
+        return (
+            "Price Volume".into(),
+            "Market Data".into(),
+            "Price Volume Data".into(),
+        );
+    }
+    if matches!(
+        lower.as_str(),
+        "sector" | "industry" | "subindustry" | "country" | "exchange" | "market" | "currency"
+    ) {
+        return (
+            "Grouping & Universe".into(),
+            "Classifications".into(),
+            "GICS & Market Groups".into(),
+        );
+    }
+    (
+        "Other Fields".into(),
+        "General".into(),
+        "Uncategorized".into(),
+    )
+}
+
 async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    let catalog_fields = state.brain_fields.read().await;
+    let catalog_datasets = state.brain_datasets.read().await;
+    let mut field_meta: HashMap<String, (String, String, String)> = HashMap::new();
+    for f in catalog_fields.iter() {
+        let Some(id) = f["id"].as_str() else {
+            continue;
+        };
+        let cat = f["category"]["name"]
+            .as_str()
+            .unwrap_or("Other Fields")
+            .to_string();
+        let subcat = f["subcategory"]["name"]
+            .as_str()
+            .unwrap_or("General")
+            .to_string();
+        let ds = f["dataset"]["name"]
+            .as_str()
+            .or_else(|| f["dataset"]["id"].as_str())
+            .unwrap_or("Uncategorized")
+            .to_string();
+        field_meta.insert(id.to_ascii_lowercase(), (cat, subcat, ds));
+    }
+    let mut dataset_meta: HashMap<String, (String, String, String)> = HashMap::new();
+    for d in catalog_datasets.iter() {
+        let Some(id) = d["id"].as_str() else {
+            continue;
+        };
+        let cat = d["category"]["name"]
+            .as_str()
+            .unwrap_or("Other Fields")
+            .to_string();
+        let subcat = d["subcategory"]["name"]
+            .as_str()
+            .unwrap_or("General")
+            .to_string();
+        let name = d["name"].as_str().unwrap_or(id).to_string();
+        dataset_meta.insert(id.to_ascii_lowercase(), (cat, subcat, name));
+    }
+    drop(catalog_datasets);
+
     let real = state.brain_alphas.read().await;
     if !real.is_empty() {
         let total = real.len();
@@ -1815,8 +1955,17 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
         field_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let fields: Vec<Value> = field_list
             .into_iter()
-            .take(150)
-            .map(|(name, count)| json!({ "name": name, "count": count }))
+            .take(300)
+            .map(|(name, count)| {
+                let (cat, subcat, ds) = infer_field_taxonomy(&name, &field_meta, &dataset_meta);
+                json!({
+                    "name": name,
+                    "count": count,
+                    "category": cat,
+                    "subcategory": subcat,
+                    "dataset": ds,
+                })
+            })
             .collect();
         let scopes: Vec<Value> = scope_map
             .into_iter()
@@ -1847,14 +1996,22 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
             "fields": fields
         }));
     }
-    let catalog_fields = state.brain_fields.read().await;
     let mut seen_fields = BTreeSet::new();
     let fallback_fields: Vec<Value> = catalog_fields
         .iter()
         .filter_map(|f| f["id"].as_str())
         .filter(|id| seen_fields.insert(id.to_ascii_lowercase()))
-        .take(40)
-        .map(|id| json!({ "name": id, "count": 0 }))
+        .take(80)
+        .map(|id| {
+            let (cat, subcat, ds) = infer_field_taxonomy(id, &field_meta, &dataset_meta);
+            json!({
+                "name": id,
+                "count": 0,
+                "category": cat,
+                "subcategory": subcat,
+                "dataset": ds,
+            })
+        })
         .collect();
     Json(json!({
         "backfilling": false,
