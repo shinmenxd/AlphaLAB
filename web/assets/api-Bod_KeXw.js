@@ -1,1 +1,0 @@
-import{Gn as e}from"./kit-DsIT39oj.js";var t=`/api/tools/paste-alphas`,n={read:n=>e.post(`${t}/read`,n),preview:(n,r)=>e.post(`${t}/preview`,n,r),addTask:n=>e.post(`${t}/tasks`,n),copy:n=>e.post(`${t}/tasks/${n}/copy`,{})};export{n as t};

@@ -57,6 +57,7 @@ struct AppState {
     brain_operators: RwLock<Vec<Value>>,
     brain_markets: RwLock<Vec<Value>>,
     brain_fields_total: RwLock<usize>,
+    sync_progress: RwLock<Option<Value>>,
     sims_used_today: RwLock<i64>,
     sims_limit: RwLock<i64>,
     chat_history: RwLock<Vec<Value>>,
@@ -310,6 +311,7 @@ async fn main() -> anyhow::Result<()> {
         brain_operators: RwLock::new(vec![]),
         brain_markets: RwLock::new(vec![]),
         brain_fields_total: RwLock::new(0),
+        sync_progress: RwLock::new(None),
         sims_used_today: RwLock::new(0),
         sims_limit: RwLock::new(initial_limit),
         chat_history: RwLock::new(load_chat_history()),
@@ -488,7 +490,7 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "scope": primary_scope,
             "synced": field_count > 0,
             "fields": field_count,
-            "running": null,
+            "running": *state.sync_progress.read().await,
             "anySynced": field_count > 0
         }
     }))
@@ -934,11 +936,19 @@ async fn api_chat_options() -> Json<Value> {
 }
 
 #[derive(Deserialize)]
+struct ChatImage {
+    #[serde(rename = "mimeType")]
+    mime_type: String,
+    data: String,
+}
+
+#[derive(Deserialize)]
 struct ChatReq {
     text: String,
     model: Option<String>,
     thread_id: Option<i64>,
     reasoning: Option<String>,
+    images: Option<Vec<ChatImage>>,
 }
 
 async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Json<Value> {
@@ -973,11 +983,24 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
                     field_sample.join(", ")
                 )
             };
+            let mut parts = vec![json!({
+                "text": format!("You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked. If the user pastes data fields, descriptions, or sample outputs, always include a clean FastExpr template expression inside a ```fastexpr code block using those exact field names so the user can load it directly into Template Lab.{ctx}\n\nUser: {}", req.text)
+            })];
+            if let Some(imgs) = &req.images {
+                for img in imgs.iter().take(4) {
+                    if !img.data.is_empty() {
+                        parts.push(json!({
+                            "inlineData": {
+                                "mimeType": img.mime_type,
+                                "data": img.data
+                            }
+                        }));
+                    }
+                }
+            }
             let payload = json!({
                 "contents": [{
-                    "parts": [{
-                        "text": format!("You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.{ctx}\n\nUser: {}", req.text)
-                    }]
+                    "parts": parts
                 }]
             });
             let candidates = [
@@ -1073,18 +1096,52 @@ async fn api_chat_threads_clear(State(state): State<Arc<AppState>>) -> StatusCod
 }
 
 async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
-    if *state.signed_in.read().await
-        && let Ok(resp) = state
-            .http
-            .get("https://api.worldquantbrain.com/competitions")
-            .send()
+    if *state.signed_in.read().await {
+        let mut all_comps: Vec<Value> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for page in 0..3 {
+            let offset = page * 50;
+            let path = format!("/competitions?limit=50&offset={offset}");
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(body) => {
+                    if let Some(results) = body.get("results").and_then(|v| v.as_array()) {
+                        if results.is_empty() {
+                            break;
+                        }
+                        for c in results {
+                            if let Some(id) = c["id"].as_str()
+                                && seen.insert(id.to_string())
+                            {
+                                all_comps.push(c.clone());
+                            }
+                        }
+                        if results.len() < 50 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Ok(mine) = state
+            .brain
+            .get_json::<Value>("/users/self/competitions?limit=50&offset=0")
             .await
-        && resp.status().is_success()
-        && let Ok(body) = resp.json::<Value>().await
-        && let Some(results) = body.get("results").and_then(|v| v.as_array())
-        && !results.is_empty()
-    {
-        return Json(json!({ "competitions": results }));
+            && let Some(results) = mine.get("results").and_then(|v| v.as_array())
+        {
+            for c in results {
+                if let Some(id) = c["id"].as_str()
+                    && seen.insert(id.to_string())
+                {
+                    all_comps.push(c.clone());
+                }
+            }
+        }
+        if !all_comps.is_empty() {
+            return Json(json!({ "competitions": all_comps }));
+        }
     }
     Json(json!({ "competitions": state.competitions }))
 }
@@ -1886,13 +1943,67 @@ async fn api_portfolio_members(State(state): State<Arc<AppState>>) -> Json<Value
 }
 
 async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let real = state.brain_alphas.read().await;
-    let ids: Vec<String> = real
+    let subs: Vec<Value> = {
+        let real = state.brain_alphas.read().await;
+        real.iter()
+            .filter(|a| a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string())
+            .cloned()
+            .collect()
+    };
+    let count = subs.len();
+    let ids: Vec<String> = subs
         .iter()
-        .filter(|a| a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string())
-        .filter_map(|a| a["alphaId"].as_str().map(|s| s.to_string()))
+        .filter_map(|a| a["alphaId"].as_str().map(str::to_string))
         .collect();
-    let count = ids.len();
+
+    let avg = |key: &str| -> f64 {
+        if count == 0 {
+            return 0.0;
+        }
+        let sum: f64 = subs.iter().filter_map(|a| a[key].as_f64()).sum();
+        ((sum / count as f64) * 10000.0).round() / 10000.0
+    };
+
+    let mut combined_map: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
+    if *state.signed_in.read().await && !ids.is_empty() {
+        let mut set = tokio::task::JoinSet::new();
+        for id in ids.iter().take(10).cloned() {
+            let brain = state.brain.clone();
+            set.spawn(async move {
+                let path = format!("/alphas/{id}/recordsets/pnl");
+                brain.get_json::<Value>(&path).await.ok()
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(v)) = res
+                && let Some(records) = v["records"].as_array()
+            {
+                for row in records {
+                    if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
+                        *combined_map.entry(d.to_string()).or_insert(0.0) += p;
+                    }
+                }
+            }
+        }
+    }
+
+    let dates: Vec<String> = combined_map.keys().cloned().collect();
+    let curve: Vec<f64> = combined_map.values().copied().collect();
+    let after_cost_curve: Vec<f64> = curve.iter().map(|v| v * 0.998).collect();
+    let days = dates.len();
+    let total_pnl = curve.last().copied().unwrap_or(0.0);
+
+    let in_sample_stats = json!({
+        "days": days,
+        "sharpe": avg("sharpe"),
+        "fitness": avg("fitness"),
+        "turnover": avg("turnover"),
+        "returns": avg("returns"),
+        "drawdown": avg("drawdown"),
+        "margin": avg("margin"),
+        "pnl": total_pnl
+    });
     let empty_stats = json!({
         "days": 0,
         "sharpe": 0.0,
@@ -1906,18 +2017,18 @@ async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value
     Json(json!({
         "alphas": count,
         "ids": ids,
-        "dates": [],
-        "curve": [],
-        "afterCostCurve": [],
+        "dates": dates,
+        "curve": curve,
+        "afterCostCurve": after_cost_curve,
         "correlation": [],
         "measuredPairs": 0,
         "missing": [],
         "highest": null,
         "lowest": null,
         "topPairs": [],
-        "periods": { "inSample": "", "train": "", "test": "" },
-        "stats": { "inSample": empty_stats, "train": empty_stats, "test": empty_stats },
-        "afterCost": { "inSample": empty_stats, "train": empty_stats, "test": empty_stats },
+        "periods": { "inSample": "5Y", "train": "", "test": "" },
+        "stats": { "inSample": in_sample_stats.clone(), "train": empty_stats.clone(), "test": empty_stats.clone() },
+        "afterCost": { "inSample": in_sample_stats, "train": empty_stats.clone(), "test": empty_stats },
         "testStart": null,
         "yearly": [],
         "problem": null
@@ -1987,12 +2098,47 @@ async fn api_catalog_markets(State(state): State<Arc<AppState>>) -> Json<Value> 
 }
 
 async fn api_catalog_sync_all(State(state): State<Arc<AppState>>) -> Json<Value> {
-    if *state.signed_in.read().await {
-        fetch_brain_account_data(&state).await;
+    let already_running = state
+        .sync_progress
+        .read()
+        .await
+        .as_ref()
+        .and_then(|p| p["status"].as_str())
+        == Some("RUNNING");
+    if *state.signed_in.read().await && !already_running {
+        *state.sync_progress.write().await = Some(json!({
+            "status": "RUNNING",
+            "totalMarkets": 0,
+            "doneMarkets": 0,
+            "currentMarket": "Starting sync...",
+            "elapsedSeconds": 0,
+            "etaSeconds": null,
+            "percent": 0
+        }));
+        let st = state.clone();
+        tokio::spawn(async move {
+            fetch_brain_account_data(&st).await;
+        });
     }
     Json(json!({
         "taskId": "catalog-sync",
         "runId": 1
+    }))
+}
+
+async fn api_catalog_sync_progress(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let guard = state.sync_progress.read().await;
+    if let Some(ref val) = *guard {
+        return Json(val.clone());
+    }
+    Json(json!({
+        "status": "IDLE",
+        "totalMarkets": 0,
+        "doneMarkets": 0,
+        "currentMarket": null,
+        "elapsedSeconds": 0,
+        "etaSeconds": null,
+        "percent": 0
     }))
 }
 
@@ -2384,7 +2530,19 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let mut all_datasets: Vec<Value> = Vec::new();
     let mut all_fields: Vec<Value> = Vec::new();
     let mut total_fields_sum = 0usize;
-    let mut market_rows: Vec<Value> = Vec::with_capacity(discovered_markets.len());
+    let total_markets = discovered_markets.len();
+    let mut market_rows: Vec<Value> = Vec::with_capacity(total_markets);
+    let sync_started = std::time::Instant::now();
+
+    *state.sync_progress.write().await = Some(json!({
+        "status": "RUNNING",
+        "totalMarkets": total_markets,
+        "doneMarkets": 0,
+        "currentMarket": discovered_markets.first().map(|(r, d, u)| format!("{r} D{d} {u}")),
+        "elapsedSeconds": 0,
+        "etaSeconds": (total_markets as u64) * 2,
+        "percent": 0
+    }));
 
     // Sync datasets & fields across all discovered markets (chunks of 4)
     for chunk in discovered_markets.chunks(4) {
@@ -2457,6 +2615,27 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                 "fields": m_fields
             }));
         }
+        let done_markets = market_rows.len();
+        let elapsed = sync_started.elapsed().as_secs();
+        let eta = if done_markets > 0 && done_markets < total_markets {
+            Some((elapsed.max(1) * (total_markets - done_markets) as u64) / (done_markets as u64))
+        } else {
+            Some(0)
+        };
+        let percent = if total_markets > 0 {
+            (done_markets * 100) / total_markets
+        } else {
+            100
+        };
+        *state.sync_progress.write().await = Some(json!({
+            "status": "RUNNING",
+            "totalMarkets": total_markets,
+            "doneMarkets": done_markets,
+            "currentMarket": market_rows.last().map(|m| format!("{} D{} {}", m["region"].as_str().unwrap_or(""), m["delay"].as_i64().unwrap_or(1), m["universe"].as_str().unwrap_or(""))),
+            "elapsedSeconds": elapsed,
+            "etaSeconds": eta,
+            "percent": percent
+        }));
     }
 
     let ds_count = all_datasets.len();
@@ -2469,6 +2648,15 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     }
     *state.brain_fields_total.write().await = fld_count;
     *state.brain_markets.write().await = market_rows;
+    *state.sync_progress.write().await = Some(json!({
+        "status": "COMPLETE",
+        "totalMarkets": total_markets,
+        "doneMarkets": total_markets,
+        "currentMarket": null,
+        "elapsedSeconds": sync_started.elapsed().as_secs(),
+        "etaSeconds": 0,
+        "percent": 100
+    }));
 
     let (ops_res, sim_res) = tokio::join!(
         state.brain.get_json::<Value>("/operators"),
@@ -3608,6 +3796,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/catalog/size", get(api_catalog_size))
         .route("/api/catalog/markets", get(api_catalog_markets))
         .route("/api/catalog/sync-all", post(api_catalog_sync_all))
+        .route("/api/catalog/sync-progress", get(api_catalog_sync_progress))
         .route("/api/catalog/counts", get(api_catalog_counts))
         .route("/api/catalog/stats", get(api_catalog_stats))
         .route("/api/catalog/facets", post(api_catalog_facets))
@@ -3762,6 +3951,7 @@ mod tests {
             brain_operators: RwLock::new(vec![]),
             brain_markets: RwLock::new(vec![]),
             brain_fields_total: RwLock::new(0),
+            sync_progress: RwLock::new(None),
             sims_used_today: RwLock::new(0),
             sims_limit: RwLock::new(400),
             chat_history: RwLock::new(vec![]),
