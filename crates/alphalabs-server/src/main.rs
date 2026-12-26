@@ -1136,6 +1136,7 @@ async fn api_lab_tasks_submittable() -> Json<Value> {
 }
 
 async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
+    use std::collections::{BTreeMap, BTreeSet};
     let real = state.brain_alphas.read().await;
     if !real.is_empty() {
         let total = real.len();
@@ -1144,10 +1145,43 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
             .filter(|a| a["status"].as_str() == Some("ACTIVE"))
             .count();
         let unsubmitted = total.saturating_sub(submitted);
-        let best_sharpe = real
-            .iter()
-            .filter_map(|a| a["sharpe"].as_f64())
-            .fold(0.0_f64, f64::max);
+        let mut scope_map: BTreeMap<(String, i64, String), (usize, f64)> = BTreeMap::new();
+        let mut tag_set: BTreeSet<String> = BTreeSet::new();
+        for a in real.iter() {
+            let region = a["region"].as_str().unwrap_or("USA").to_string();
+            let delay = a["delay"].as_i64().unwrap_or(1);
+            let universe = a["universe"].as_str().unwrap_or("TOP3000").to_string();
+            let sharpe = a["sharpe"].as_f64().unwrap_or(0.0);
+            let entry = scope_map
+                .entry((region, delay, universe))
+                .or_insert((0, 0.0));
+            entry.0 += 1;
+            if sharpe > entry.1 {
+                entry.1 = sharpe;
+            }
+            if let Some(tags) = a["tags"].as_array() {
+                for t in tags {
+                    if let Some(s) = t.as_str().filter(|s| !s.is_empty()) {
+                        tag_set.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        let scopes: Vec<Value> = scope_map
+            .into_iter()
+            .map(|((region, delay, universe), (cnt, best_sharpe))| {
+                json!({
+                    "region": region,
+                    "delay": delay,
+                    "universe": universe,
+                    "instrument_type": "EQUITY",
+                    "alphas": cnt,
+                    "scored": cnt,
+                    "best_sharpe": best_sharpe
+                })
+            })
+            .collect();
+        let tags: Vec<String> = tag_set.into_iter().collect();
         return Json(json!({
             "backfilling": false,
             "counts": {
@@ -1156,19 +1190,9 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "unsubmitted": unsubmitted,
                 "withPnl": total
             },
-            "lastSync": "2026-12-25T16:30:00Z",
-            "scopes": [
-                {
-                    "region": "USA",
-                    "delay": 1,
-                    "universe": "TOP3000",
-                    "instrument_type": "EQUITY",
-                    "alphas": total,
-                    "scored": total,
-                    "best_sharpe": best_sharpe
-                }
-            ],
-            "tags": ["power-pool", "momentum", "reversion"]
+            "lastSync": unix_timestamp_string(),
+            "scopes": scopes,
+            "tags": tags
         }));
     }
     Json(json!({
@@ -1185,6 +1209,36 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+fn unix_timestamp_string() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!("{secs}")
+}
+
+async fn api_vault_sync(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if *state.signed_in.read().await {
+        fetch_brain_account_data(&state).await;
+    }
+    let count = state.brain_alphas.read().await.len();
+    tracing::info!(alphas = count, "vault sync completed");
+    Json(json!({
+        "taskId": "vault-sync",
+        "since": unix_timestamp_string(),
+        "alphas": count
+    }))
+}
+
+async fn api_portfolio_sync(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if *state.signed_in.read().await {
+        fetch_brain_account_data(&state).await;
+    }
+    Json(json!({
+        "taskId": "portfolio-sync"
+    }))
+}
+
 async fn api_vault_alphas_query(
     State(state): State<Arc<AppState>>,
     body: Option<Json<Value>>,
@@ -1193,8 +1247,161 @@ async fn api_vault_alphas_query(
     let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
     let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
     let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let total = real.len();
-    let slice: Vec<Value> = real.iter().skip(offset).take(limit).cloned().collect();
+    let submitted_filter = req.get("submitted").and_then(|v| v.as_bool());
+    let regions: Vec<String> = req
+        .get("regions")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let delays: Vec<i64> = req
+        .get("delays")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    let universes: Vec<String> = req
+        .get("universes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let search = req
+        .get("search")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let tags: Vec<String> = req
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let tags_all = req
+        .get("tags_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let minimum = req.get("minimum").and_then(|v| v.as_object());
+    let maximum = req.get("maximum").and_then(|v| v.as_object());
+    let sort_by = req
+        .get("sort_by")
+        .and_then(|v| v.as_str())
+        .unwrap_or("date_created");
+    let sort_desc = req
+        .get("sort_desc")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let mut filtered: Vec<Value> = real
+        .iter()
+        .filter(|a| {
+            if let Some(sub) = submitted_filter {
+                let is_active = a["status"].as_str() == Some("ACTIVE");
+                if sub != is_active {
+                    return false;
+                }
+            }
+            if !regions.is_empty() {
+                let r = a["region"].as_str().unwrap_or("");
+                if !regions.iter().any(|x| x == r) {
+                    return false;
+                }
+            }
+            if !delays.is_empty() {
+                let d = a["delay"].as_i64().unwrap_or(-1);
+                if !delays.contains(&d) {
+                    return false;
+                }
+            }
+            if !universes.is_empty() {
+                let u = a["universe"].as_str().unwrap_or("");
+                if !universes.iter().any(|x| x == u) {
+                    return false;
+                }
+            }
+            if let Some(ref q) = search {
+                let id_match = a["alphaId"]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase().contains(q));
+                let name_match = a["name"]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase().contains(q));
+                let expr_match = a["expression"]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase().contains(q));
+                if !id_match && !name_match && !expr_match {
+                    return false;
+                }
+            }
+            if !tags.is_empty() {
+                let item_tags: Vec<&str> = a["tags"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|t| t.as_str()).collect())
+                    .unwrap_or_default();
+                let matched = if tags_all {
+                    tags.iter().all(|t| item_tags.contains(&t.as_str()))
+                } else {
+                    tags.iter().any(|t| item_tags.contains(&t.as_str()))
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            if let Some(min_map) = minimum {
+                for (k, v) in min_map {
+                    if let Some(bound) = v.as_f64()
+                        && a[k].as_f64().unwrap_or(f64::NEG_INFINITY) < bound
+                    {
+                        return false;
+                    }
+                }
+            }
+            if let Some(max_map) = maximum {
+                for (k, v) in max_map {
+                    if let Some(bound) = v.as_f64()
+                        && a[k].as_f64().unwrap_or(f64::INFINITY) > bound
+                    {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    filtered.sort_by(|a, b| {
+        let ord = match sort_by {
+            "sharpe" | "fitness" | "turnover" | "returns" | "drawdown" | "margin" | "calmar"
+            | "decay" => {
+                let av = a[sort_by].as_f64().unwrap_or(0.0);
+                let bv = b[sort_by].as_f64().unwrap_or(0.0);
+                av.partial_cmp(&bv).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            "name" | "alphaId" => {
+                let av = a[sort_by].as_str().unwrap_or("");
+                let bv = b[sort_by].as_str().unwrap_or("");
+                av.cmp(bv)
+            }
+            _ => {
+                let av = a["dateCreated"].as_str().unwrap_or("");
+                let bv = b["dateCreated"].as_str().unwrap_or("");
+                av.cmp(bv)
+            }
+        };
+        if sort_desc { ord.reverse() } else { ord }
+    });
+
+    let total = filtered.len();
+    let slice: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
     Json(json!({
         "total": total,
         "results": slice
@@ -1203,29 +1410,21 @@ async fn api_vault_alphas_query(
 
 async fn api_alphas_summary(State(state): State<Arc<AppState>>) -> Json<Value> {
     let real = state.brain_alphas.read().await;
-    if !real.is_empty() {
-        let total = real.len();
-        let submitted = real
-            .iter()
-            .filter(|a| a["status"].as_str() == Some("ACTIVE"))
-            .count();
-        let unsubmitted = total.saturating_sub(submitted);
-        let submittable = real
-            .iter()
-            .filter(|a| a["submittable"].as_bool() == Some(true))
-            .count();
-        return Json(json!({
-            "total": total,
-            "submitted": submitted,
-            "unsubmitted": unsubmitted,
-            "submittable": submittable
-        }));
-    }
+    let total = real.len();
+    let submitted = real
+        .iter()
+        .filter(|a| a["status"].as_str() == Some("ACTIVE"))
+        .count();
+    let unsubmitted = total.saturating_sub(submitted);
+    let submittable = real
+        .iter()
+        .filter(|a| a["submittable"].as_bool() == Some(true))
+        .count();
     Json(json!({
-        "total": 3,
-        "submitted": 0,
-        "unsubmitted": 3,
-        "submittable": 2
+        "total": total,
+        "submitted": submitted,
+        "unsubmitted": unsubmitted,
+        "submittable": submittable
     }))
 }
 
@@ -1867,7 +2066,8 @@ fn map_brain_alpha(raw: &Value) -> Value {
 
 async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let mut all_alphas = Vec::new();
-    for offset in [0, 100, 200] {
+    for page in 0..25 {
+        let offset = page * 100;
         let url =
             format!("https://api.worldquantbrain.com/users/self/alphas?limit=100&offset={offset}");
         if let Ok(resp) = state
@@ -1900,12 +2100,17 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             break;
         }
     }
+    let alphas_count = all_alphas.len();
     if !all_alphas.is_empty() {
         if let Err(e) = state.sync.persist_alphas(&all_alphas).await {
             tracing::warn!(error = %e, "failed to persist alphas to sqlite");
         }
         *state.brain_alphas.write().await = all_alphas;
     }
+    state
+        .sync
+        .record_sync_run("vault", "COMPLETE", alphas_count, 0, 0, None)
+        .await;
 
     let (ds_res, fld_res, ops_res, sim_res) = tokio::join!(
         state.http.get("https://api.worldquantbrain.com/data-sets?region=USA&delay=1&universe=TOP3000&limit=50").timeout(std::time::Duration::from_secs(10)).send(),
@@ -2978,7 +3183,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/vault/alphas/{alpha_id}/pnl", get(api_vault_alpha_pnl))
         .route("/api/vault/submittable", get(api_vault_submittable))
-        .route("/api/vault/sync", post(api_empty_obj))
+        .route("/api/vault/sync", post(api_vault_sync))
         .route("/api/vault/download-pnl", post(api_empty_obj))
         .route("/api/vault/import-tagged", post(api_empty_obj))
         .route("/api/alphas/summary", get(api_alphas_summary))
@@ -2987,7 +3192,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/portfolio/members", get(api_portfolio_members))
         .route("/api/portfolio/compute", post(api_portfolio_compute))
         .route("/api/portfolio/markdown", post(api_empty_obj))
-        .route("/api/portfolio/sync", post(api_empty_obj))
+        .route("/api/portfolio/sync", post(api_portfolio_sync))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/verify", post(api_auth_verify))
         .route("/api/auth/logout", post(api_auth_logout))
@@ -3235,5 +3440,70 @@ mod tests {
         assert!(stat["fields"].as_array().is_some_and(|a| a.len() == 2));
         assert!(stat["operators"].as_array().is_some_and(|a| a.len() == 2));
         assert!(stat["missing"].is_array());
+    }
+
+    #[tokio::test]
+    async fn vault_alphas_query_filters_submitted_and_unsubmitted() {
+        let state = test_state().await;
+        *state.brain_alphas.write().await = vec![
+            json!({"alphaId": "a1", "status": "ACTIVE", "region": "USA", "delay": 1, "universe": "TOP3000", "sharpe": 2.1, "dateCreated": "2026-12-01"}),
+            json!({"alphaId": "a2", "status": "UNSUBMITTED", "region": "USA", "delay": 1, "universe": "TOP3000", "sharpe": 1.4, "dateCreated": "2026-12-02"}),
+        ];
+        let app = build_router(state.clone());
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/alphas/query")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"submitted":true,"limit":10,"offset":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(val["total"], 1);
+        assert_eq!(val["results"][0]["alphaId"], "a1");
+
+        let resp2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/alphas/query")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"submitted":false,"limit":10,"offset":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let val2: Value =
+            serde_json::from_slice(&to_bytes(resp2.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(val2["total"], 1);
+        assert_eq!(val2["results"][0]["alphaId"], "a2");
+    }
+
+    #[tokio::test]
+    async fn vault_sync_returns_sync_started() {
+        let app = build_router(test_state().await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/sync")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(val["taskId"], "vault-sync");
+        assert!(val["since"].is_string());
     }
 }
