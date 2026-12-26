@@ -1921,7 +1921,14 @@ async fn api_auth_login(
     }
 
     if status == reqwest::StatusCode::UNAUTHORIZED && www_auth.contains("persona") {
-        let verify_url = location.unwrap_or_else(|| "https://api.worldquantbrain.com/authentication/persona".into());
+        let raw_loc = location.unwrap_or_else(|| "https://api.worldquantbrain.com/authentication/persona".into());
+        let verify_url = if raw_loc.starts_with("http") {
+            raw_loc
+        } else if raw_loc.starts_with('/') {
+            format!("https://api.worldquantbrain.com{raw_loc}")
+        } else {
+            format!("https://api.worldquantbrain.com/{raw_loc}")
+        };
         let inquiry = verify_url
             .split("inquiry=")
             .nth(1)
