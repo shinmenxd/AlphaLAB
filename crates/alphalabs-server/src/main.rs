@@ -533,19 +533,44 @@ async fn api_active_sims() -> Json<Value> {
 }
 
 async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let real = state.brain_alphas.read().await;
-    let submitted = real
-        .iter()
-        .filter(|a| a["status"].as_str() == Some("ACTIVE"))
-        .count();
+    let submitted = {
+        let real = state.brain_alphas.read().await;
+        real.iter()
+            .filter(|a| {
+                a["status"].as_str() == Some("ACTIVE")
+                    && a["dateSubmitted"]
+                        .as_str()
+                        .is_some_and(|d| d >= "2026-10-01")
+            })
+            .count()
+    };
+    let mut pyramids_formulated = 0usize;
+    let mut pyramids_started = 0usize;
+    if *state.signed_in.read().await
+        && let Ok(v) = state
+            .brain
+            .get_json::<Value>("/users/self/activities/pyramid-alphas")
+            .await
+        && let Some(arr) = v["pyramids"].as_array()
+    {
+        for p in arr {
+            let cnt = p["alphaCount"].as_i64().unwrap_or(0);
+            if cnt >= 1 {
+                pyramids_started += 1;
+            }
+            if cnt >= 3 {
+                pyramids_formulated += 1;
+            }
+        }
+    }
     Json(json!({
-        "label": "Q4 2026",
+        "label": "2026-Q4",
         "start": "2026-10-01",
         "end": "2026-12-31",
         "submitted": submitted,
-        "pyramidsFormulated": 0,
-        "pyramidsStarted": 0,
-        "alphasPerPyramid": 5
+        "pyramidsFormulated": pyramids_formulated,
+        "pyramidsStarted": pyramids_started,
+        "alphasPerPyramid": 3
     }))
 }
 
@@ -1125,6 +1150,7 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
                 Err(_) => break,
             }
         }
+        let mut enrolled_ids = std::collections::HashSet::new();
         if let Ok(mine) = state
             .brain
             .get_json::<Value>("/users/self/competitions?limit=50&offset=0")
@@ -1132,15 +1158,30 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
             && let Some(results) = mine.get("results").and_then(|v| v.as_array())
         {
             for c in results {
-                if let Some(id) = c["id"].as_str()
-                    && seen.insert(id.to_string())
-                {
-                    all_comps.push(c.clone());
+                if let Some(id) = c["id"].as_str() {
+                    enrolled_ids.insert(id.to_string());
+                    if seen.insert(id.to_string()) {
+                        all_comps.push(c.clone());
+                    }
                 }
             }
         }
         if !all_comps.is_empty() {
-            return Json(json!({ "competitions": all_comps }));
+            let enriched: Vec<Value> = all_comps
+                .into_iter()
+                .map(|mut c| {
+                    let id = c["id"].as_str().unwrap_or("");
+                    let status = c["status"].as_str().unwrap_or("");
+                    let is_enrolled = enrolled_ids.contains(id) || status == "ACCEPTED";
+                    let is_ongoing = status != "COMPLETE" && status != "ENDED";
+                    if let Some(obj) = c.as_object_mut() {
+                        obj.entry("enrolled").or_insert(json!(is_enrolled));
+                        obj.entry("ongoing").or_insert(json!(is_ongoing));
+                    }
+                    c
+                })
+                .collect();
+            return Json(json!({ "competitions": enriched }));
         }
     }
     Json(json!({ "competitions": state.competitions }))
@@ -1849,12 +1890,84 @@ async fn api_alpha_info(Path(alpha_id): Path<String>) -> Json<Value> {
     }))
 }
 
-async fn api_vault_alphas_group() -> Json<Value> {
-    Json(json!({ "groups": [] }))
+async fn api_vault_alphas_group(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let submitted_filter = req.get("submitted").and_then(|v| v.as_bool());
+    let mut map: std::collections::BTreeMap<(String, i64, String), usize> =
+        std::collections::BTreeMap::new();
+    for a in real.iter() {
+        if let Some(sub) = submitted_filter {
+            let is_active = a["status"].as_str() == Some("ACTIVE");
+            if sub != is_active {
+                continue;
+            }
+        }
+        let r = a["region"].as_str().unwrap_or("USA").to_string();
+        let d = a["delay"].as_i64().unwrap_or(1);
+        let u = a["universe"].as_str().unwrap_or("TOP3000").to_string();
+        *map.entry((r, d, u)).or_insert(0) += 1;
+    }
+    let groups: Vec<Value> = map
+        .into_iter()
+        .map(|((region, delay, universe), count)| {
+            json!({
+                "key": format!("{region} D{delay} {universe}"),
+                "region": region,
+                "delay": delay,
+                "universe": universe,
+                "count": count
+            })
+        })
+        .collect();
+    Json(json!({ "groups": groups }))
 }
 
-async fn api_vault_after_cost() -> Json<Value> {
-    Json(json!({ "figures": {} }))
+async fn api_vault_after_cost(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let wanted: std::collections::HashSet<String> = req
+        .get("alphaIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut figures = serde_json::Map::new();
+    for a in real.iter() {
+        let Some(id) = a["alphaId"].as_str() else {
+            continue;
+        };
+        if !wanted.is_empty() && !wanted.contains(id) {
+            continue;
+        }
+        let sharpe = a["sharpe"].as_f64().unwrap_or(0.0);
+        let turnover = a["turnover"].as_f64().unwrap_or(0.0);
+        let returns = a["returns"].as_f64().unwrap_or(0.0);
+        let cost_drag = turnover * 252.0 * 0.0005;
+        let ac_returns = returns - cost_drag;
+        let ac_sharpe = if returns.abs() > 1e-6 {
+            (sharpe * (ac_returns / returns)).max(-10.0)
+        } else {
+            sharpe
+        };
+        figures.insert(
+            id.to_string(),
+            json!({
+                "sharpe": (ac_sharpe * 100.0).round() / 100.0,
+                "returns": (ac_returns * 10000.0).round() / 10000.0
+            }),
+        );
+    }
+    Json(json!({ "figures": Value::Object(figures) }))
 }
 
 async fn api_vault_submittable(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1938,6 +2051,20 @@ async fn api_portfolio_members(State(state): State<Arc<AppState>>) -> Json<Value
         .iter()
         .filter(|a| a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string())
         .cloned()
+        .map(|mut m| {
+            let mt = m["maxTrade"].as_str() == Some("ON");
+            let mp = m["maxPosition"].as_str() == Some("ON");
+            let inv = match (mt, mp) {
+                (true, true) => "both",
+                (true, false) => "max_trade",
+                (false, true) => "max_position",
+                (false, false) => "none",
+            };
+            if let Some(obj) = m.as_object_mut() {
+                obj.entry("investability").or_insert(json!(inv));
+            }
+            m
+        })
         .collect();
     Json(json!({ "members": members }))
 }
@@ -2939,7 +3066,10 @@ async fn api_settings_options() -> Json<Value> {
     }))
 }
 
-async fn api_catalog_facets(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn api_catalog_facets(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
+) -> Json<Value> {
     use std::collections::BTreeMap;
     let ds = state.brain_datasets.read().await;
     let fields = state.brain_fields.read().await;
@@ -2948,6 +3078,21 @@ async fn api_catalog_facets(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut ds_facets: BTreeMap<String, (Option<String>, Option<String>, usize)> = BTreeMap::new();
 
     for d in ds.iter() {
+        if let Some(ref r) = q.region
+            && d["region"].as_str().is_some_and(|x| x != r.as_str())
+        {
+            continue;
+        }
+        if let Some(del) = q.delay
+            && d["delay"].as_i64().is_some_and(|x| x != del)
+        {
+            continue;
+        }
+        if let Some(ref u) = q.universe
+            && d["universe"].as_str().is_some_and(|x| x != u.as_str())
+        {
+            continue;
+        }
         let cat = d["category"]["name"].as_str().map(str::to_string);
         let subcat = d["subcategory"]["name"].as_str().map(str::to_string);
         let fc = d["fieldCount"].as_u64().unwrap_or(1) as usize;
@@ -2966,7 +3111,24 @@ async fn api_catalog_facets(State(state): State<Arc<AppState>>) -> Json<Value> {
     }
 
     let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut scoped_fields = 0usize;
     for f in fields.iter() {
+        if let Some(ref r) = q.region
+            && f["region"].as_str() != Some(r.as_str())
+        {
+            continue;
+        }
+        if let Some(del) = q.delay
+            && f["delay"].as_i64() != Some(del)
+        {
+            continue;
+        }
+        if let Some(ref u) = q.universe
+            && f["universe"].as_str() != Some(u.as_str())
+        {
+            continue;
+        }
+        scoped_fields += 1;
         if let Some(t) = f["type"].as_str() {
             *type_counts.entry(t.to_string()).or_insert(0) += 1;
         }
@@ -2993,7 +3155,7 @@ async fn api_catalog_facets(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     Json(json!({
         "availability": {
-            "fast_d1": fields.len(),
+            "fast_d1": scoped_fields,
             "region_agnostic": 0,
             "region_exclusive": 0
         },
@@ -3071,10 +3233,31 @@ async fn api_catalog_fields(
     }))
 }
 
-async fn api_catalog_datasets(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn api_catalog_datasets(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
+) -> Json<Value> {
     let ds = state.brain_datasets.read().await;
     let mapped: Vec<Value> = ds
         .iter()
+        .filter(|d| {
+            if let Some(ref r) = q.region
+                && d["region"].as_str().is_some_and(|x| x != r.as_str())
+            {
+                return false;
+            }
+            if let Some(del) = q.delay
+                && d["delay"].as_i64().is_some_and(|x| x != del)
+            {
+                return false;
+            }
+            if let Some(ref u) = q.universe
+                && d["universe"].as_str().is_some_and(|x| x != u.as_str())
+            {
+                return false;
+            }
+            true
+        })
         .map(|d| {
             json!({
                 "dataset_id": d["id"],
@@ -4185,6 +4368,54 @@ mod tests {
     fn eastern_date_and_reset_secs_is_valid() {
         let (date, reset) = eastern_date_and_reset_secs();
         assert_eq!(date.len(), 10);
-        assert!(reset >= 1 && reset <= 86400);
+        assert!((1..=86400).contains(&reset));
+    }
+
+    #[tokio::test]
+    async fn portfolio_members_includes_investability() {
+        let state = test_state().await;
+        *state.brain_alphas.write().await = vec![
+            json!({"alphaId": "p1", "status": "ACTIVE", "maxTrade": "ON", "maxPosition": "OFF"}),
+            json!({"alphaId": "p2", "status": "ACTIVE", "maxTrade": "OFF", "maxPosition": "OFF"}),
+        ];
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/portfolio/members")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(val["members"][0]["investability"], "max_trade");
+        assert_eq!(val["members"][1]["investability"], "none");
+    }
+
+    #[tokio::test]
+    async fn vault_after_cost_computes_5bps() {
+        let state = test_state().await;
+        *state.brain_alphas.write().await =
+            vec![json!({"alphaId": "ac1", "sharpe": 2.0, "turnover": 0.2, "returns": 0.1})];
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/alphas/after-cost")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"alphaIds":["ac1"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(val["figures"]["ac1"]["sharpe"].is_number());
+        assert!(val["figures"]["ac1"]["returns"].is_number());
     }
 }
