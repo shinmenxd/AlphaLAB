@@ -2679,7 +2679,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         for (idx, (r, d, u)) in chunk.iter().enumerate() {
             let ds_path = format!("/data-sets?region={r}&delay={d}&universe={u}&limit=50");
             let fld_path = format!(
-                "/data-fields?instrumentType=EQUITY&region={r}&delay={d}&universe={u}&limit=50"
+                "/data-fields?instrumentType=EQUITY&region={r}&delay={d}&universe={u}&limit=50&order=-alphaCount"
             );
             let brain = state.brain.clone();
             let r = r.clone();
@@ -2716,21 +2716,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                         m_fields = arr.len();
                     }
                     for f in arr {
-                        all_fields.push(json!({
-                            "field_id": f["id"],
-                            "description": f["description"],
-                            "dataset_id": f["dataset"]["id"],
-                            "dataset_name": f["dataset"]["name"],
-                            "category": f["category"]["name"],
-                            "subcategory": f["subcategory"]["name"],
-                            "type": f["type"],
-                            "coverage": f["coverage"],
-                            "user_count": f["userCount"],
-                            "alpha_count": f["alphaCount"],
-                            "region": f["region"],
-                            "delay": f["delay"],
-                            "universe": f["universe"]
-                        }));
+                        all_fields.push(map_brain_field(f));
                     }
                 }
             }
@@ -3129,7 +3115,7 @@ async fn api_catalog_facets(
             continue;
         }
         scoped_fields += 1;
-        if let Some(t) = f["type"].as_str() {
+        if let Some(t) = f["field_type"].as_str().or_else(|| f["type"].as_str()) {
             *type_counts.entry(t.to_string()).or_insert(0) += 1;
         }
     }
@@ -3174,21 +3160,139 @@ struct CatalogScopeQuery {
     universe: Option<String>,
 }
 
+fn map_brain_field(f: &Value) -> Value {
+    let pyramid_mult = f["pyramidMultiplier"]
+        .as_f64()
+        .or_else(|| f["pyramid_multiplier"].as_f64())
+        .or_else(|| f["pyramid"]["multiplier"].as_f64());
+    let themes = f["themes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t["name"].as_str().or_else(|| t.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty());
+    json!({
+        "field_id": f["id"],
+        "description": f["description"],
+        "dataset_id": f["dataset"]["id"],
+        "dataset_name": f["dataset"]["name"],
+        "category_id": f["category"]["id"],
+        "category_name": f["category"]["name"],
+        "subcategory_id": f["subcategory"]["id"],
+        "subcategory_name": f["subcategory"]["name"],
+        "field_type": f["type"],
+        "coverage": f["coverage"],
+        "date_coverage": f["dateCoverage"].as_f64().or_else(|| f["coverage"].as_f64()),
+        "date_created": f["dateCreated"],
+        "pyramid_multiplier": pyramid_mult,
+        "themes": themes,
+        "user_count": f["userCount"],
+        "alpha_count": f["alphaCount"],
+        "region": f["region"],
+        "delay": f["delay"],
+        "universe": f["universe"]
+    })
+}
+
 async fn api_catalog_fields(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
     body: Option<Json<Value>>,
 ) -> Json<Value> {
-    let fields = state.brain_fields.read().await;
     let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+    let limit = (req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize).clamp(1, 100);
     let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
     let search = req
         .get("search")
         .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_lowercase())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    if *state.signed_in.read().await {
+        let r = q.region.as_deref().unwrap_or("USA");
+        let d = q.delay.unwrap_or(1);
+        let u = q.universe.as_deref().unwrap_or("TOP3000");
+        let sort_by = req
+            .get("sort_by")
+            .and_then(|v| v.as_str())
+            .unwrap_or("alpha_count");
+        let sort_desc = req
+            .get("sort_dir")
+            .and_then(|v| v.as_str())
+            .map(|s| s != "asc")
+            .unwrap_or(true);
+        let brain_field_sort = match sort_by {
+            "user_count" => "userCount",
+            "coverage" => "coverage",
+            "date_created" => "dateCreated",
+            "field_id" => "id",
+            _ => "alphaCount",
+        };
+        let order = if sort_desc {
+            format!("-{brain_field_sort}")
+        } else {
+            brain_field_sort.to_string()
+        };
+        let mut path = format!(
+            "/data-fields?instrumentType=EQUITY&region={r}&delay={d}&universe={u}&limit={limit}&offset={offset}&order={order}"
+        );
+        if let Some(ref s) = search {
+            let enc: String = s
+                .bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                        (b as char).to_string()
+                    }
+                    b' ' => "+".to_string(),
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            path.push_str(&format!("&search={enc}"));
+        }
+        if let Some(ft) = req
+            .get("field_types")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+        {
+            path.push_str(&format!("&type={ft}"));
+        }
+        if let Some(ds_id) = req
+            .get("dataset_ids")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+        {
+            path.push_str(&format!("&dataset.id={ds_id}"));
+        }
+        if let Some(cat_id) = req
+            .get("category_ids")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+        {
+            path.push_str(&format!("&category.id={cat_id}"));
+        }
+        if let Ok(v) = state.brain.get_json::<Value>(&path).await {
+            let total = v["count"].as_u64().unwrap_or(0) as usize;
+            let results: Vec<Value> = v["results"]
+                .as_array()
+                .map(|arr| arr.iter().map(map_brain_field).collect())
+                .unwrap_or_default();
+            return Json(json!({
+                "limit": limit,
+                "offset": offset,
+                "results": results,
+                "total": total
+            }));
+        }
+    }
+
+    let fields = state.brain_fields.read().await;
+    let search_lc = search.map(|s| s.to_lowercase());
     let filtered: Vec<Value> = fields
         .iter()
         .filter(|f| {
@@ -3207,7 +3311,7 @@ async fn api_catalog_fields(
             {
                 return false;
             }
-            if let Some(ref s) = search {
+            if let Some(ref s) = search_lc {
                 let id_m = f["field_id"]
                     .as_str()
                     .is_some_and(|x| x.to_lowercase().contains(s));
@@ -3237,6 +3341,57 @@ async fn api_catalog_datasets(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
 ) -> Json<Value> {
+    if *state.signed_in.read().await {
+        let r = q.region.as_deref().unwrap_or("USA");
+        let d = q.delay.unwrap_or(1);
+        let u = q.universe.as_deref().unwrap_or("TOP3000");
+        let mut live_ds = Vec::new();
+        for page in 0..8 {
+            let offset = page * 50;
+            let path =
+                format!("/data-sets?region={r}&delay={d}&universe={u}&limit=50&offset={offset}");
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(v) => {
+                    if let Some(arr) = v["results"].as_array() {
+                        if arr.is_empty() {
+                            break;
+                        }
+                        for item in arr {
+                            live_ds.push(item.clone());
+                        }
+                        if arr.len() < 50 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !live_ds.is_empty() {
+            let mapped: Vec<Value> = live_ds
+                .iter()
+                .map(|d| {
+                    json!({
+                        "dataset_id": d["id"],
+                        "name": d["name"],
+                        "description": d["description"],
+                        "category": d["category"]["name"],
+                        "subcategory": d["subcategory"]["name"],
+                        "field_count": d["fieldCount"],
+                        "coverage": d["coverage"],
+                        "alpha_count": d["alphaCount"],
+                        "user_count": d["userCount"],
+                        "region": d["region"],
+                        "delay": d["delay"],
+                        "universe": d["universe"]
+                    })
+                })
+                .collect();
+            return Json(json!(mapped));
+        }
+    }
     let ds = state.brain_datasets.read().await;
     let mapped: Vec<Value> = ds
         .iter()
