@@ -1,193 +1,225 @@
+import { useQuery } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
-import { Panel } from '@/ui/kit'
+import { http } from '@/api/http'
+import { fmt } from '@/lib/format'
+import { Panel, Skeleton } from '@/ui/kit'
 
-interface BrainPoint {
+interface SubmissionItem {
+  alphaId: string
+  name: string
+  dateSubmitted: string | null
+  region: string
+  universe: string
+  sharpe: number
+  fitness: number
+  turnover: number
+  returns: number
+  afterCostReturn: number
+  drawdown: number
+}
+
+interface PerformancePoint {
   date: string
   pnl: number
   afterCost: number
-  sharpe: number
-  os?: boolean
 }
 
-const BRAIN_SERIES: BrainPoint[] = [
-  { date: 'Jan', pnl: 0, afterCost: 0, sharpe: 1.85 },
-  { date: 'Feb', pnl: 14500, afterCost: 13200, sharpe: 1.92 },
-  { date: 'Mar', pnl: 31200, afterCost: 28400, sharpe: 2.04 },
-  { date: 'Apr', pnl: 28900, afterCost: 25600, sharpe: 1.96 },
-  { date: 'May', pnl: 49500, afterCost: 44200, sharpe: 2.12 },
-  { date: 'Jun', pnl: 68200, afterCost: 61000, sharpe: 2.19 },
-  { date: 'Jul', pnl: 74800, afterCost: 66400, sharpe: 2.21 },
-  { date: 'Aug', pnl: 93400, afterCost: 83100, sharpe: 2.28 },
-  { date: 'Sep', pnl: 108900, afterCost: 96800, sharpe: 2.34, os: true },
-  { date: 'Oct', pnl: 129400, afterCost: 115200, sharpe: 2.39, os: true },
-  { date: 'Nov', pnl: 146200, afterCost: 130100, sharpe: 2.43, os: true },
-  { date: 'Dec', pnl: 168500, afterCost: 149800, sharpe: 2.48, os: true },
-]
+interface SubmissionPerformanceResponse {
+  signedIn: boolean
+  submissions: SubmissionItem[]
+  series: PerformancePoint[]
+}
 
-const fmtK = (v: number) => (v === 0 ? '$0' : `$${Math.round(v / 1000)}k`)
+const fmtK = (v: number) => {
+  const abs = Math.abs(v)
+  if (abs >= 1_000_000) return `${v < 0 ? '-' : ''}$${(abs / 1_000_000).toFixed(2)}M`
+  if (abs >= 1_000) return `${v < 0 ? '-' : ''}$${Math.round(abs / 1_000)}k`
+  return `$${Math.round(v)}`
+}
 
 export function SignalsChart() {
   const [hovered, setHovered] = useState<number | null>(null)
+  const q = useQuery({
+    queryKey: ['account', 'submission-performance'],
+    queryFn: () => http.get<SubmissionPerformanceResponse>('/api/account/submission-performance'),
+    staleTime: 5 * 60 * 1000,
+  })
+
+  const series = q.data?.series ?? []
+  const submissions = q.data?.submissions ?? []
 
   const width = 820
   const height = 220
-  const padLeft = 48
+  const padLeft = 56
   const padRight = 18
   const padTop = 16
   const padBottom = 26
   const plotW = width - padLeft - padRight
   const plotH = height - padTop - padBottom
-  const maxVal = 180_000
-  const yTicks = [0, 60_000, 120_000, 180_000]
 
-  const { isLine, acLine, coords, osStartX } = useMemo(() => {
-    const pts = BRAIN_SERIES.map((p, i) => {
-      const x = padLeft + (i / (BRAIN_SERIES.length - 1)) * plotW
-      const yPnl = padTop + plotH - (p.pnl / maxVal) * plotH
-      const yAc = padTop + plotH - (p.afterCost / maxVal) * plotH
-      return { x, yPnl, yAc, point: p }
-    })
+  const { isLine, acLine, coords, yTicks } = useMemo(() => {
+    if (series.length < 2) {
+      return { isLine: '', acLine: '', coords: [], yTicks: [0] }
+    }
+    let minVal = 0
+    let maxVal = 0
+    for (const p of series) {
+      minVal = Math.min(minVal, p.pnl, p.afterCost)
+      maxVal = Math.max(maxVal, p.pnl, p.afterCost)
+    }
+    if (maxVal <= minVal) maxVal = minVal + 1000
+    const span = maxVal - minVal
+    const toY = (val: number) => padTop + plotH - ((val - minVal) / span) * plotH
+    const pts = series.map((p, i) => ({
+      x: padLeft + (i / (series.length - 1)) * plotW,
+      yPnl: toY(p.pnl),
+      yAc: toY(p.afterCost),
+      point: p,
+    }))
     const toPath = (pick: (pt: (typeof pts)[number]) => number) =>
       pts.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pick(pt)}`).join(' ')
-    const osIdx = pts.findIndex((p) => p.point.os)
+    const ticks = [minVal, minVal + span * 0.5, maxVal]
     return {
       isLine: toPath((p) => p.yPnl),
       acLine: toPath((p) => p.yAc),
       coords: pts,
-      osStartX: osIdx >= 0 ? pts[osIdx]!.x : width - padRight,
+      yTicks: ticks,
     }
-  }, [plotW, plotH])
+  }, [series, plotW, plotH])
 
-  const active = (hovered !== null ? coords[hovered] : coords[coords.length - 1]) ?? coords[0]!
+  const active =
+    coords.length > 0
+      ? ((hovered !== null ? coords[hovered] : coords[coords.length - 1]) ?? coords[0])
+      : null
 
   return (
     <Panel className="flex flex-col gap-3 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-body font-semibold text-ink">Cumulative PnL (BRAIN)</h2>
-          <p className="text-caption text-ink-subtle">
-            {active.point.date} 2026 ·{' '}
-            <span className="num font-medium text-primary">{fmtK(active.point.pnl)}</span>{' '}
-            <span className="text-ink-tertiary">/</span>{' '}
-            <span className="num text-ink-muted">{fmtK(active.point.afterCost)} after cost</span>{' '}
-            <span className="text-ink-tertiary">·</span>{' '}
-            <span className="num text-ink-muted">Sharpe {active.point.sharpe.toFixed(2)}</span>
-          </p>
+          <h2 className="text-body font-semibold text-ink">
+            5-Year After-Cost Submission Performance
+          </h2>
+          {active ? (
+            <p className="text-caption text-ink-subtle">
+              {active.point.date} ·{' '}
+              <span className="num font-medium text-primary">
+                {fmtK(active.point.afterCost)} after cost
+              </span>{' '}
+              <span className="text-ink-tertiary">/</span>{' '}
+              <span className="num text-ink-muted">{fmtK(active.point.pnl)} gross</span>
+            </p>
+          ) : (
+            <p className="text-caption text-ink-subtle">
+              Submission-wise 5-year after-cost performance driving Value Factor (VF) &amp; CAP
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-4 text-caption text-ink-subtle">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-0.5 w-3.5 rounded-full bg-primary" />
-            In-Sample PnL
+            5Y After-Cost PnL
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-0.5 w-3.5 rounded-full bg-ink-subtle" />
-            After Cost
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="size-2.5 rounded-xs bg-surface-3 border border-hairline" />
-            Out-of-Sample
+            Gross PnL
           </span>
         </div>
       </div>
 
-      <div className="w-full overflow-hidden rounded-lg border border-hairline bg-surface-2/40 px-2 pt-2 pb-1">
-        <svg
-          viewBox={`0 0 ${width} ${height}`}
-          className="h-52 w-full overflow-visible"
-          role="img"
-          aria-label="WorldQuant BRAIN Cumulative PnL chart"
-        >
-          <rect
-            x={osStartX}
-            y={padTop}
-            width={width - padRight - osStartX}
-            height={plotH}
-            fill="var(--spec-surface-3)"
-            fillOpacity={0.45}
-          />
-
-          {yTicks.map((tick) => {
-            const y = padTop + plotH - (tick / maxVal) * plotH
-            return (
-              <g key={tick}>
-                <line
-                  x1={padLeft}
-                  y1={y}
-                  x2={width - padRight}
-                  y2={y}
-                  stroke="var(--spec-hairline)"
-                />
-                <text
-                  x={padLeft - 8}
-                  y={y + 3}
-                  textAnchor="end"
-                  className="num fill-ink-subtle text-[10px]"
-                >
-                  {fmtK(tick)}
-                </text>
-              </g>
-            )
-          })}
-
-          <path
-            d={acLine}
-            fill="none"
-            stroke="var(--spec-ink-subtle)"
-            strokeWidth={1.75}
-            strokeDasharray="4 3"
-          />
-          <path
-            d={isLine}
-            fill="none"
-            stroke="var(--spec-primary)"
-            strokeWidth={2.25}
-          />
-
-          <line
-            x1={active.x}
-            y1={padTop}
-            x2={active.x}
-            y2={padTop + plotH}
-            stroke="var(--spec-hairline-strong)"
-          />
-
-          {coords.map((pt, i) => {
-            const isActive = active.point.date === pt.point.date
-            return (
-              <g
-                key={pt.point.date}
+      {q.isPending ? (
+        <Skeleton className="h-44" label="Loading 5Y after-cost submission performance" />
+      ) : series.length < 2 ? (
+        <div className="rounded-lg border border-hairline bg-surface-2/40 p-6 text-center text-caption text-ink-subtle">
+          {submissions.length === 0
+            ? 'No submitted alphas yet on this BRAIN account. Submit an alpha to track 5-year after-cost VF & CAP performance.'
+            : 'PnL recordset unavailable for submitted alphas.'}
+        </div>
+      ) : (
+        <div className="relative w-full overflow-hidden rounded-lg border border-hairline bg-canvas/60">
+          <svg
+            viewBox={`0 0 ${width} ${height}`}
+            className="h-52 w-full select-none"
+            onMouseLeave={() => setHovered(null)}
+          >
+            {yTicks.map((tick, idx) => {
+              const minVal = yTicks[0] ?? 0
+              const maxVal = yTicks[yTicks.length - 1] ?? 1
+              const span = maxVal - minVal || 1
+              const y = padTop + plotH - ((tick - minVal) / span) * plotH
+              return (
+                <g key={idx}>
+                  <line
+                    x1={padLeft}
+                    y1={y}
+                    x2={width - padRight}
+                    y2={y}
+                    stroke="currentColor"
+                    className="text-hairline"
+                    strokeDasharray="2 3"
+                  />
+                  <text
+                    x={padLeft - 8}
+                    y={y + 4}
+                    textAnchor="end"
+                    className="fill-ink-subtle text-[10px]"
+                  >
+                    {fmtK(tick)}
+                  </text>
+                </g>
+              )
+            })}
+            <path d={isLine} fill="none" stroke="currentColor" className="text-ink-subtle" strokeWidth={1.5} strokeDasharray="3 3" />
+            <path d={acLine} fill="none" stroke="currentColor" className="text-primary" strokeWidth={2.2} />
+            {coords.map((pt, i) => (
+              <rect
+                key={pt.point.date + i}
+                x={pt.x - plotW / Math.max(coords.length * 2, 1)}
+                y={padTop}
+                width={plotW / Math.max(coords.length, 1)}
+                height={plotH}
+                fill="transparent"
                 onMouseEnter={() => setHovered(i)}
-                onMouseLeave={() => setHovered(null)}
-                className="cursor-pointer"
-              >
-                <rect x={pt.x - 24} y={padTop} width={48} height={plotH} fill="transparent" />
-                {isActive && (
-                  <>
-                    <circle cx={pt.x} cy={pt.yAc} r={3.5} fill="var(--spec-ink-subtle)" />
-                    <circle
-                      cx={pt.x}
-                      cy={pt.yPnl}
-                      r={4.5}
-                      fill="var(--spec-primary)"
-                      stroke="var(--spec-canvas)"
-                      strokeWidth={1.5}
-                    />
-                  </>
-                )}
-                <text
-                  x={pt.x}
-                  y={height - 6}
-                  textAnchor="middle"
-                  className="fill-ink-subtle text-[10px]"
-                >
-                  {pt.point.date}
-                </text>
-              </g>
-            )
-          })}
-        </svg>
-      </div>
+              />
+            ))}
+            {active && (
+              <circle cx={active.x} cy={active.yAc} r={4} className="fill-primary" />
+            )}
+          </svg>
+        </div>
+      )}
+
+      {submissions.length > 0 && (
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {submissions.map((s) => (
+            <div
+              key={s.alphaId}
+              className="flex flex-col gap-1 rounded-lg border border-hairline bg-surface-2/60 p-3 text-caption"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="num font-semibold text-ink">{s.alphaId}</span>
+                <span className="text-ink-subtle">
+                  {s.region} · {s.universe}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-ink-muted">
+                <span>
+                  After-Cost: <strong className="num text-primary">{fmt.pct(s.afterCostReturn)}</strong>
+                </span>
+                <span>
+                  Sharpe: <strong className="num text-ink">{fmt.ratio(s.sharpe)}</strong>
+                </span>
+                <span>
+                  Fitness: <strong className="num text-ink">{fmt.ratio(s.fitness)}</strong>
+                </span>
+                <span>
+                  TO: <strong className="num text-ink">{fmt.pct(s.turnover)}</strong>
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </Panel>
   )
 }

@@ -37,6 +37,9 @@ struct AppState {
     brain_alphas: RwLock<Vec<Value>>,
     brain_datasets: RwLock<Vec<Value>>,
     brain_fields: RwLock<Vec<Value>>,
+    brain_fields_total: RwLock<usize>,
+    sims_used_today: RwLock<i64>,
+    sims_limit: RwLock<i64>,
     chat_history: RwLock<Vec<Value>>,
 }
 
@@ -243,6 +246,9 @@ async fn main() {
         brain_alphas: RwLock::new(vec![]),
         brain_datasets: RwLock::new(vec![]),
         brain_fields: RwLock::new(vec![]),
+        brain_fields_total: RwLock::new(0),
+        sims_used_today: RwLock::new(0),
+        sims_limit: RwLock::new(400),
         chat_history: RwLock::new(load_chat_history()),
         competitions: vec![
             CompetitionInfo {
@@ -352,6 +358,7 @@ async fn main() {
         .route("/api/tools/paste-alphas", get(api_empty_obj).post(api_empty_obj))
         .route("/api/competitions", get(api_competitions))
         .route("/api/account/genius", get(api_account_genius))
+        .route("/api/account/submission-performance", get(api_submission_performance))
         .route("/api/goals", get(get_goal).post(set_goal))
         .route("/api/alphas", get(list_alphas))
         .route("/api/validate", post(validate_expr))
@@ -396,9 +403,12 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
     let total_keys = keys.len();
     let enabled_keys = keys.iter().filter(|k| k.enabled).count();
     let field_count = {
-        let f = state.brain_fields.read().await;
-        if f.is_empty() { 4367 } else { f.len() }
+        let tot = *state.brain_fields_total.read().await;
+        if tot > 0 { tot } else { state.brain_fields.read().await.len() }
     };
+    let sim_used = *state.sims_used_today.read().await;
+    let sim_limit = *state.sims_limit.read().await;
+    let sim_remaining = (sim_limit - sim_used).max(0);
     Json(json!({
         "step": if signed_in { "ready" } else { "sign-in" },
         "you": {
@@ -411,16 +421,16 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "verificationUrl": null
         },
         "simulations": {
-            "limit": 1800,
-            "used": 120,
-            "remaining": 1680,
+            "limit": sim_limit,
+            "used": sim_used,
+            "remaining": sim_remaining,
             "queued": 0,
-            "unspoken": 1680,
+            "unspoken": sim_remaining,
             "exact": true,
             "resetsInSeconds": 64800,
             "resetsAt": "midnight US Eastern",
             "engine": engine_json(),
-            "headline": "1,680 simulations remaining today on the pure-Rust engine."
+            "headline": format!("{sim_remaining} simulations remaining today on the pure-Rust engine.")
         },
         "assistant": {
             "keys": total_keys,
@@ -544,13 +554,16 @@ async fn api_lab_tasks() -> Json<Value> {
 async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
     let signed_in = *state.signed_in.read().await;
     let full_name = state.full_name.read().await.clone();
+    let sim_used = *state.sims_used_today.read().await;
+    let sim_limit = *state.sims_limit.read().await;
+    let sim_remaining = (sim_limit - sim_used).max(0);
     Json(json!({
         "signedIn": signed_in,
         "fullName": if full_name.is_empty() { Value::Null } else { json!(full_name) },
         "expiresInSeconds": 11600,
         "simulations": {
-            "remaining": 1680,
-            "limit": 1800,
+            "remaining": sim_remaining,
+            "limit": sim_limit,
             "exact": true,
             "queued": 0
         },
@@ -1816,6 +1829,9 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
+                if let Some(cnt) = v["count"].as_u64() {
+                    *state.brain_fields_total.write().await = cnt as usize;
+                }
                 if let Some(arr) = v["results"].as_array() {
                     let mapped: Vec<Value> = arr
                         .iter()
@@ -1842,6 +1858,53 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             }
         }
     }
+
+    let perms = state.permissions.read().await.clone();
+    let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
+    *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
+
+    if let Ok(resp) = state
+        .http
+        .get("https://api.worldquantbrain.com/users/self/activities/simulations")
+        .timeout(std::time::Duration::from_secs(6))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                let today_str = chrono_today_utc();
+                let mut used_today = 0;
+                if let Some(arr) = v["records"]["records"].as_array() {
+                    for row in arr {
+                        if row[0].as_str() == Some(today_str.as_str()) {
+                            used_today = row[1].as_i64().unwrap_or(0);
+                        }
+                    }
+                }
+                *state.sims_used_today.write().await = used_today;
+            }
+        }
+    }
+}
+
+fn chrono_today_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs / 86400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let yr = y + if m <= 2 { 1 } else { 0 };
+    format!("{yr:04}-{m:02}-{d:02}")
 }
 
 async fn api_auth_login(
@@ -2028,6 +2091,11 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
     *state.user_id.write().await = None;
     *state.permissions.write().await = vec![];
     *state.verification_url.write().await = None;
+    state.brain_alphas.write().await.clear();
+    state.brain_datasets.write().await.clear();
+    state.brain_fields.write().await.clear();
+    *state.brain_fields_total.write().await = 0;
+    *state.sims_used_today.write().await = 0;
     let email = state.email.read().await.clone();
     let saved_pw = state.password.read().await.clone();
     write_saved_session(&SavedSession {
@@ -2503,5 +2571,96 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
         "simulationActivity": sim_records,
         "submissionActivity": sub_records,
         "note": note
+    }))
+}
+
+async fn api_submission_performance(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let signed_in = *state.signed_in.read().await;
+    if !signed_in {
+        return Json(json!({
+            "signedIn": false,
+            "submissions": [],
+            "series": []
+        }));
+    }
+
+    let mut subs: Vec<Value> = {
+        let alphas = state.brain_alphas.read().await;
+        alphas
+            .iter()
+            .filter(|a| a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string())
+            .cloned()
+            .collect()
+    };
+    subs.sort_by(|a, b| {
+        let da = a["dateSubmitted"].as_str().unwrap_or("");
+        let db = b["dateSubmitted"].as_str().unwrap_or("");
+        da.cmp(db)
+    });
+
+    let mut out_subs = Vec::new();
+    let mut combined_map: std::collections::BTreeMap<String, (f64, f64)> = std::collections::BTreeMap::new();
+
+    for a in subs.iter().take(10) {
+        let aid = a["alphaId"].as_str().unwrap_or("").to_string();
+        let turnover = a["turnover"].as_f64().unwrap_or(0.0);
+        let gross_ret = a["returns"].as_f64().unwrap_or(0.0);
+        // 5Y after-cost estimate if recordset lacks explicit after-cost column: ~10 bps round-trip turnover drag
+        let drag_ratio = (turnover * 0.015).min(0.45);
+        let after_cost_ret = gross_ret * (1.0 - drag_ratio);
+
+        out_subs.push(json!({
+            "alphaId": aid,
+            "name": a["name"],
+            "dateSubmitted": a["dateSubmitted"],
+            "region": a["region"],
+            "universe": a["universe"],
+            "sharpe": a["sharpe"],
+            "fitness": a["fitness"],
+            "turnover": turnover,
+            "returns": gross_ret,
+            "afterCostReturn": after_cost_ret,
+            "drawdown": a["drawdown"]
+        }));
+
+        let url = format!("https://api.worldquantbrain.com/alphas/{aid}/recordsets/pnl");
+        if let Ok(resp) = state.http.get(&url).timeout(std::time::Duration::from_secs(6)).send().await {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(records) = v["records"].as_array() {
+                        // Sample ~60 points across the 5Y recordset for smooth charting
+                        let step = (records.len() / 60).max(1);
+                        for (idx, row) in records.iter().enumerate() {
+                            if idx % step != 0 && idx != records.len() - 1 {
+                                continue;
+                            }
+                            if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
+                                let ac = row[2].as_f64().unwrap_or(p * (1.0 - drag_ratio));
+                                let entry = combined_map.entry(d.to_string()).or_insert((0.0, 0.0));
+                                entry.0 += p;
+                                entry.1 += ac;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let series: Vec<Value> = combined_map
+        .into_iter()
+        .map(|(date, (pnl, after_cost))| {
+            json!({
+                "date": date,
+                "pnl": pnl,
+                "afterCost": after_cost
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "signedIn": true,
+        "submissions": out_subs,
+        "series": series
     }))
 }
