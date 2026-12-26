@@ -1,0 +1,160 @@
+name: Release Cross-Platform Builds
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.0.0)
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows release binary
+        shell: pwsh
+        run: |
+          cargo build --release -p alphalabs-server
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/alphalabs-server.exe dist/AlphaLAB-windows-x64.exe
+          Compress-Archive -Path dist/AlphaLAB-windows-x64.exe -DestinationPath dist/AlphaLAB-windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: dist/*
+
+  macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build macOS .app and .dmg
+        run: |
+          cargo build --release -p alphalabs-server --target ${{ matrix.target }}
+          mkdir -p dist/AlphaLAB.app/Contents/MacOS dist/AlphaLAB.app/Contents/Resources
+          cp target/${{ matrix.target }}/release/alphalabs-server dist/AlphaLAB.app/Contents/MacOS/alphalabs-server
+          chmod +x dist/AlphaLAB.app/Contents/MacOS/alphalabs-server
+          cp packaging/macos/Info.plist dist/AlphaLAB.app/Contents/Info.plist
+          if [ -f packaging/icons/icon.icns ]; then
+            cp packaging/icons/icon.icns dist/AlphaLAB.app/Contents/Resources/icon.icns
+          fi
+          ln -s /Applications dist/Applications
+          hdiutil create -volname "AlphaLAB" -srcfolder dist -ov -format UDZO "AlphaLAB-macos-${{ matrix.arch }}.dmg"
+          mkdir -p upload
+          mv "AlphaLAB-macos-${{ matrix.arch }}.dmg" upload/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-dist
+          path: upload/*
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Linux .deb and .tar.gz
+        run: |
+          cargo build --release -p alphalabs-server
+          mkdir -p upload pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications pkg/usr/share/icons/hicolor/128x128/apps
+          cp target/release/alphalabs-server pkg/usr/bin/alphalab
+          chmod +x pkg/usr/bin/alphalab
+          cp packaging/linux/alphalab.desktop pkg/usr/share/applications/alphalab.desktop
+          if [ -f packaging/icons/128x128.png ]; then
+            cp packaging/icons/128x128.png pkg/usr/share/icons/hicolor/128x128/apps/alphalab.png
+          fi
+          cat > pkg/DEBIAN/control << 'EOF'
+          Package: alphalab
+          Version: 1.0.0
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Shinmen <alok25@iiserb.ac.in>
+          Description: Local WorldQuant BRAIN research client
+          EOF
+          dpkg-deb --build pkg upload/AlphaLAB-linux-amd64.deb
+          tar -czf upload/AlphaLAB-linux-amd64.tar.gz -C target/release alphalabs-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-dist
+          path: upload/*
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK and cargo-ndk
+        run: |
+          sdkmanager "ndk;26.3.11579264"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Cross-compile Rust backend for arm64 Android
+        run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cargo ndk -t arm64-v8a build --release -p alphalabs-server
+          cp target/aarch64-linux-android/release/alphalabs-server android/app/src/main/jniLibs/arm64-v8a/libalphalabs_server.so
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build Android APK
+        run: |
+          cd android
+          gradle assembleRelease
+          mkdir -p ../upload
+          cp app/build/outputs/apk/release/app-release.apk ../upload/AlphaLAB-android-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-dist
+          path: upload/*
+
+  publish:
+    needs: [windows, macos, linux, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: release-files/*
+          body: |
+            Download the installer or binary for your device:
+
+            - **Windows**: `AlphaLAB-windows-x64.exe` (standalone single-file app — double-click to launch) or `AlphaLAB-windows-x64.zip`
+            - **macOS (Apple Silicon M1+)**: `AlphaLAB-macos-arm64.dmg` — open and drag AlphaLAB into Applications
+            - **macOS (Intel)**: `AlphaLAB-macos-x64.dmg`
+            - **Linux**: `AlphaLAB-linux-amd64.deb` (`sudo apt install ./AlphaLAB-linux-amd64.deb`) or `AlphaLAB-linux-amd64.tar.gz`
+            - **Android**: `AlphaLAB-android-arm64.apk` (arm64-v8a APK running the local server on-device)

@@ -29,16 +29,18 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, patch, post, put},
 };
+use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
-use tower_http::{
-    services::{ServeDir, ServeFile},
-    trace::TraceLayer,
-};
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{brain::BrainClient, config::AppConfig, db::Database, sync::SyncEngine};
+
+#[derive(RustEmbed)]
+#[folder = "../../web"]
+struct EmbeddedWeb;
 
 struct AppState {
     db: Database,
@@ -74,10 +76,7 @@ struct AppState {
 }
 
 fn json_store_path(filename: &str) -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("AlphaLAB").join(filename)
+    config::default_data_dir().join(filename)
 }
 
 fn load_json_vec(filename: &str) -> Vec<Value> {
@@ -144,10 +143,7 @@ struct StoredLlmKey {
 }
 
 fn llm_keys_file_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("AlphaLAB").join("llm_keys.json")
+    config::default_data_dir().join("llm_keys.json")
 }
 
 fn load_llm_keys() -> Vec<StoredLlmKey> {
@@ -183,10 +179,7 @@ struct SavedSession {
 }
 
 fn session_file_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("AlphaLAB").join("session.json")
+    config::default_data_dir().join("session.json")
 }
 
 fn load_saved_session() -> Option<SavedSession> {
@@ -425,12 +418,53 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(&config.bind_addr)
-        .await
-        .with_context(|| format!("bind {}", config.bind_addr))?;
+    let no_browser = std::env::args().any(|a| a == "--no-browser")
+        || matches!(
+            std::env::var("ALPHALAB_NO_BROWSER").as_deref(),
+            Ok("1" | "true" | "yes")
+        );
+    let listener = match tokio::net::TcpListener::bind(&config.bind_addr).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if !no_browser {
+                open_url_in_default_browser(&format!("http://{}", config.bind_addr));
+                return Ok(());
+            }
+            return Err(e).with_context(|| format!("bind {}", config.bind_addr));
+        }
+        Err(e) => return Err(e).with_context(|| format!("bind {}", config.bind_addr)),
+    };
     tracing::info!(addr = %config.bind_addr, "AlphaLAB server listening");
+    if !no_browser {
+        let url = format!("http://{}", config.bind_addr);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            open_url_in_default_browser(&url);
+        });
+    }
     axum::serve(listener, app).await.context("serve axum")?;
     Ok(())
+}
+
+fn open_url_in_default_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = url;
+    }
 }
 
 fn eastern_date_and_reset_secs() -> (String, i64) {
@@ -5441,9 +5475,67 @@ async fn api_not_found() -> error::AppError {
     error::AppError::NotFound("API route not found".into())
 }
 
-fn build_router(state: Arc<AppState>) -> Router {
-    let static_files = ServeDir::new("web").fallback(ServeFile::new("web/index.html"));
+async fn serve_web_fallback(req: Request<Body>) -> Response {
+    let raw_path = req.uri().path().trim_start_matches('/');
+    let web_dir = std::env::var("ALPHALAB_WEB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("web"));
 
+    let disk_candidate = if raw_path.is_empty() {
+        web_dir.join("index.html")
+    } else {
+        web_dir.join(raw_path)
+    };
+    let clean_rel = !raw_path.contains("..") && !raw_path.starts_with('/');
+    if clean_rel
+        && disk_candidate.is_file()
+        && let Ok(bytes) = tokio::fs::read(&disk_candidate).await
+    {
+        let mime = mime_guess::from_path(&disk_candidate).first_or_octet_stream();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime.as_ref())
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let embed_key = if raw_path.is_empty() {
+        "index.html"
+    } else {
+        raw_path
+    };
+    if clean_rel && let Some(content) = EmbeddedWeb::get(embed_key) {
+        let mime = mime_guess::from_path(embed_key).first_or_octet_stream();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime.as_ref())
+            .body(Body::from(content.data.into_owned()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let spa_disk = web_dir.join("index.html");
+    if spa_disk.is_file()
+        && let Ok(bytes) = tokio::fs::read(&spa_disk).await
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    if let Some(index) = EmbeddedWeb::get("index.html") {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(index.data.into_owned()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    StatusCode::NOT_FOUND.into_response()
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/health", get(|| async { "ok" }))
@@ -5669,7 +5761,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/{*rest}", any(api_not_found))
         .layer(middleware::from_fn(no_store_api))
         .layer(TraceLayer::new_for_http())
-        .fallback_service(static_files)
+        .fallback(serve_web_fallback)
         .with_state(state)
 }
 
@@ -6199,5 +6291,21 @@ mod tests {
         assert_eq!(val["alphas"].as_u64(), Some(1));
         assert_eq!(val["ids"][0].as_str(), Some("p1"));
         assert_eq!(val["stats"]["inSample"]["sharpe"].as_f64(), Some(2.0));
+    }
+
+    #[tokio::test]
+    async fn embedded_web_serves_index_and_spa_routes() {
+        let app = build_router(test_state().await);
+        for uri in ["/", "/dashboard", "/pool/stored"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed on {uri}");
+            let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let html = String::from_utf8_lossy(&body);
+            assert!(html.contains("<html"), "expected html for {uri}");
+        }
     }
 }

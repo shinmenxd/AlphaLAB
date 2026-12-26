@@ -2,6 +2,14 @@
 
 A local WorldQuant BRAIN client built with Rust (Axum + SQLite) and React.
 
+## Download
+
+Prebuilt packages for every platform are published under [Releases](https://github.com/shinmenxd/AlphaLAB/releases):
+
+- Windows: download `AlphaLAB-windows-x64.exe` (or `.zip`), double-click to launch, and it opens in your browser automatically.
+- macOS: download `AlphaLAB-macos-arm64.dmg` (Apple Silicon) or `AlphaLAB-macos-x64.dmg` (Intel), open it, and drag AlphaLAB into Applications.
+- Linux: download `AlphaLAB-linux-amd64.deb` (`sudo apt install ./AlphaLAB-linux-amd64.deb`) or `AlphaLAB-linux-amd64.tar.gz`.
+- Android: download `AlphaLAB-android-arm64.apk` to run AlphaLAB locally on arm64 Android devices.
 ## What it does
 
 - Keeps your BRAIN session cookies and synced data (alphas, datasets, fields, operators, pyramids, daily PnL) in local SQLite so filtering and chart updates don't hit BRAIN on every page switch.
