@@ -1,0 +1,346 @@
+use std::{sync::Arc, time::Duration};
+
+use reqwest::{
+    Client, Method, Response, StatusCode,
+    header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT},
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::{Mutex, RwLock};
+
+use crate::{
+    brain::models::{BrainAuthBody, BrainUser, LoginOutcome, QuotaSnapshot},
+    error::AppError,
+};
+
+const BRAIN_API_BASE: &str = "https://api.worldquantbrain.com";
+const MAX_RETRIES: u32 = 3;
+
+#[derive(Clone)]
+pub struct BrainClient {
+    http: Client,
+    credentials: Arc<RwLock<Option<(String, String)>>>,
+    reauth_lock: Arc<Mutex<()>>,
+    quota: Arc<RwLock<QuotaSnapshot>>,
+}
+
+impl BrainClient {
+    pub fn new(http: Client) -> Self {
+        Self {
+            http,
+            credentials: Arc::new(RwLock::new(None)),
+            reauth_lock: Arc::new(Mutex::new(())),
+            quota: Arc::new(RwLock::new(QuotaSnapshot {
+                limit: None,
+                remaining: None,
+                reset_secs: None,
+            })),
+        }
+    }
+
+    pub fn build_default_http() -> Result<Client, AppError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("AlphaLAB/0.1 (Windows; Pure-Rust)"),
+        );
+
+        Client::builder()
+            .cookie_store(true)
+            .default_headers(headers)
+            .pool_max_idle_per_host(16)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(AppError::Http)
+    }
+
+    pub fn raw_http(&self) -> &Client {
+        &self.http
+    }
+
+    pub async fn set_credentials(&self, email: String, password: String) {
+        *self.credentials.write().await = Some((email, password));
+    }
+
+    pub async fn clear_credentials(&self) {
+        *self.credentials.write().await = None;
+    }
+
+    pub async fn quota(&self) -> QuotaSnapshot {
+        self.quota.read().await.clone()
+    }
+
+    pub fn resolve_brain_url(path_or_url: &str) -> String {
+        if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
+            path_or_url.to_string()
+        } else if path_or_url.starts_with('/') {
+            format!("{BRAIN_API_BASE}{path_or_url}")
+        } else {
+            format!("{BRAIN_API_BASE}/{path_or_url}")
+        }
+    }
+
+    pub async fn authenticate(&self, email: &str, password: &str) -> Result<LoginOutcome, AppError> {
+        let url = Self::resolve_brain_url("/authentication");
+        let resp = self
+            .http
+            .post(&url)
+            .basic_auth(email, Some(password))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+
+        self.capture_quota_headers(resp.headers()).await;
+        let status = resp.status();
+        let www_auth = resp
+            .headers()
+            .get("www-authenticate")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_lowercase();
+        let location = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(Self::resolve_brain_url);
+
+        if status.is_success() {
+            self.set_credentials(email.to_string(), password.to_string()).await;
+            let body = resp.json::<BrainAuthBody>().await.ok();
+            let mut user_id = body.as_ref().and_then(|b| b.user.as_ref()?.id.clone());
+            let permissions = body.map(|b| b.permissions).unwrap_or_default();
+
+            let mut resolved_email = email.to_string();
+            let mut full_name = String::new();
+            if let Ok(profile) = self.get_json::<BrainUser>("/users/self").await {
+                if profile.id.is_some() {
+                    user_id = profile.id;
+                }
+                if let Some(em) = profile.email {
+                    resolved_email = em;
+                }
+                let joined = format!(
+                    "{} {}",
+                    profile.first_name.as_deref().unwrap_or(""),
+                    profile.last_name.as_deref().unwrap_or("")
+                )
+                .trim()
+                .to_string();
+                if !joined.is_empty() {
+                    full_name = joined;
+                }
+            }
+            if full_name.is_empty() {
+                full_name = resolved_email
+                    .split('@')
+                    .next()
+                    .unwrap_or("Trader")
+                    .to_string();
+            }
+
+            tracing::info!(user_id = ?user_id, email = %resolved_email, "BRAIN authentication succeeded");
+            return Ok(LoginOutcome::Authenticated {
+                user_id,
+                email: resolved_email,
+                full_name,
+                permissions,
+            });
+        }
+
+        if status == StatusCode::UNAUTHORIZED && www_auth.contains("persona") {
+            let verification_url =
+                location.unwrap_or_else(|| Self::resolve_brain_url("/authentication/persona"));
+            let inquiry = verification_url
+                .split("inquiry=")
+                .nth(1)
+                .map(|s| s.split('&').next().unwrap_or(s).to_string())
+                .unwrap_or_else(|| verification_url.clone());
+
+            self.set_credentials(email.to_string(), password.to_string()).await;
+            tracing::info!(inquiry = %inquiry, "BRAIN requires Persona verification");
+            return Ok(LoginOutcome::PersonaRequired {
+                verification_url,
+                inquiry,
+            });
+        }
+
+        let err_body = resp.json::<Value>().await.ok();
+        let detail = err_body
+            .as_ref()
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
+            .unwrap_or("That email and password were not accepted by WorldQuant BRAIN.")
+            .to_string();
+
+        Ok(LoginOutcome::Rejected { detail })
+    }
+
+    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, AppError> {
+        let resp = self.request_with_retry(Method::GET, path, None).await?;
+        resp.json::<T>().await.map_err(AppError::Http)
+    }
+
+    pub async fn post_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<T, AppError> {
+        let resp = self
+            .request_with_retry(Method::POST, path, Some(body))
+            .await?;
+        resp.json::<T>().await.map_err(AppError::Http)
+    }
+
+    pub async fn request_with_retry(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Response, AppError> {
+        let url = Self::resolve_brain_url(path);
+        let mut refreshed = false;
+
+        for attempt in 0..=MAX_RETRIES {
+            let mut req = self.http.request(method.clone(), &url);
+            if let Some(json_body) = body {
+                req = req.json(json_body);
+            }
+
+            let resp = req.send().await?;
+            self.capture_quota_headers(resp.headers()).await;
+            let status = resp.status();
+
+            if status.is_success() {
+                return Ok(resp);
+            }
+
+            if status == StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
+                if self.try_refresh_session().await {
+                    tracing::debug!(path, "refreshed expired BRAIN session; retrying request");
+                    continue;
+                }
+                return Err(AppError::Unauthorized("BRAIN session expired".into()));
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or_else(|| backoff_secs(attempt));
+
+                if attempt < MAX_RETRIES {
+                    tracing::warn!(path, attempt, retry_after, "BRAIN rate limited; backing off");
+                    tokio::time::sleep(Duration::from_secs(retry_after.min(10))).await;
+                    continue;
+                }
+                return Err(AppError::RateLimited {
+                    retry_after_secs: retry_after,
+                });
+            }
+
+            if status.is_server_error() && attempt < MAX_RETRIES {
+                let wait = backoff_secs(attempt);
+                tracing::warn!(path, attempt, %status, wait, "BRAIN 5xx; backing off");
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                continue;
+            }
+
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(AppError::Upstream(format!(
+                "{method} {path} returned {status}: {}",
+                err_text.chars().take(180).collect::<String>()
+            )));
+        }
+
+        Err(AppError::Upstream(format!("{method} {path} exhausted retries")))
+    }
+
+    async fn try_refresh_session(&self) -> bool {
+        let _guard = self.reauth_lock.lock().await;
+        let creds = self.credentials.read().await.clone();
+        let Some((email, password)) = creds else {
+            return false;
+        };
+        let url = Self::resolve_brain_url("/authentication");
+        match self
+            .http
+            .post(&url)
+            .basic_auth(&email, Some(&password))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    async fn capture_quota_headers(&self, headers: &HeaderMap) {
+        let limit = headers
+            .get("x-ratelimit-limit")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok());
+        let remaining = headers
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok());
+        let reset_secs = headers
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok());
+
+        if limit.is_some() || remaining.is_some() || reset_secs.is_some() {
+            let mut q = self.quota.write().await;
+            if limit.is_some() {
+                q.limit = limit;
+            }
+            if remaining.is_some() {
+                q.remaining = remaining;
+            }
+            if reset_secs.is_some() {
+                q.reset_secs = reset_secs;
+            }
+        }
+    }
+}
+
+const fn backoff_secs(attempt: u32) -> u64 {
+    match attempt {
+        0 => 1,
+        1 => 2,
+        _ => 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_relative_and_absolute_brain_urls() {
+        assert_eq!(
+            BrainClient::resolve_brain_url("/authentication/persona?inquiry=inq_123"),
+            "https://api.worldquantbrain.com/authentication/persona?inquiry=inq_123"
+        );
+        assert_eq!(
+            BrainClient::resolve_brain_url("users/self"),
+            "https://api.worldquantbrain.com/users/self"
+        );
+        assert_eq!(
+            BrainClient::resolve_brain_url("https://api.worldquantbrain.com/operators"),
+            "https://api.worldquantbrain.com/operators"
+        );
+    }
+
+    #[test]
+    fn exponential_backoff_is_bounded() {
+        assert_eq!(backoff_secs(0), 1);
+        assert_eq!(backoff_secs(1), 2);
+        assert_eq!(backoff_secs(2), 4);
+        assert_eq!(backoff_secs(5), 4);
+    }
+}

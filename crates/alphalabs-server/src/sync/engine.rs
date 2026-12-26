@@ -1,0 +1,143 @@
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::Value;
+
+use crate::{brain::BrainClient, cache::TtlCache, db::Database};
+
+#[derive(Clone)]
+pub struct SyncEngine {
+    brain: BrainClient,
+    db: Database,
+    cache: Arc<TtlCache<String, Value>>,
+}
+
+impl SyncEngine {
+    pub fn new(brain: BrainClient, db: Database) -> Self {
+        Self {
+            brain,
+            db,
+            cache: Arc::new(TtlCache::new(Duration::from_secs(120))),
+        }
+    }
+
+    pub fn cache(&self) -> &TtlCache<String, Value> {
+        &self.cache
+    }
+
+    pub async fn persist_alphas(&self, alphas: &[Value]) -> Result<(), sqlx::Error> {
+        let now = unix_now();
+        let mut tx = self.db.pool().begin().await?;
+        for a in alphas {
+            let alpha_id = a["alphaId"].as_str().unwrap_or_default();
+            if alpha_id.is_empty() {
+                continue;
+            }
+            let raw_json = serde_json::to_string(a).unwrap_or_else(|_| "{}".to_string());
+            sqlx::query(
+                r#"
+                INSERT INTO alphas (
+                    alpha_id, name, expression, alpha_type, status, region, delay, universe,
+                    neutralization, decay, truncation, sharpe, fitness, turnover, returns,
+                    drawdown, margin, submittable, date_created, date_submitted, raw_json, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)
+                ON CONFLICT(alpha_id) DO UPDATE SET
+                    name=excluded.name, expression=excluded.expression, status=excluded.status,
+                    sharpe=excluded.sharpe, fitness=excluded.fitness, turnover=excluded.turnover,
+                    returns=excluded.returns, drawdown=excluded.drawdown, margin=excluded.margin,
+                    submittable=excluded.submittable, date_submitted=excluded.date_submitted,
+                    raw_json=excluded.raw_json, updated_at=excluded.updated_at
+                "#,
+            )
+            .bind(alpha_id)
+            .bind(a["name"].as_str().unwrap_or(alpha_id))
+            .bind(a["expression"].as_str().unwrap_or(""))
+            .bind(a["type"].as_str().unwrap_or("REGULAR"))
+            .bind(a["status"].as_str().unwrap_or("UNSUBMITTED"))
+            .bind(a["region"].as_str().unwrap_or("USA"))
+            .bind(a["delay"].as_i64().unwrap_or(1))
+            .bind(a["universe"].as_str().unwrap_or("TOP3000"))
+            .bind(a["neutralization"].as_str().unwrap_or("SUBINDUSTRY"))
+            .bind(a["decay"].as_i64().unwrap_or(0))
+            .bind(a["truncation"].as_f64().unwrap_or(0.08))
+            .bind(a["sharpe"].as_f64().unwrap_or(0.0))
+            .bind(a["fitness"].as_f64().unwrap_or(0.0))
+            .bind(a["turnover"].as_f64().unwrap_or(0.0))
+            .bind(a["returns"].as_f64().unwrap_or(0.0))
+            .bind(a["drawdown"].as_f64().unwrap_or(0.0))
+            .bind(a["margin"].as_f64().unwrap_or(0.0))
+            .bind(if a["submittable"].as_bool() == Some(true) { 1_i64 } else { 0_i64 })
+            .bind(a["dateCreated"].as_str())
+            .bind(a["dateSubmitted"].as_str())
+            .bind(raw_json)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        self.cache.invalidate(&"vault_summary".to_string()).await;
+        Ok(())
+    }
+
+    pub async fn load_cached_alphas(&self) -> Vec<Value> {
+        let rows: Result<Vec<(String,)>, _> =
+            sqlx::query_as("SELECT raw_json FROM alphas ORDER BY updated_at DESC")
+                .fetch_all(self.db.pool())
+                .await;
+        match rows {
+            Ok(list) => list
+                .into_iter()
+                .filter_map(|(raw,)| serde_json::from_str::<Value>(&raw).ok())
+                .collect(),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to load cached alphas from sqlite");
+                vec![]
+            }
+        }
+    }
+
+    pub async fn record_sync_run(
+        &self,
+        scope: &str,
+        status: &str,
+        alphas_synced: usize,
+        datasets_synced: usize,
+        fields_synced: usize,
+        error: Option<&str>,
+    ) {
+        let now = unix_now();
+        let _ = sqlx::query(
+            "INSERT INTO sync_runs (scope, status, alphas_synced, datasets_synced, fields_synced, error, started_at, finished_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        )
+        .bind(scope)
+        .bind(status)
+        .bind(alphas_synced as i64)
+        .bind(datasets_synced as i64)
+        .bind(fields_synced as i64)
+        .bind(error)
+        .bind(now)
+        .bind(now)
+        .execute(self.db.pool())
+        .await;
+    }
+
+    pub async fn clear_local_data(&self) {
+        let _ = sqlx::query("DELETE FROM alphas").execute(self.db.pool()).await;
+        let _ = sqlx::query("DELETE FROM datasets").execute(self.db.pool()).await;
+        let _ = sqlx::query("DELETE FROM fields").execute(self.db.pool()).await;
+        self.cache.clear().await;
+    }
+
+    pub fn brain(&self) -> &BrainClient {
+        &self.brain
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

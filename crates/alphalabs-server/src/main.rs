@@ -1,8 +1,16 @@
+mod brain;
+mod cache;
+mod config;
+mod db;
+mod error;
+mod sync;
+
 use std::{path::PathBuf, sync::Arc};
 
 use alphalabs_core::{
     AlphaRecord, CompetitionInfo, GoalMode, ResearchGoal, classify_alpha, validate_fastexpr,
 };
+use anyhow::Context;
 use axum::{
     Json, Router,
     body::Body,
@@ -18,9 +26,18 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::{
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
+use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
+
+use crate::{brain::BrainClient, config::AppConfig, db::Database, sync::SyncEngine};
 
 struct AppState {
+    db: Database,
+    brain: BrainClient,
+    sync: SyncEngine,
     goal: RwLock<ResearchGoal>,
     alphas: RwLock<Vec<AlphaRecord>>,
     competitions: Vec<CompetitionInfo>,
@@ -162,7 +179,15 @@ struct ValidateResponse {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "alphalabs_server=info,tower_http=info".into()))
+        .with(fmt::layer())
+        .init();
+
+    let config = AppConfig::from_env();
+    let db = Database::connect(&config.db_path).await?;
+    tracing::info!(db = %config.db_path.display(), "SQLite database initialized (WAL mode)");
     let sample_alphas = vec![
         AlphaRecord {
             id: "AL-9042".into(),
@@ -202,13 +227,13 @@ async fn main() {
         },
     ];
 
-    let http = reqwest::Client::builder()
-        .cookie_store(true)
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("AlphaLAB-Rust/0.1")
-        .build()
-        .expect("reqwest client");
+    let http = BrainClient::build_default_http()?;
+    let brain = BrainClient::new(http.clone());
+    let sync = SyncEngine::new(brain.clone(), db.clone());
+    let cached_alphas = sync.load_cached_alphas().await;
+    if !cached_alphas.is_empty() {
+        tracing::info!(count = cached_alphas.len(), "hydrated alphas from sqlite cache");
+    }
 
     let saved = load_saved_session().unwrap_or_default();
     let saved_keys = load_llm_keys();
@@ -226,6 +251,9 @@ async fn main() {
     };
 
     let state = Arc::new(AppState {
+        db,
+        brain,
+        sync,
         goal: RwLock::new(ResearchGoal {
             mode: GoalMode::Quarter,
             scope: "Q4".into(),
@@ -244,7 +272,7 @@ async fn main() {
         verification_url: RwLock::new(None),
         llm_keys: RwLock::new(saved_keys),
         llm_models: RwLock::new(initial_models),
-        brain_alphas: RwLock::new(vec![]),
+        brain_alphas: RwLock::new(cached_alphas),
         brain_datasets: RwLock::new(vec![]),
         brain_fields: RwLock::new(vec![]),
         brain_operators: RwLock::new(vec![]),
@@ -366,6 +394,7 @@ async fn main() {
         .route("/api/validate", post(validate_expr))
         .route("/api/{*rest}", any(api_empty_obj))
         .layer(middleware::from_fn(no_store_api))
+        .layer(TraceLayer::new_for_http())
         .fallback_service(static_files)
         .with_state(state.clone());
 
@@ -388,11 +417,12 @@ async fn main() {
         }
     }
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
+    let listener = tokio::net::TcpListener::bind(&config.bind_addr)
         .await
-        .expect("bind 127.0.0.1:8080");
-    println!("AlphaLabs (Pure Rust Full UI) listening on http://127.0.0.1:8080");
-    axum::serve(listener, app).await.expect("serve axum");
+        .with_context(|| format!("bind {}", config.bind_addr))?;
+    tracing::info!(addr = %config.bind_addr, "AlphaLAB server listening");
+    axum::serve(listener, app).await.context("serve axum")?;
+    Ok(())
 }
 
 async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1825,6 +1855,9 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
     }
     if !all_alphas.is_empty() {
+        if let Err(e) = state.sync.persist_alphas(&all_alphas).await {
+            tracing::warn!(error = %e, "failed to persist alphas to sqlite");
+        }
         *state.brain_alphas.write().await = all_alphas;
     }
 
@@ -1910,6 +1943,14 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             }
         }
     }
+
+    let alphas_count = state.brain_alphas.read().await.len();
+    let ds_count = state.brain_datasets.read().await.len();
+    let fields_count = state.brain_fields.read().await.len();
+    state
+        .sync
+        .record_sync_run("USA/D1/TOP3000", "ok", alphas_count, ds_count, fields_count, None)
+        .await;
 }
 
 fn chrono_today_utc() -> String {
@@ -1959,98 +2000,77 @@ async fn api_auth_login(
         }));
     }
 
-    let resp = match state
-        .http
-        .post("https://api.worldquantbrain.com/authentication")
-        .basic_auth(&email, Some(&password))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            return Json(json!({
+    match state.brain.authenticate(&email, &password).await {
+        Ok(brain::models::LoginOutcome::Authenticated {
+            user_id,
+            email: resolved_email,
+            full_name,
+            permissions,
+        }) => {
+            *state.signed_in.write().await = true;
+            *state.email.write().await = resolved_email.clone();
+            *state.password.write().await = Some(password.clone());
+            *state.user_id.write().await = user_id.clone();
+            *state.full_name.write().await = full_name.clone();
+            *state.permissions.write().await = permissions.clone();
+            *state.verification_url.write().await = None;
+
+            write_saved_session(&SavedSession {
+                email: resolved_email.clone(),
+                password: Some(password),
+                user_id: user_id.clone(),
+                full_name: full_name.clone(),
+                permissions,
+            });
+
+            let st = state.clone();
+            tokio::spawn(async move {
+                fetch_brain_account_data(&st).await;
+            });
+
+            Json(json!({
+                "authenticated": true,
+                "email": resolved_email,
+                "userId": user_id,
+                "fullName": full_name,
+                "detail": null,
+                "verificationUrl": null
+            }))
+        }
+        Ok(brain::models::LoginOutcome::PersonaRequired {
+            verification_url,
+            inquiry,
+        }) => {
+            *state.email.write().await = email.clone();
+            *state.password.write().await = Some(password);
+            *state.verification_url.write().await = Some(verification_url.clone());
+            Json(json!({
                 "authenticated": false,
                 "email": email,
                 "userId": null,
                 "fullName": null,
-                "detail": format!("Could not reach WorldQuant BRAIN: {err}"),
-                "verificationUrl": null
-            }));
+                "detail": "WorldQuant BRAIN requires persona verification.",
+                "verificationUrl": verification_url,
+                "inquiry": inquiry
+            }))
         }
-    };
-
-    let status = resp.status();
-    let www_auth = resp
-        .headers()
-        .get("www-authenticate")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_lowercase();
-    let location = resp
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-
-    if status.is_success() {
-        let body = resp.json::<Value>().await.ok();
-        fetch_and_store_brain_session(&state, &email, Some(password), body).await;
-        let uid = state.user_id.read().await.clone();
-        let name = state.full_name.read().await.clone();
-        let stored_email = state.email.read().await.clone();
-        return Json(json!({
-            "authenticated": true,
-            "email": stored_email,
-            "userId": uid,
-            "fullName": name,
-            "detail": null,
-            "verificationUrl": null
-        }));
-    }
-
-    if status == reqwest::StatusCode::UNAUTHORIZED && www_auth.contains("persona") {
-        let raw_loc = location.unwrap_or_else(|| "https://api.worldquantbrain.com/authentication/persona".into());
-        let verify_url = if raw_loc.starts_with("http") {
-            raw_loc
-        } else if raw_loc.starts_with('/') {
-            format!("https://api.worldquantbrain.com{raw_loc}")
-        } else {
-            format!("https://api.worldquantbrain.com/{raw_loc}")
-        };
-        let inquiry = verify_url
-            .split("inquiry=")
-            .nth(1)
-            .map(|s| s.split('&').next().unwrap_or(s).to_string())
-            .unwrap_or_else(|| verify_url.clone());
-        *state.email.write().await = email.clone();
-        *state.password.write().await = Some(password);
-        *state.verification_url.write().await = Some(verify_url.clone());
-        return Json(json!({
+        Ok(brain::models::LoginOutcome::Rejected { detail }) => Json(json!({
             "authenticated": false,
             "email": email,
             "userId": null,
             "fullName": null,
-            "detail": "WorldQuant BRAIN requires persona verification.",
-            "verificationUrl": verify_url,
-            "inquiry": inquiry
-        }));
+            "detail": detail,
+            "verificationUrl": null
+        })),
+        Err(err) => Json(json!({
+            "authenticated": false,
+            "email": email,
+            "userId": null,
+            "fullName": null,
+            "detail": format!("Could not reach WorldQuant BRAIN: {err}"),
+            "verificationUrl": null
+        })),
     }
-
-    let err_body = resp.json::<Value>().await.ok();
-    let detail = err_body
-        .as_ref()
-        .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
-        .unwrap_or("That email and password were not accepted by WorldQuant BRAIN.")
-        .to_string();
-
-    Json(json!({
-        "authenticated": false,
-        "email": email,
-        "userId": null,
-        "fullName": null,
-        "detail": detail,
-        "verificationUrl": null
-    }))
 }
 
 async fn api_auth_verify(
@@ -2121,6 +2141,8 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.brain_fields.write().await.clear();
     state.brain_operators.write().await.clear();
     *state.brain_fields_total.write().await = 0;
+    state.brain.clear_credentials().await;
+    state.sync.clear_local_data().await;
     *state.sims_used_today.write().await = 0;
     let email = state.email.read().await.clone();
     let saved_pw = state.password.read().await.clone();
@@ -2753,13 +2775,12 @@ async fn api_submission_performance(State(state): State<Arc<AppState>>) -> Json<
     });
 
     let mut out_subs = Vec::new();
-    let mut combined_map: std::collections::BTreeMap<String, (f64, f64)> = std::collections::BTreeMap::new();
+    let mut handles = Vec::new();
 
     for a in subs.iter().take(10) {
         let aid = a["alphaId"].as_str().unwrap_or("").to_string();
         let turnover = a["turnover"].as_f64().unwrap_or(0.0);
         let gross_ret = a["returns"].as_f64().unwrap_or(0.0);
-        // 5Y after-cost estimate if recordset lacks explicit after-cost column: ~10 bps round-trip turnover drag
         let drag_ratio = (turnover * 0.015).min(0.45);
         let after_cost_ret = gross_ret * (1.0 - drag_ratio);
 
@@ -2777,24 +2798,29 @@ async fn api_submission_performance(State(state): State<Arc<AppState>>) -> Json<
             "drawdown": a["drawdown"]
         }));
 
-        let url = format!("https://api.worldquantbrain.com/alphas/{aid}/recordsets/pnl");
-        if let Ok(resp) = state.http.get(&url).timeout(std::time::Duration::from_secs(6)).send().await {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(records) = v["records"].as_array() {
-                        // Sample ~60 points across the 5Y recordset for smooth charting
-                        let step = (records.len() / 60).max(1);
-                        for (idx, row) in records.iter().enumerate() {
-                            if idx % step != 0 && idx != records.len() - 1 {
-                                continue;
-                            }
-                            if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
-                                let ac = row[2].as_f64().unwrap_or(p * (1.0 - drag_ratio));
-                                let entry = combined_map.entry(d.to_string()).or_insert((0.0, 0.0));
-                                entry.0 += p;
-                                entry.1 += ac;
-                            }
-                        }
+        let brain = state.brain.clone();
+        let aid_clone = aid.clone();
+        handles.push(tokio::spawn(async move {
+            let path = format!("/alphas/{aid_clone}/recordsets/pnl");
+            let v = brain.get_json::<Value>(&path).await.ok();
+            (drag_ratio, v)
+        }));
+    }
+
+    let mut combined_map: std::collections::BTreeMap<String, (f64, f64)> = std::collections::BTreeMap::new();
+    for h in handles {
+        if let Ok((drag_ratio, Some(v))) = h.await {
+            if let Some(records) = v["records"].as_array() {
+                let step = (records.len() / 60).max(1);
+                for (idx, row) in records.iter().enumerate() {
+                    if idx % step != 0 && idx != records.len() - 1 {
+                        continue;
+                    }
+                    if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
+                        let ac = row[2].as_f64().unwrap_or(p * (1.0 - drag_ratio));
+                        let entry = combined_map.entry(d.to_string()).or_insert((0.0, 0.0));
+                        entry.0 += p;
+                        entry.1 += ac;
                     }
                 }
             }
