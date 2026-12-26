@@ -279,7 +279,7 @@ async fn main() -> anyhow::Result<()> {
     let initial_limit = if saved.permissions.len() == 1 && saved.permissions[0] == "TUTORIAL" {
         400
     } else if !saved.permissions.is_empty() {
-        1800
+        5000
     } else {
         400
     };
@@ -349,7 +349,7 @@ async fn main() -> anyhow::Result<()> {
         }) = state.brain.authenticate(&saved.email, &pw).await
     {
         let is_tutorial_only = permissions.len() == 1 && permissions[0] == "TUTORIAL";
-        *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
+        *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
         *state.signed_in.write().await = true;
         *state.email.write().await = resolved_email;
         *state.password.write().await = Some(pw);
@@ -2233,7 +2233,7 @@ async fn fetch_and_store_brain_session(
     }
 
     let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
-    *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
+    *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
     *state.signed_in.write().await = true;
     *state.email.write().await = email.clone();
     *state.password.write().await = final_pw.clone();
@@ -2691,7 +2691,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
 
     let perms = state.permissions.read().await.clone();
     let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
-    *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
+    *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
 
     if let Ok(v) = sim_res {
         let (today_str, _) = eastern_date_and_reset_secs();
@@ -2772,7 +2772,7 @@ async fn api_auth_login(
                 state.sync.clear_local_data().await;
             }
             let is_tutorial_only = permissions.len() == 1 && permissions[0] == "TUTORIAL";
-            *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
+            *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
             *state.signed_in.write().await = true;
             *state.email.write().await = resolved_email.clone();
             *state.password.write().await = Some(password.clone());
