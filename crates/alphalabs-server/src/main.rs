@@ -2123,6 +2123,97 @@ fn map_brain_alpha(raw: &Value) -> Value {
     })
 }
 
+fn resolve_choices(node: &Value, settings: &serde_json::Map<String, Value>) -> Vec<Value> {
+    if let Some(arr) = node.as_array() {
+        return arr.iter().filter(|c| c.is_object()).cloned().collect();
+    }
+    if let Some(obj) = node.as_object() {
+        for (parent_field, branches) in obj {
+            let Some(branches_obj) = branches.as_object() else {
+                continue;
+            };
+            let Some(chosen) = settings.get(parent_field) else {
+                continue;
+            };
+            let key = match chosen {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                other => other.to_string(),
+            };
+            if let Some(subtree) = branches_obj.get(&key) {
+                return resolve_choices(subtree, settings);
+            }
+            return vec![];
+        }
+    }
+    vec![]
+}
+
+fn extract_offered_markets(opts: &Value) -> Vec<(String, i64, String)> {
+    let mut children = opts["actions"]["POST"]["settings"]["children"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(type_choices) = opts["actions"]["POST"]["type"]["choices"].as_array() {
+        for tc in type_choices {
+            if tc["value"].as_str() == Some("REGULAR")
+                && let Some(over) = tc["settings"]["children"].as_object()
+            {
+                for (k, v) in over {
+                    children.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    let mut markets = Vec::new();
+    let mut base = serde_json::Map::new();
+    base.insert("instrumentType".into(), json!("EQUITY"));
+
+    let region_node = children
+        .get("region")
+        .and_then(|n| n.get("choices"))
+        .unwrap_or(&Value::Null);
+    for r_choice in resolve_choices(region_node, &base) {
+        let Some(region) = r_choice["value"].as_str().map(str::to_string) else {
+            continue;
+        };
+        if region == "ALL" {
+            continue;
+        }
+        let mut with_region = base.clone();
+        with_region.insert("region".into(), json!(region));
+
+        let delay_node = children
+            .get("delay")
+            .and_then(|n| n.get("choices"))
+            .unwrap_or(&Value::Null);
+        let delays = resolve_choices(delay_node, &with_region);
+        let delay_vals: Vec<i64> = if delays.is_empty() {
+            vec![1]
+        } else {
+            delays.iter().filter_map(|d| d["value"].as_i64()).collect()
+        };
+
+        for delay in delay_vals {
+            let mut with_delay = with_region.clone();
+            with_delay.insert("delay".into(), json!(delay));
+
+            let univ_node = children
+                .get("universe")
+                .and_then(|n| n.get("choices"))
+                .unwrap_or(&Value::Null);
+            for u_choice in resolve_choices(univ_node, &with_delay) {
+                if let Some(univ) = u_choice["value"].as_str().map(str::to_string) {
+                    markets.push((region.clone(), delay, univ));
+                }
+            }
+        }
+    }
+    markets
+}
+
 async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let mut all_alphas = Vec::new();
     let mut sync_error: Option<String> = None;
@@ -2163,152 +2254,127 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         *state.brain_alphas.write().await = all_alphas;
     }
 
-    // Discover account's real regions, delays, and universes from OPTIONS /simulations
-    let mut discovered_markets: Vec<(String, i64, String)> = Vec::new();
-    if let Ok(opts) = state.brain.options_json::<Value>("/simulations").await {
-        let children = &opts["actions"]["POST"]["settings"]["children"];
-        let regions: Vec<String> = children["region"]["choices"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x["value"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let delays: Vec<i64> = children["delay"]["choices"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|x| x["value"].as_i64()).collect())
-            .unwrap_or_else(|| vec![1]);
-        let universes: Vec<String> = children["universe"]["choices"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x["value"].as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+    // Discover all account regions, delays, and universes from OPTIONS /simulations
+    let mut discovered_markets = match state.brain.options_json::<Value>("/simulations").await {
+        Ok(opts) => extract_offered_markets(&opts),
+        Err(_) => vec![],
+    };
 
-        for r in &regions {
-            for &d in &delays {
-                for u in &universes {
-                    discovered_markets.push((r.clone(), d, u.clone()));
-                }
+    if discovered_markets.is_empty() {
+        let alphas_guard = state.brain_alphas.read().await;
+        for a in alphas_guard.iter() {
+            let r = a["region"].as_str().unwrap_or("USA").to_string();
+            let d = a["delay"].as_i64().unwrap_or(1);
+            let u = a["universe"].as_str().unwrap_or("TOP3000").to_string();
+            if !discovered_markets.contains(&(r.clone(), d, u.clone())) {
+                discovered_markets.push((r, d, u));
             }
         }
     }
-
-    let (primary_region, primary_delay, primary_universe) = {
-        let alphas_guard = state.brain_alphas.read().await;
-        if let Some(first_alpha) = alphas_guard.first() {
-            (
-                first_alpha["region"].as_str().unwrap_or("USA").to_string(),
-                first_alpha["delay"].as_i64().unwrap_or(1),
-                first_alpha["universe"]
-                    .as_str()
-                    .unwrap_or("TOP3000")
-                    .to_string(),
-            )
-        } else if let Some((r, d, u)) = discovered_markets.first() {
-            (r.clone(), *d, u.clone())
-        } else {
-            ("USA".to_string(), 1, "TOP3000".to_string())
-        }
-    };
-
-    if !discovered_markets
-        .iter()
-        .any(|(r, d, u)| r == &primary_region && *d == primary_delay && u == &primary_universe)
-    {
-        discovered_markets.insert(
-            0,
-            (
-                primary_region.clone(),
-                primary_delay,
-                primary_universe.clone(),
-            ),
-        );
+    if discovered_markets.is_empty() {
+        discovered_markets.push(("USA".to_string(), 1, "TOP3000".to_string()));
     }
 
-    let ds_path = format!(
-        "/data-sets?region={primary_region}&delay={primary_delay}&universe={primary_universe}&limit=50"
-    );
-    let fld_path = format!(
-        "/data-fields?instrumentType=EQUITY&region={primary_region}&delay={primary_delay}&universe={primary_universe}&limit=50"
-    );
+    let mut all_datasets: Vec<Value> = Vec::new();
+    let mut all_fields: Vec<Value> = Vec::new();
+    let mut total_fields_sum = 0usize;
+    let mut market_rows: Vec<Value> = Vec::with_capacity(discovered_markets.len());
 
-    let (ds_res, fld_res, ops_res, sim_res) = tokio::join!(
-        state.brain.get_json::<Value>(&ds_path),
-        state.brain.get_json::<Value>(&fld_path),
+    // Sync datasets & fields across all discovered markets (chunks of 4)
+    for chunk in discovered_markets.chunks(4) {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, (r, d, u)) in chunk.iter().enumerate() {
+            let ds_path = format!("/data-sets?region={r}&delay={d}&universe={u}&limit=50");
+            let fld_path = format!(
+                "/data-fields?instrumentType=EQUITY&region={r}&delay={d}&universe={u}&limit=50"
+            );
+            let brain = state.brain.clone();
+            let r = r.clone();
+            let d = *d;
+            let u = u.clone();
+            set.spawn(async move {
+                let (ds_res, fld_res) = tokio::join!(
+                    brain.get_json::<Value>(&ds_path),
+                    brain.get_json::<Value>(&fld_path),
+                );
+                (idx, r, d, u, ds_res, fld_res)
+            });
+        }
+        let mut batch = Vec::with_capacity(chunk.len());
+        while let Some(res) = set.join_next().await {
+            if let Ok(item) = res {
+                batch.push(item);
+            }
+        }
+        batch.sort_by_key(|x| x.0);
+        for (_, r, d, u, ds_res, fld_res) in batch {
+            if let Ok(v) = ds_res
+                && let Some(arr) = v["results"].as_array()
+            {
+                for item in arr {
+                    all_datasets.push(item.clone());
+                }
+            }
+            let mut m_fields = 0usize;
+            if let Ok(v) = fld_res {
+                m_fields = v["count"].as_u64().unwrap_or(0) as usize;
+                if let Some(arr) = v["results"].as_array() {
+                    if m_fields == 0 {
+                        m_fields = arr.len();
+                    }
+                    for f in arr {
+                        all_fields.push(json!({
+                            "field_id": f["id"],
+                            "description": f["description"],
+                            "dataset_id": f["dataset"]["id"],
+                            "dataset_name": f["dataset"]["name"],
+                            "category": f["category"]["name"],
+                            "subcategory": f["subcategory"]["name"],
+                            "type": f["type"],
+                            "coverage": f["coverage"],
+                            "user_count": f["userCount"],
+                            "alpha_count": f["alphaCount"],
+                            "region": f["region"],
+                            "delay": f["delay"],
+                            "universe": f["universe"]
+                        }));
+                    }
+                }
+            }
+            total_fields_sum += m_fields;
+            market_rows.push(json!({
+                "region": r,
+                "delay": d,
+                "universe": u,
+                "instrument_type": "EQUITY",
+                "state": if m_fields > 0 { "done" } else { "waiting" },
+                "fields": m_fields
+            }));
+        }
+    }
+
+    let ds_count = all_datasets.len();
+    let fld_count = total_fields_sum.max(all_fields.len());
+    if !all_datasets.is_empty() {
+        *state.brain_datasets.write().await = all_datasets;
+    }
+    if !all_fields.is_empty() {
+        *state.brain_fields.write().await = all_fields;
+    }
+    *state.brain_fields_total.write().await = fld_count;
+    *state.brain_markets.write().await = market_rows;
+
+    let (ops_res, sim_res) = tokio::join!(
         state.brain.get_json::<Value>("/operators"),
         state
             .brain
             .get_json::<Value>("/users/self/activities/simulations"),
     );
 
-    let mut ds_count = 0usize;
-    if let Ok(v) = ds_res
-        && let Some(arr) = v["results"].as_array()
-    {
-        ds_count = arr.len();
-        *state.brain_datasets.write().await = arr.clone();
-    }
-
-    let mut fld_count = 0usize;
-    if let Ok(v) = fld_res {
-        if let Some(cnt) = v["count"].as_u64() {
-            fld_count = cnt as usize;
-            *state.brain_fields_total.write().await = fld_count;
-        }
-        if let Some(arr) = v["results"].as_array() {
-            if fld_count == 0 {
-                fld_count = arr.len();
-                *state.brain_fields_total.write().await = fld_count;
-            }
-            let mapped: Vec<Value> = arr
-                .iter()
-                .map(|f| {
-                    json!({
-                        "field_id": f["id"],
-                        "description": f["description"],
-                        "dataset_id": f["dataset"]["id"],
-                        "dataset_name": f["dataset"]["name"],
-                        "category": f["category"]["name"],
-                        "subcategory": f["subcategory"]["name"],
-                        "type": f["type"],
-                        "coverage": f["coverage"],
-                        "user_count": f["userCount"],
-                        "alpha_count": f["alphaCount"],
-                        "region": f["region"],
-                        "delay": f["delay"],
-                        "universe": f["universe"]
-                    })
-                })
-                .collect();
-            *state.brain_fields.write().await = mapped;
-        }
-    }
-
-    let market_rows: Vec<Value> = discovered_markets
-        .into_iter()
-        .take(40)
-        .map(|(r, d, u)| {
-            let is_primary = r == primary_region && d == primary_delay && u == primary_universe;
-            json!({
-                "region": r,
-                "delay": d,
-                "universe": u,
-                "instrument_type": "EQUITY",
-                "state": if is_primary && fld_count > 0 { "done" } else { "waiting" },
-                "fields": if is_primary { fld_count } else { 0 }
-            })
-        })
-        .collect();
-    *state.brain_markets.write().await = market_rows;
-
     state
         .sync
         .record_sync_run(
-            &format!("{primary_region}/D{primary_delay}/{primary_universe}"),
+            "ALL",
             if sync_error.is_some() {
                 "PARTIAL"
             } else {
@@ -2663,26 +2729,18 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
     if *state.signed_in.read().await {
         let mut mults: Vec<Value> = vec![];
         let mut alphas: Vec<Value> = vec![];
-        if let Ok(resp) = state
-            .http
-            .get("https://api.worldquantbrain.com/users/self/activities/pyramid-multipliers")
-            .timeout(std::time::Duration::from_secs(6))
-            .send()
+        if let Ok(v) = state
+            .brain
+            .get_json::<Value>("/users/self/activities/pyramid-multipliers")
             .await
-            && resp.status().is_success()
-            && let Ok(v) = resp.json::<Value>().await
             && let Some(arr) = v["pyramids"].as_array()
         {
             mults = arr.clone();
         }
-        if let Ok(resp) = state
-            .http
-            .get("https://api.worldquantbrain.com/users/self/activities/pyramid-alphas")
-            .timeout(std::time::Duration::from_secs(6))
-            .send()
+        if let Ok(v) = state
+            .brain
+            .get_json::<Value>("/users/self/activities/pyramid-alphas")
             .await
-            && resp.status().is_success()
-            && let Ok(v) = resp.json::<Value>().await
             && let Some(arr) = v["pyramids"].as_array()
         {
             alphas = arr.clone();
@@ -3648,5 +3706,78 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(val["taskId"], "vault-sync");
         assert!(val["since"].is_string());
+    }
+
+    #[test]
+    fn extract_offered_markets_parses_nested_simulation_options() {
+        let opts = json!({
+            "actions": {
+                "POST": {
+                    "type": {
+                        "choices": [{
+                            "value": "REGULAR",
+                            "settings": {
+                                "children": {
+                                    "region": {
+                                        "choices": {
+                                            "instrumentType": {
+                                                "EQUITY": [
+                                                    {"value": "USA"},
+                                                    {"value": "CHN"},
+                                                    {"value": "ALL"}
+                                                ]
+                                            }
+                                        }
+                                    },
+                                    "delay": {
+                                        "choices": {
+                                            "instrumentType": {
+                                                "EQUITY": {
+                                                    "region": {
+                                                        "USA": [{"value": 1}],
+                                                        "CHN": [{"value": 0}, {"value": 1}]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "universe": {
+                                        "choices": {
+                                            "instrumentType": {
+                                                "EQUITY": {
+                                                    "region": {
+                                                        "USA": {
+                                                            "delay": {
+                                                                "1": [{"value": "TOP3000"}, {"value": "TOP1000"}]
+                                                            }
+                                                        },
+                                                        "CHN": {
+                                                            "delay": {
+                                                                "0": [{"value": "TOP2000U"}],
+                                                                "1": [{"value": "TOP2000U"}]
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let markets = extract_offered_markets(&opts);
+        assert_eq!(
+            markets,
+            vec![
+                ("USA".into(), 1, "TOP3000".into()),
+                ("USA".into(), 1, "TOP1000".into()),
+                ("CHN".into(), 0, "TOP2000U".into()),
+                ("CHN".into(), 1, "TOP2000U".into()),
+            ]
+        );
     }
 }
