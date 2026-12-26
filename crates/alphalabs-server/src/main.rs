@@ -55,6 +55,7 @@ struct AppState {
     brain_datasets: RwLock<Vec<Value>>,
     brain_fields: RwLock<Vec<Value>>,
     brain_operators: RwLock<Vec<Value>>,
+    brain_markets: RwLock<Vec<Value>>,
     brain_fields_total: RwLock<usize>,
     sims_used_today: RwLock<i64>,
     sims_limit: RwLock<i64>,
@@ -300,6 +301,7 @@ async fn main() -> anyhow::Result<()> {
         brain_datasets: RwLock::new(vec![]),
         brain_fields: RwLock::new(vec![]),
         brain_operators: RwLock::new(vec![]),
+        brain_markets: RwLock::new(vec![]),
         brain_fields_total: RwLock::new(0),
         sims_used_today: RwLock::new(0),
         sims_limit: RwLock::new(400),
@@ -1847,31 +1849,76 @@ async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value
     }))
 }
 
-async fn api_catalog_scopes() -> Json<Value> {
-    Json(json!([
-        {
-            "region": "USA",
-            "delay": 1,
-            "universe": "TOP3000",
-            "instrument_type": "EQUITY",
-            "fields": 4200,
-            "synced_at": "2026-12-24T10:00:00Z"
+async fn api_catalog_scopes(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let markets = state.brain_markets.read().await;
+    if !markets.is_empty() {
+        let scopes: Vec<Value> = markets
+            .iter()
+            .filter(|m| m["fields"].as_u64().unwrap_or(0) > 0)
+            .map(|m| {
+                json!({
+                    "region": m["region"],
+                    "delay": m["delay"],
+                    "universe": m["universe"],
+                    "instrument_type": m.get("instrument_type").and_then(|v| v.as_str()).unwrap_or("EQUITY"),
+                    "fields": m["fields"],
+                    "synced_at": unix_timestamp_string()
+                })
+            })
+            .collect();
+        if !scopes.is_empty() {
+            return Json(json!(scopes));
         }
-    ]))
+    }
+    let fields_cnt = *state.brain_fields_total.read().await;
+    if fields_cnt > 0 {
+        let first = state.brain_fields.read().await.first().cloned();
+        let region = first
+            .as_ref()
+            .and_then(|f| f["region"].as_str())
+            .unwrap_or("USA");
+        let delay = first
+            .as_ref()
+            .and_then(|f| f["delay"].as_i64())
+            .unwrap_or(1);
+        let universe = first
+            .as_ref()
+            .and_then(|f| f["universe"].as_str())
+            .unwrap_or("TOP3000");
+        return Json(json!([
+            {
+                "region": region,
+                "delay": delay,
+                "universe": universe,
+                "instrument_type": "EQUITY",
+                "fields": fields_cnt,
+                "synced_at": unix_timestamp_string()
+            }
+        ]));
+    }
+    Json(json!([]))
 }
 
 async fn api_catalog_size() -> Json<Value> {
     Json(json!({ "used_bytes": 12451840 }))
 }
 
-async fn api_catalog_markets() -> Json<Value> {
-    Json(json!([
-        { "region": "USA", "delay": 1, "universe": "TOP3000", "state": "done", "fields": 4200 },
-        { "region": "USA", "delay": 1, "universe": "TOP1000", "state": "done", "fields": 4200 },
-        { "region": "GLB", "delay": 1, "universe": "TOP3000", "state": "waiting", "fields": 0 },
-        { "region": "EUR", "delay": 1, "universe": "TOP2500", "state": "waiting", "fields": 0 },
-        { "region": "ASI", "delay": 1, "universe": "MINVOL1M", "state": "waiting", "fields": 0 }
-    ]))
+async fn api_catalog_markets(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let markets = state.brain_markets.read().await;
+    if !markets.is_empty() {
+        return Json(json!(markets.clone()));
+    }
+    Json(json!([]))
+}
+
+async fn api_catalog_sync_all(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if *state.signed_in.read().await {
+        fetch_brain_account_data(&state).await;
+    }
+    Json(json!({
+        "taskId": "catalog-sync",
+        "runId": 1
+    }))
 }
 
 async fn api_catalog_counts(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1958,6 +2005,18 @@ async fn fetch_and_store_brain_session(
         Some(p) if !p.is_empty() => Some(p),
         _ => state.password.read().await.clone(),
     };
+
+    let prev_email = state.email.read().await.clone();
+    let switched_account = !prev_email.is_empty() && !prev_email.eq_ignore_ascii_case(&email);
+    if switched_account {
+        state.brain_alphas.write().await.clear();
+        state.brain_datasets.write().await.clear();
+        state.brain_fields.write().await.clear();
+        state.brain_operators.write().await.clear();
+        state.brain_markets.write().await.clear();
+        *state.brain_fields_total.write().await = 0;
+        state.sync.clear_local_data().await;
+    }
 
     *state.signed_in.write().await = true;
     *state.email.write().await = email.clone();
@@ -2066,75 +2125,145 @@ fn map_brain_alpha(raw: &Value) -> Value {
 
 async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let mut all_alphas = Vec::new();
-    for page in 0..25 {
+    let mut sync_error: Option<String> = None;
+    for page in 0..100 {
         let offset = page * 100;
-        let url =
-            format!("https://api.worldquantbrain.com/users/self/alphas?limit=100&offset={offset}");
-        if let Ok(resp) = state
-            .http
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(arr) = v["results"].as_array() {
-                        if arr.is_empty() {
-                            break;
-                        }
-                        for item in arr {
-                            all_alphas.push(map_brain_alpha(item));
-                        }
-                        if arr.len() < 100 {
-                            break;
-                        }
-                    } else {
+        let path = format!("/users/self/alphas?limit=100&offset={offset}");
+        match state.brain.get_json::<Value>(&path).await {
+            Ok(v) => {
+                if let Some(arr) = v["results"].as_array() {
+                    if arr.is_empty() {
                         break;
                     }
+                    for item in arr {
+                        all_alphas.push(map_brain_alpha(item));
+                    }
+                    let total_count = v["count"].as_u64().unwrap_or(0) as usize;
+                    if arr.len() < 100 || (total_count > 0 && all_alphas.len() >= total_count) {
+                        break;
+                    }
+                } else {
+                    break;
                 }
-            } else {
+            }
+            Err(e) => {
+                tracing::warn!(offset, error = %e, "alpha pagination stopped");
+                sync_error = Some(e.to_string());
                 break;
             }
-        } else {
-            break;
         }
     }
     let alphas_count = all_alphas.len();
-    if !all_alphas.is_empty() {
-        if let Err(e) = state.sync.persist_alphas(&all_alphas).await {
-            tracing::warn!(error = %e, "failed to persist alphas to sqlite");
-        }
+    if !all_alphas.is_empty()
+        && let Err(e) = state.sync.persist_alphas(&all_alphas).await
+    {
+        tracing::warn!(error = %e, "failed to persist alphas to sqlite");
+    }
+    if sync_error.is_none() || !all_alphas.is_empty() {
         *state.brain_alphas.write().await = all_alphas;
     }
-    state
-        .sync
-        .record_sync_run("vault", "COMPLETE", alphas_count, 0, 0, None)
-        .await;
 
-    let (ds_res, fld_res, ops_res, sim_res) = tokio::join!(
-        state.http.get("https://api.worldquantbrain.com/data-sets?region=USA&delay=1&universe=TOP3000&limit=50").timeout(std::time::Duration::from_secs(10)).send(),
-        state.http.get("https://api.worldquantbrain.com/data-fields?instrumentType=EQUITY&region=USA&delay=1&universe=TOP3000&limit=50").timeout(std::time::Duration::from_secs(10)).send(),
-        state.http.get("https://api.worldquantbrain.com/operators").timeout(std::time::Duration::from_secs(10)).send(),
-        state.http.get("https://api.worldquantbrain.com/users/self/activities/simulations").timeout(std::time::Duration::from_secs(6)).send(),
+    // Discover account's real regions, delays, and universes from OPTIONS /simulations
+    let mut discovered_markets: Vec<(String, i64, String)> = Vec::new();
+    if let Ok(opts) = state.brain.options_json::<Value>("/simulations").await {
+        let children = &opts["actions"]["POST"]["settings"]["children"];
+        let regions: Vec<String> = children["region"]["choices"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["value"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let delays: Vec<i64> = children["delay"]["choices"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x["value"].as_i64()).collect())
+            .unwrap_or_else(|| vec![1]);
+        let universes: Vec<String> = children["universe"]["choices"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x["value"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for r in &regions {
+            for &d in &delays {
+                for u in &universes {
+                    discovered_markets.push((r.clone(), d, u.clone()));
+                }
+            }
+        }
+    }
+
+    let (primary_region, primary_delay, primary_universe) = {
+        let alphas_guard = state.brain_alphas.read().await;
+        if let Some(first_alpha) = alphas_guard.first() {
+            (
+                first_alpha["region"].as_str().unwrap_or("USA").to_string(),
+                first_alpha["delay"].as_i64().unwrap_or(1),
+                first_alpha["universe"]
+                    .as_str()
+                    .unwrap_or("TOP3000")
+                    .to_string(),
+            )
+        } else if let Some((r, d, u)) = discovered_markets.first() {
+            (r.clone(), *d, u.clone())
+        } else {
+            ("USA".to_string(), 1, "TOP3000".to_string())
+        }
+    };
+
+    if !discovered_markets
+        .iter()
+        .any(|(r, d, u)| r == &primary_region && *d == primary_delay && u == &primary_universe)
+    {
+        discovered_markets.insert(
+            0,
+            (
+                primary_region.clone(),
+                primary_delay,
+                primary_universe.clone(),
+            ),
+        );
+    }
+
+    let ds_path = format!(
+        "/data-sets?region={primary_region}&delay={primary_delay}&universe={primary_universe}&limit=50"
+    );
+    let fld_path = format!(
+        "/data-fields?instrumentType=EQUITY&region={primary_region}&delay={primary_delay}&universe={primary_universe}&limit=50"
     );
 
-    if let Ok(resp) = ds_res
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
+    let (ds_res, fld_res, ops_res, sim_res) = tokio::join!(
+        state.brain.get_json::<Value>(&ds_path),
+        state.brain.get_json::<Value>(&fld_path),
+        state.brain.get_json::<Value>("/operators"),
+        state
+            .brain
+            .get_json::<Value>("/users/self/activities/simulations"),
+    );
+
+    let mut ds_count = 0usize;
+    if let Ok(v) = ds_res
         && let Some(arr) = v["results"].as_array()
     {
+        ds_count = arr.len();
         *state.brain_datasets.write().await = arr.clone();
     }
 
-    if let Ok(resp) = fld_res
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
-    {
+    let mut fld_count = 0usize;
+    if let Ok(v) = fld_res {
         if let Some(cnt) = v["count"].as_u64() {
-            *state.brain_fields_total.write().await = cnt as usize;
+            fld_count = cnt as usize;
+            *state.brain_fields_total.write().await = fld_count;
         }
         if let Some(arr) = v["results"].as_array() {
+            if fld_count == 0 {
+                fld_count = arr.len();
+                *state.brain_fields_total.write().await = fld_count;
+            }
             let mapped: Vec<Value> = arr
                 .iter()
                 .map(|f| {
@@ -2159,10 +2288,40 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
     }
 
-    if let Ok(resp) = ops_res
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
-    {
+    let market_rows: Vec<Value> = discovered_markets
+        .into_iter()
+        .take(40)
+        .map(|(r, d, u)| {
+            let is_primary = r == primary_region && d == primary_delay && u == primary_universe;
+            json!({
+                "region": r,
+                "delay": d,
+                "universe": u,
+                "instrument_type": "EQUITY",
+                "state": if is_primary && fld_count > 0 { "done" } else { "waiting" },
+                "fields": if is_primary { fld_count } else { 0 }
+            })
+        })
+        .collect();
+    *state.brain_markets.write().await = market_rows;
+
+    state
+        .sync
+        .record_sync_run(
+            &format!("{primary_region}/D{primary_delay}/{primary_universe}"),
+            if sync_error.is_some() {
+                "PARTIAL"
+            } else {
+                "COMPLETE"
+            },
+            alphas_count,
+            ds_count,
+            fld_count,
+            sync_error.as_deref(),
+        )
+        .await;
+
+    if let Ok(v) = ops_res {
         if let Some(arr) = v.as_array() {
             *state.brain_operators.write().await = arr.clone();
         } else if let Some(arr) = v["results"].as_array() {
@@ -2174,10 +2333,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
     *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
 
-    if let Ok(resp) = sim_res
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
-    {
+    if let Ok(v) = sim_res {
         let today_str = chrono_today_utc();
         let mut used_today = 0;
         if let Some(arr) = v["records"]["records"].as_array() {
@@ -2189,21 +2345,6 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
         *state.sims_used_today.write().await = used_today;
     }
-
-    let alphas_count = state.brain_alphas.read().await.len();
-    let ds_count = state.brain_datasets.read().await.len();
-    let fields_count = state.brain_fields.read().await.len();
-    state
-        .sync
-        .record_sync_run(
-            "USA/D1/TOP3000",
-            "ok",
-            alphas_count,
-            ds_count,
-            fields_count,
-            None,
-        )
-        .await;
 }
 
 fn chrono_today_utc() -> String {
@@ -3200,6 +3341,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/catalog/scopes", get(api_catalog_scopes))
         .route("/api/catalog/size", get(api_catalog_size))
         .route("/api/catalog/markets", get(api_catalog_markets))
+        .route("/api/catalog/sync-all", post(api_catalog_sync_all))
         .route("/api/catalog/counts", get(api_catalog_counts))
         .route("/api/catalog/stats", get(api_catalog_stats))
         .route("/api/catalog/facets", post(api_catalog_facets))
@@ -3352,6 +3494,7 @@ mod tests {
             brain_datasets: RwLock::new(vec![]),
             brain_fields: RwLock::new(vec![]),
             brain_operators: RwLock::new(vec![]),
+            brain_markets: RwLock::new(vec![]),
             brain_fields_total: RwLock::new(0),
             sims_used_today: RwLock::new(0),
             sims_limit: RwLock::new(400),

@@ -187,6 +187,11 @@ impl BrainClient {
         resp.json::<T>().await.map_err(AppError::Http)
     }
 
+    pub async fn options_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, AppError> {
+        let resp = self.request_with_retry(Method::OPTIONS, path, None).await?;
+        resp.json::<T>().await.map_err(AppError::Http)
+    }
+
     pub async fn post_json<T: DeserializeOwned>(
         &self,
         path: &str,
