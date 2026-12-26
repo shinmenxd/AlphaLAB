@@ -1912,6 +1912,15 @@ async fn api_vault_alphas_query(
                 .collect()
         })
         .unwrap_or_default();
+    let submittable_tiers: Vec<String> = req
+        .get("submittable_tiers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .collect()
+        })
+        .unwrap_or_default();
     let tags: Vec<String> = req
         .get("tags")
         .and_then(|v| v.as_array())
@@ -1993,6 +2002,12 @@ async fn api_vault_alphas_query(
                     field_filters.iter().any(|f| matches_field(f.as_str()))
                 };
                 if !matched {
+                    return false;
+                }
+            }
+            if !submittable_tiers.is_empty() {
+                let tier = alpha_submittable_tier(a);
+                if !submittable_tiers.iter().any(|t| t == tier) {
                     return false;
                 }
             }
@@ -2864,6 +2879,45 @@ async fn fetch_and_store_brain_session(
     });
 }
 
+fn alpha_submittable_tier(a: &Value) -> &'static str {
+    let failed_len = a["failedChecks"].as_array().map(|v| v.len()).unwrap_or(0);
+    let has_fail_in_checks = a["checks"].as_array().is_some_and(|arr| {
+        arr.iter().any(|c| {
+            let r = c["result"].as_str().unwrap_or("");
+            r == "FAIL" || r == "ERROR"
+        })
+    });
+    if failed_len > 0 || has_fail_in_checks {
+        return "unsubmittable";
+    }
+    let is_sub = a["submittable"].as_bool() == Some(true)
+        || a["status"].as_str() == Some("ACTIVE")
+        || a["dateSubmitted"].as_str().is_some_and(|s| !s.is_empty());
+    if !is_sub {
+        return "unsubmittable";
+    }
+    let is_power_pool = a["isPowerPoolLab"].as_bool() == Some(true)
+        || a["powerPoolCorrelation"].as_f64().is_some_and(|c| c < 0.7)
+        || a["classifications"].as_array().is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c.as_str()
+                    .or_else(|| c["id"].as_str())
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("power"))
+            })
+        })
+        || a["checks"].as_array().is_some_and(|arr| {
+            arr.iter().any(|c| {
+                c["name"].as_str() == Some("POWER_POOL_CORRELATION")
+                    && c["result"].as_str() == Some("PASS")
+            })
+        });
+    if is_power_pool {
+        "power-pool"
+    } else {
+        "regular"
+    }
+}
+
 fn map_brain_alpha(raw: &Value) -> Value {
     let id = raw["id"].as_str().unwrap_or("").to_string();
     let settings = &raw["settings"];
@@ -2876,16 +2930,20 @@ fn map_brain_alpha(raw: &Value) -> Value {
         .and_then(|c| c.as_array())
         .cloned()
         .unwrap_or_default();
-    let has_fail = checks.iter().any(|c| {
-        let r = c["result"].as_str().unwrap_or("");
-        r == "FAIL" || r == "ERROR"
-    });
+    let failed_checks: Vec<Value> = checks
+        .iter()
+        .filter(|c| {
+            let r = c["result"].as_str().unwrap_or("");
+            r == "FAIL" || r == "ERROR"
+        })
+        .filter_map(|c| c["name"].as_str().map(|s| json!(s)))
+        .collect();
+    let has_fail = !failed_checks.is_empty();
     let pending = checks
         .iter()
         .any(|c| c["result"].as_str() == Some("PENDING"));
     let status = raw["status"].as_str().unwrap_or("UNSUBMITTED");
-    let submittable =
-        status == "UNSUBMITTED" && !has_fail && is_stats["sharpe"].as_f64().unwrap_or(0.0) >= 1.25;
+    let submittable = status == "UNSUBMITTED" && !checks.is_empty() && !has_fail;
     let sharpe = is_stats["sharpe"].as_f64().unwrap_or(0.0);
     let drawdown = is_stats["drawdown"].as_f64().unwrap_or(0.0);
     let returns = is_stats["returns"].as_f64().unwrap_or(0.0);
@@ -2940,6 +2998,7 @@ fn map_brain_alpha(raw: &Value) -> Value {
         "longCount": is_stats["longCount"].as_i64().unwrap_or(0),
         "shortCount": is_stats["shortCount"].as_i64().unwrap_or(0),
         "submittable": submittable,
+        "failedChecks": failed_checks,
         "pending": pending,
         "hasPnl": true,
         "checks": checks
@@ -5868,5 +5927,34 @@ mod tests {
             serde_json::from_slice(&to_bytes(query_resp.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         assert_eq!(q["total"].as_u64(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn vault_filters_by_submittable_tiers() {
+        let state = test_state().await;
+        *state.brain_alphas.write().await = vec![
+            json!({"alphaId": "reg1", "status": "UNSUBMITTED", "submittable": true, "pending": true, "classifications": ["REGULAR:REGULAR"], "region": "USA", "delay": 1, "universe": "TOP3000", "dateCreated": "2026-12-01"}),
+            json!({"alphaId": "pp1", "status": "UNSUBMITTED", "submittable": true, "pending": false, "classifications": ["POWER_POOL:POWER_POOL"], "region": "USA", "delay": 1, "universe": "TOP3000", "dateCreated": "2026-12-02"}),
+            json!({"alphaId": "fail1", "status": "UNSUBMITTED", "submittable": false, "pending": true, "failedChecks": ["LOW_SHARPE"], "region": "USA", "delay": 1, "universe": "TOP3000", "dateCreated": "2026-12-03"}),
+        ];
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/alphas/query")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"submitted":false,"submittable_tiers":["regular"],"limit":10,"offset":0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(val["total"].as_u64(), Some(1));
+        assert_eq!(val["results"][0]["alphaId"].as_str(), Some("reg1"));
     }
 }
