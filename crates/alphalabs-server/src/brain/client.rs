@@ -1,7 +1,13 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, RwLock as StdRwLock},
+    time::Duration,
+};
 
 use reqwest::{
-    Client, Method, Response, StatusCode,
+    Client, Method, Response, StatusCode, Url,
+    cookie::CookieStore,
     header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT},
 };
 use serde::de::DeserializeOwned;
@@ -16,9 +22,96 @@ use crate::{
 const BRAIN_API_BASE: &str = "https://api.worldquantbrain.com";
 const MAX_RETRIES: u32 = 3;
 
+#[derive(Debug)]
+pub struct PersistentCookieJar {
+    path: PathBuf,
+    cookies: StdRwLock<HashMap<String, String>>,
+}
+
+impl PersistentCookieJar {
+    pub fn load(path: PathBuf) -> Self {
+        let initial = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            cookies: StdRwLock::new(initial),
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.cookies.write() {
+            guard.clear();
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+
+    fn save(&self) {
+        if let Ok(guard) = self.cookies.read()
+            && let Ok(json) = serde_json::to_string(&*guard)
+        {
+            if let Some(parent) = self.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+}
+
+impl CookieStore for PersistentCookieJar {
+    fn set_cookies(&self, cookie_headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
+        let host = url.host_str().unwrap_or("");
+        if !host.ends_with("worldquantbrain.com") {
+            return;
+        }
+        let mut changed = false;
+        if let Ok(mut guard) = self.cookies.write() {
+            for hdr in cookie_headers {
+                if let Ok(s) = hdr.to_str()
+                    && let Some(nv) = s.split(';').next()
+                    && let Some((name, val)) = nv.split_once('=')
+                {
+                    let k = name.trim().to_string();
+                    let v = val.trim().to_string();
+                    if !k.is_empty() {
+                        if v.is_empty() {
+                            guard.remove(&k);
+                        } else {
+                            guard.insert(k, v);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    fn cookies(&self, url: &Url) -> Option<HeaderValue> {
+        let host = url.host_str().unwrap_or("");
+        if !host.ends_with("worldquantbrain.com") {
+            return None;
+        }
+        let guard = self.cookies.read().ok()?;
+        if guard.is_empty() {
+            return None;
+        }
+        let joined = guard
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        HeaderValue::from_str(&joined).ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct BrainClient {
     http: Client,
+    jar: Option<Arc<PersistentCookieJar>>,
     credentials: Arc<RwLock<Option<(String, String)>>>,
     reauth_lock: Arc<Mutex<()>>,
     quota: Arc<RwLock<QuotaSnapshot>>,
@@ -28,6 +121,21 @@ impl BrainClient {
     pub fn new(http: Client) -> Self {
         Self {
             http,
+            jar: None,
+            credentials: Arc::new(RwLock::new(None)),
+            reauth_lock: Arc::new(Mutex::new(())),
+            quota: Arc::new(RwLock::new(QuotaSnapshot {
+                limit: None,
+                remaining: None,
+                reset_secs: None,
+            })),
+        }
+    }
+
+    pub fn with_jar(http: Client, jar: Arc<PersistentCookieJar>) -> Self {
+        Self {
+            http,
+            jar: Some(jar),
             credentials: Arc::new(RwLock::new(None)),
             reauth_lock: Arc::new(Mutex::new(())),
             quota: Arc::new(RwLock::new(QuotaSnapshot {
@@ -56,6 +164,27 @@ impl BrainClient {
             .map_err(AppError::Http)
     }
 
+    pub fn build_persistent_http(
+        cookie_path: PathBuf,
+    ) -> Result<(Client, Arc<PersistentCookieJar>), AppError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(
+            USER_AGENT,
+            HeaderValue::from_static("AlphaLAB/0.1 (Windows; Pure-Rust)"),
+        );
+        let jar = Arc::new(PersistentCookieJar::load(cookie_path));
+        let client = Client::builder()
+            .cookie_provider(jar.clone())
+            .default_headers(headers)
+            .pool_max_idle_per_host(16)
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(AppError::Http)?;
+        Ok((client, jar))
+    }
+
     pub fn raw_http(&self) -> &Client {
         &self.http
     }
@@ -66,6 +195,9 @@ impl BrainClient {
 
     pub async fn clear_credentials(&self) {
         *self.credentials.write().await = None;
+        if let Some(ref jar) = self.jar {
+            jar.clear();
+        }
     }
 
     pub async fn quota(&self) -> QuotaSnapshot {

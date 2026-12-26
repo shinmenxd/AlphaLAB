@@ -133,7 +133,152 @@ impl SyncEngine {
         let _ = sqlx::query("DELETE FROM fields")
             .execute(self.db.pool())
             .await;
+        let _ = sqlx::query("DELETE FROM operators")
+            .execute(self.db.pool())
+            .await;
         self.cache.clear().await;
+    }
+
+    pub async fn persist_datasets(&self, datasets: &[Value]) -> Result<(), sqlx::Error> {
+        let now = unix_now();
+        let mut tx = self.db.pool().begin().await?;
+        for d in datasets {
+            let id = d["id"].as_str().unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let raw = serde_json::to_string(d).unwrap_or_else(|_| "{}".into());
+            sqlx::query(
+                r#"
+                INSERT INTO datasets (
+                    dataset_id, region, delay, universe, name, category, subcategory,
+                    field_count, coverage, raw_json, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                ON CONFLICT(dataset_id, region, delay, universe) DO UPDATE SET
+                    name=excluded.name, category=excluded.category, subcategory=excluded.subcategory,
+                    field_count=excluded.field_count, coverage=excluded.coverage,
+                    raw_json=excluded.raw_json, updated_at=excluded.updated_at
+                "#,
+            )
+            .bind(id)
+            .bind(d["region"].as_str().unwrap_or("USA"))
+            .bind(d["delay"].as_i64().unwrap_or(1))
+            .bind(d["universe"].as_str().unwrap_or("TOP3000"))
+            .bind(d["name"].as_str().unwrap_or(id))
+            .bind(d["category"]["name"].as_str())
+            .bind(d["subcategory"]["name"].as_str())
+            .bind(d["fieldCount"].as_i64().unwrap_or(0))
+            .bind(d["coverage"].as_f64())
+            .bind(raw)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn load_cached_datasets(&self) -> Vec<Value> {
+        let rows: Result<Vec<(String,)>, _> =
+            sqlx::query_as("SELECT raw_json FROM datasets ORDER BY updated_at DESC")
+                .fetch_all(self.db.pool())
+                .await;
+        rows.unwrap_or_default()
+            .into_iter()
+            .filter_map(|(r,)| serde_json::from_str::<Value>(&r).ok())
+            .collect()
+    }
+
+    pub async fn persist_fields(&self, fields: &[Value]) -> Result<(), sqlx::Error> {
+        let now = unix_now();
+        let mut tx = self.db.pool().begin().await?;
+        for f in fields {
+            let id = f["field_id"].as_str().unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let raw = serde_json::to_string(f).unwrap_or_else(|_| "{}".into());
+            sqlx::query(
+                r#"
+                INSERT INTO fields (
+                    field_id, region, delay, universe, dataset_id, category, subcategory,
+                    field_type, coverage, raw_json, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+                ON CONFLICT(field_id, region, delay, universe) DO UPDATE SET
+                    dataset_id=excluded.dataset_id, category=excluded.category,
+                    subcategory=excluded.subcategory, field_type=excluded.field_type,
+                    coverage=excluded.coverage, raw_json=excluded.raw_json, updated_at=excluded.updated_at
+                "#,
+            )
+            .bind(id)
+            .bind(f["region"].as_str().unwrap_or("USA"))
+            .bind(f["delay"].as_i64().unwrap_or(1))
+            .bind(f["universe"].as_str().unwrap_or("TOP3000"))
+            .bind(f["dataset_id"].as_str())
+            .bind(f["category_name"].as_str())
+            .bind(f["subcategory_name"].as_str())
+            .bind(f["field_type"].as_str())
+            .bind(f["coverage"].as_f64())
+            .bind(raw)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn load_cached_fields(&self) -> Vec<Value> {
+        let rows: Result<Vec<(String,)>, _> =
+            sqlx::query_as("SELECT raw_json FROM fields ORDER BY updated_at DESC LIMIT 2500")
+                .fetch_all(self.db.pool())
+                .await;
+        rows.unwrap_or_default()
+            .into_iter()
+            .filter_map(|(r,)| serde_json::from_str::<Value>(&r).ok())
+            .collect()
+    }
+
+    pub async fn persist_operators(&self, ops: &[Value]) -> Result<(), sqlx::Error> {
+        let now = unix_now();
+        let mut tx = self.db.pool().begin().await?;
+        for o in ops {
+            let name = o["name"].as_str().unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let raw = serde_json::to_string(o).unwrap_or_else(|_| "{}".into());
+            sqlx::query(
+                r#"
+                INSERT INTO operators (name, category, definition, description, raw_json, updated_at)
+                VALUES (?1,?2,?3,?4,?5,?6)
+                ON CONFLICT(name) DO UPDATE SET
+                    category=excluded.category, definition=excluded.definition,
+                    description=excluded.description, raw_json=excluded.raw_json, updated_at=excluded.updated_at
+                "#,
+            )
+            .bind(name)
+            .bind(o["category"].as_str())
+            .bind(o["definition"].as_str())
+            .bind(o["description"].as_str())
+            .bind(raw)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn load_cached_operators(&self) -> Vec<Value> {
+        let rows: Result<Vec<(String,)>, _> =
+            sqlx::query_as("SELECT raw_json FROM operators ORDER BY name ASC")
+                .fetch_all(self.db.pool())
+                .await;
+        rows.unwrap_or_default()
+            .into_iter()
+            .filter_map(|(r,)| serde_json::from_str::<Value>(&r).ok())
+            .collect()
     }
 
     pub fn brain(&self) -> &BrainClient {

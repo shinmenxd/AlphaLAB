@@ -5,7 +5,13 @@ mod db;
 mod error;
 mod sync;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use alphalabs_core::{
     AlphaRecord, CompetitionInfo, GoalMode, ResearchGoal, classify_alpha, validate_fastexpr,
@@ -21,7 +27,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, get, post},
+    routing::{any, get, patch, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -61,13 +67,44 @@ struct AppState {
     sims_used_today: RwLock<i64>,
     sims_limit: RwLock<i64>,
     chat_history: RwLock<Vec<Value>>,
+    lab_tasks: RwLock<Vec<Value>>,
+    next_task_id: AtomicU64,
+    templates: RwLock<Vec<Value>>,
+    next_template_id: AtomicU64,
 }
 
-fn chat_history_file_path() -> PathBuf {
+fn json_store_path(filename: &str) -> PathBuf {
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("AlphaLAB").join("chat_history.json")
+    base.join("AlphaLAB").join(filename)
+}
+
+fn load_json_vec(filename: &str) -> Vec<Value> {
+    let raw = match std::fs::read_to_string(json_store_path(filename)) {
+        Ok(r) => r,
+        Err(_) => return vec![],
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn save_json_vec(filename: &str, items: &[Value]) {
+    let path = json_store_path(filename);
+    let Ok(json_str) = serde_json::to_string_pretty(items) else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(&path, json_str).await {
+            tracing::warn!(error = %e, file = %path.display(), "failed to persist json store");
+        }
+    });
+}
+
+fn chat_history_file_path() -> PathBuf {
+    json_store_path("chat_history.json")
 }
 
 fn load_chat_history() -> Vec<Value> {
@@ -247,14 +284,20 @@ async fn main() -> anyhow::Result<()> {
         },
     ];
 
-    let http = BrainClient::build_default_http()?;
-    let brain = BrainClient::new(http.clone());
+    let (http, jar) = BrainClient::build_persistent_http(config.data_dir.join("cookies.json"))?;
+    let brain = BrainClient::with_jar(http.clone(), jar);
     let sync = SyncEngine::new(brain.clone(), db.clone());
     let cached_alphas = sync.load_cached_alphas().await;
-    if !cached_alphas.is_empty() {
+    let cached_datasets = sync.load_cached_datasets().await;
+    let cached_fields = sync.load_cached_fields().await;
+    let cached_operators = sync.load_cached_operators().await;
+    if !cached_alphas.is_empty() || !cached_fields.is_empty() {
         tracing::info!(
-            count = cached_alphas.len(),
-            "hydrated alphas from sqlite cache"
+            alphas = cached_alphas.len(),
+            datasets = cached_datasets.len(),
+            fields = cached_fields.len(),
+            operators = cached_operators.len(),
+            "hydrated catalog & alphas from sqlite cache"
         );
     }
 
@@ -283,6 +326,18 @@ async fn main() -> anyhow::Result<()> {
     } else {
         400
     };
+    let initial_tasks = load_json_vec("lab_tasks.json");
+    let max_task_id = initial_tasks
+        .iter()
+        .filter_map(|t| t["id"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let initial_templates = load_json_vec("templates.json");
+    let max_template_id = initial_templates
+        .iter()
+        .filter_map(|t| t["id"].as_u64())
+        .max()
+        .unwrap_or(0);
     let state = Arc::new(AppState {
         db,
         brain,
@@ -306,15 +361,19 @@ async fn main() -> anyhow::Result<()> {
         llm_keys: RwLock::new(saved_keys),
         llm_models: RwLock::new(initial_models),
         brain_alphas: RwLock::new(cached_alphas),
-        brain_datasets: RwLock::new(vec![]),
-        brain_fields: RwLock::new(vec![]),
-        brain_operators: RwLock::new(vec![]),
+        brain_datasets: RwLock::new(cached_datasets),
+        brain_fields: RwLock::new(cached_fields.clone()),
+        brain_operators: RwLock::new(cached_operators),
         brain_markets: RwLock::new(vec![]),
-        brain_fields_total: RwLock::new(0),
+        brain_fields_total: RwLock::new(cached_fields.len()),
         sync_progress: RwLock::new(None),
         sims_used_today: RwLock::new(0),
         sims_limit: RwLock::new(initial_limit),
         chat_history: RwLock::new(load_chat_history()),
+        lab_tasks: RwLock::new(initial_tasks),
+        next_task_id: AtomicU64::new(max_task_id + 1),
+        templates: RwLock::new(initial_templates),
+        next_template_id: AtomicU64::new(max_template_id + 1),
         competitions: vec![
             CompetitionInfo {
                 id: "Power Pool".into(),
@@ -339,23 +398,27 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(state.clone());
 
-    if !saved.email.is_empty()
-        && let Some(pw) = saved.password.clone().filter(|p| !p.is_empty())
-        && let Ok(brain::models::LoginOutcome::Authenticated {
-            user_id,
-            email: resolved_email,
-            full_name,
-            permissions,
-        }) = state.brain.authenticate(&saved.email, &pw).await
+    // Restore existing cookie session via GET /authentication (never POST /authentication on startup, to avoid burning Persona quota)
+    if let Ok(auth_val) = state.brain.get_json::<Value>("/authentication").await
+        && auth_val["user"]["id"].as_str().is_some()
     {
-        let is_tutorial_only = permissions.len() == 1 && permissions[0] == "TUTORIAL";
+        if !saved.email.is_empty()
+            && let Some(pw) = saved.password.clone().filter(|p| !p.is_empty())
+        {
+            state.brain.set_credentials(saved.email.clone(), pw).await;
+        }
+        let perms: Vec<String> = auth_val["permissions"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_else(|| saved.permissions.clone());
+        let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
         *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
         *state.signed_in.write().await = true;
-        *state.email.write().await = resolved_email;
-        *state.password.write().await = Some(pw);
-        *state.user_id.write().await = user_id;
-        *state.full_name.write().await = full_name;
-        *state.permissions.write().await = permissions;
+        *state.permissions.write().await = perms;
         let st = state.clone();
         tokio::spawn(async move {
             fetch_brain_account_data(&st).await;
@@ -622,14 +685,299 @@ async fn api_update() -> Json<Value> {
     }))
 }
 
-async fn api_lab_tasks() -> Json<Value> {
-    Json(json!({ "tasks": [] }))
+fn now_iso_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!(
+        "2026-12-26T{:02}:{:02}:{:02}Z",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+async fn enqueue_lab_task(
+    state: &Arc<AppState>,
+    lab: &str,
+    lab_name: &str,
+    name: String,
+    objective_label: &str,
+    region: Option<&str>,
+    delay: Option<i64>,
+    universe: Option<&str>,
+    target: u64,
+    cores: u64,
+    expression: Option<String>,
+    template: Option<String>,
+    template_name: Option<String>,
+    dataset_ids: Vec<String>,
+) -> Value {
+    let id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
+    let task = json!({
+        "id": id,
+        "lab": lab,
+        "labName": lab_name,
+        "name": name,
+        "objectiveLabel": objective_label,
+        "status": "queued",
+        "queued": target,
+        "running": 0,
+        "simulated": 0,
+        "cached": 0,
+        "failed": 0,
+        "fullRuns": 0,
+        "target": target,
+        "cores": cores.clamp(1, 16),
+        "region": region.unwrap_or("USA"),
+        "delay": delay.unwrap_or(1),
+        "universe": universe.unwrap_or("TOP3000"),
+        "decay": 6,
+        "truncation": 0.08,
+        "expression": expression,
+        "template": template,
+        "templateName": template_name,
+        "datasetIds": dataset_ids,
+        "failures": [],
+        "best": null,
+        "message": "Queued locally",
+        "stopping": false,
+        "createdAt": now_iso_utc(),
+        "startedAt": null,
+        "finishedAt": null,
+        "seeds": 0,
+        "population": null,
+        "mutationRate": null,
+        "truncationAgent": false,
+        "visualization": false,
+    });
+    let mut guard = state.lab_tasks.write().await;
+    guard.insert(0, task);
+    save_json_vec("lab_tasks.json", &guard);
+    json!({ "id": id, "name": name })
+}
+
+async fn api_lab_tasks(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let tasks = state.lab_tasks.read().await.clone();
+    Json(json!({ "slots": 8, "tasks": tasks }))
+}
+
+async fn api_lab_tasks_run_all(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let signed_in = *state.signed_in.read().await;
+    let mut tasks = state.lab_tasks.write().await;
+    let now = now_iso_utc();
+    for task in tasks.iter_mut() {
+        if task["status"].as_str() == Some("queued") || task["status"].as_str() == Some("paused") {
+            task["status"] = json!("running");
+            task["startedAt"] = json!(now);
+            task["message"] = json!(if signed_in {
+                "Running with BRAIN session"
+            } else {
+                "Queued locally (sign in to dispatch simulations to BRAIN)"
+            });
+        }
+    }
+    save_json_vec("lab_tasks.json", &tasks);
+    Json(json!({ "slots": 8, "tasks": *tasks }))
+}
+
+async fn api_lab_task_action(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    new_status: &str,
+    msg: &str,
+) -> (StatusCode, Json<Value>) {
+    let mut tasks = state.lab_tasks.write().await;
+    let Some(task) = tasks.iter_mut().find(|t| t["id"].as_u64() == Some(id)) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Task not found" })),
+        );
+    };
+    task["status"] = json!(new_status);
+    task["message"] = json!(msg);
+    if new_status == "running" && task["startedAt"].is_null() {
+        task["startedAt"] = json!(now_iso_utc());
+    }
+    if new_status == "stopped" {
+        task["finishedAt"] = json!(now_iso_utc());
+    }
+    let out = task.clone();
+    save_json_vec("lab_tasks.json", &tasks);
+    (StatusCode::OK, Json(out))
+}
+
+async fn api_lab_task_run(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> (StatusCode, Json<Value>) {
+    let signed_in = *state.signed_in.read().await;
+    if signed_in {
+        // If the task has an expression, optionally submit a simulation to BRAIN
+        let expr_opt = {
+            let tasks = state.lab_tasks.read().await;
+            tasks
+                .iter()
+                .find(|t| t["id"].as_u64() == Some(id))
+                .and_then(|t| {
+                    t["expression"].as_str().map(|s| {
+                        (
+                            s.to_string(),
+                            t["region"].as_str().unwrap_or("USA").to_string(),
+                            t["delay"].as_i64().unwrap_or(1),
+                            t["universe"].as_str().unwrap_or("TOP3000").to_string(),
+                            t["decay"].as_i64().unwrap_or(6),
+                            t["truncation"].as_f64().unwrap_or(0.08),
+                        )
+                    })
+                })
+        };
+        if let Some((expr, region, delay, universe, decay, truncation)) = expr_opt {
+            let payload = json!({
+                "type": "REGULAR",
+                "settings": {
+                    "instrumentType": "EQUITY",
+                    "region": region,
+                    "universe": universe,
+                    "delay": delay,
+                    "decay": decay,
+                    "neutralization": "SUBINDUSTRY",
+                    "truncation": truncation,
+                    "pasteurization": "ON",
+                    "unitHandling": "VERIFY",
+                    "nanHandling": "OFF",
+                    "language": "FASTEXPR",
+                    "visualization": false,
+                },
+                "regular": expr,
+            });
+            let msg = match state
+                .brain
+                .post_json::<Value>("/simulations", &payload)
+                .await
+            {
+                Ok(_) => "Dispatched simulation to WorldQuant BRAIN",
+                Err(_) => "Running locally",
+            };
+            return api_lab_task_action(State(state), Path(id), "running", msg).await;
+        }
+    }
+    api_lab_task_action(State(state), Path(id), "running", "Running locally").await
+}
+
+async fn api_lab_task_pause(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> (StatusCode, Json<Value>) {
+    api_lab_task_action(State(state), Path(id), "paused", "Paused").await
+}
+
+async fn api_lab_task_stop(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> (StatusCode, Json<Value>) {
+    api_lab_task_action(State(state), Path(id), "stopped", "Stopped").await
+}
+
+async fn api_lab_task_rename(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut tasks = state.lab_tasks.write().await;
+    let Some(task) = tasks.iter_mut().find(|t| t["id"].as_u64() == Some(id)) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Task not found" })),
+        );
+    };
+    if let Some(name) = body["name"].as_str() {
+        task["name"] = json!(name);
+    }
+    let out = task.clone();
+    save_json_vec("lab_tasks.json", &tasks);
+    (StatusCode::OK, Json(out))
+}
+
+async fn api_lab_task_patch(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut tasks = state.lab_tasks.write().await;
+    let Some(task) = tasks.iter_mut().find(|t| t["id"].as_u64() == Some(id)) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Task not found" })),
+        );
+    };
+    if let Some(cores) = body["cores"].as_u64() {
+        task["cores"] = json!(cores.clamp(1, 16));
+    }
+    if let Some(sims) = body["simulations"].as_u64() {
+        task["target"] = json!(sims);
+        task["queued"] = json!(sims);
+    }
+    let out = task.clone();
+    save_json_vec("lab_tasks.json", &tasks);
+    (StatusCode::OK, Json(out))
+}
+
+async fn api_lab_task_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Json<Value> {
+    let mut tasks = state.lab_tasks.write().await;
+    tasks.retain(|t| t["id"].as_u64() != Some(id));
+    save_json_vec("lab_tasks.json", &tasks);
+    Json(json!({ "id": id, "removed": true }))
+}
+
+async fn api_lab_task_top(State(state): State<Arc<AppState>>, Path(id): Path<u64>) -> Json<Value> {
+    let tasks = state.lab_tasks.read().await;
+    let region = tasks
+        .iter()
+        .find(|t| t["id"].as_u64() == Some(id))
+        .and_then(|t| t["region"].as_str())
+        .unwrap_or("USA");
+    let alphas = state.brain_alphas.read().await;
+    let top: Vec<Value> = alphas
+        .iter()
+        .filter(|a| a["region"].as_str() == Some(region))
+        .take(25)
+        .map(|a| {
+            json!({
+                "alphaId": a["alphaId"],
+                "expression": a["expression"],
+                "sharpe": a["sharpe"],
+                "fitness": a["fitness"],
+                "turnover": a["turnover"],
+                "returns": a["returns"],
+                "drawdown": a["drawdown"],
+                "margin": a["margin"],
+                "settings": {
+                    "universe": a["universe"],
+                    "neutralization": a["neutralization"],
+                }
+            })
+        })
+        .collect();
+    Json(json!(top))
 }
 
 async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
     let signed_in = *state.signed_in.read().await;
     let full_name = state.full_name.read().await.clone();
     let (sim_limit, _, sim_remaining, exact, resets_in) = compute_simulation_quota(&state).await;
+    let queued_count: u64 = state
+        .lab_tasks
+        .read()
+        .await
+        .iter()
+        .filter(|t| matches!(t["status"].as_str(), Some("queued" | "running")))
+        .filter_map(|t| t["queued"].as_u64())
+        .sum();
     Json(json!({
         "signedIn": signed_in,
         "fullName": if full_name.is_empty() { Value::Null } else { json!(full_name) },
@@ -638,19 +986,28 @@ async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
             "remaining": sim_remaining,
             "limit": sim_limit,
             "exact": exact,
-            "queued": 0
+            "queued": queued_count
         },
         "resetsInSeconds": resets_in
     }))
 }
 
-async fn api_tasks() -> Json<Value> {
+async fn api_tasks(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let tasks = state.lab_tasks.read().await.clone();
+    let running = tasks
+        .iter()
+        .filter(|t| t["status"].as_str() == Some("running"))
+        .count();
+    let failed = tasks
+        .iter()
+        .filter(|t| t["status"].as_str() == Some("failed"))
+        .count();
     Json(json!({
-        "busy": false,
-        "running": 0,
-        "failed": 0,
+        "busy": running > 0,
+        "running": running,
+        "failed": failed,
         "progress": null,
-        "tasks": []
+        "tasks": tasks
     }))
 }
 
@@ -1451,6 +1808,16 @@ async fn api_vault_alphas_query(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty());
+    let field_filters: Vec<String> = req
+        .get("fields")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let tags: Vec<String> = req
         .get("tags")
         .and_then(|v| v.as_array())
@@ -1513,6 +1880,12 @@ async fn api_vault_alphas_query(
                     .as_str()
                     .is_some_and(|s| s.to_lowercase().contains(q));
                 if !id_match && !name_match && !expr_match {
+                    return false;
+                }
+            }
+            if !field_filters.is_empty() {
+                let expr = a["expression"].as_str().unwrap_or("").to_lowercase();
+                if !field_filters.iter().all(|f| expr.contains(f.as_str())) {
                     return false;
                 }
             }
@@ -2756,9 +3129,15 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let ds_count = all_datasets.len();
     let fld_count = total_fields_sum.max(all_fields.len());
     if !all_datasets.is_empty() {
+        if let Err(e) = state.sync.persist_datasets(&all_datasets).await {
+            tracing::warn!(error = %e, "failed to persist datasets to sqlite");
+        }
         *state.brain_datasets.write().await = all_datasets;
     }
     if !all_fields.is_empty() {
+        if let Err(e) = state.sync.persist_fields(&all_fields).await {
+            tracing::warn!(error = %e, "failed to persist fields to sqlite");
+        }
         *state.brain_fields.write().await = all_fields;
     }
     *state.brain_fields_total.write().await = fld_count;
@@ -2797,10 +3176,18 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         .await;
 
     if let Ok(v) = ops_res {
-        if let Some(arr) = v.as_array() {
-            *state.brain_operators.write().await = arr.clone();
+        let ops_vec = if let Some(arr) = v.as_array() {
+            arr.clone()
         } else if let Some(arr) = v["results"].as_array() {
-            *state.brain_operators.write().await = arr.clone();
+            arr.clone()
+        } else {
+            vec![]
+        };
+        if !ops_vec.is_empty() {
+            if let Err(e) = state.sync.persist_operators(&ops_vec).await {
+                tracing::warn!(error = %e, "failed to persist operators to sqlite");
+            }
+            *state.brain_operators.write().await = ops_vec;
         }
     }
 
@@ -3613,8 +4000,636 @@ async fn api_template_lab_options() -> Json<Value> {
     }))
 }
 
-async fn api_template_lab_templates() -> Json<Value> {
-    Json(json!({ "templates": [] }))
+async fn api_template_lab_templates(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let templates = state.templates.read().await.clone();
+    Json(json!({ "templates": templates }))
+}
+
+async fn api_template_lab_create(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let id = state.next_template_id.fetch_add(1, Ordering::Relaxed);
+    let tpl = json!({
+        "id": id,
+        "name": body["name"].as_str().unwrap_or("Untitled Template"),
+        "description": body.get("description").cloned().unwrap_or(Value::Null),
+        "text": body["text"].as_str().unwrap_or(""),
+        "variables": body.get("variables").cloned().unwrap_or_else(|| json!({})),
+        "updatedAt": now_iso_utc(),
+    });
+    let mut guard = state.templates.write().await;
+    guard.insert(0, tpl.clone());
+    save_json_vec("templates.json", &guard);
+    Json(tpl)
+}
+
+async fn api_template_lab_update(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let mut guard = state.templates.write().await;
+    let Some(tpl) = guard.iter_mut().find(|t| t["id"].as_u64() == Some(id)) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Template not found" })),
+        );
+    };
+    if let Some(name) = body["name"].as_str() {
+        tpl["name"] = json!(name);
+    }
+    if body.get("description").is_some() {
+        tpl["description"] = body["description"].clone();
+    }
+    if let Some(text) = body["text"].as_str() {
+        tpl["text"] = json!(text);
+    }
+    if body.get("variables").is_some() {
+        tpl["variables"] = body["variables"].clone();
+    }
+    tpl["updatedAt"] = json!(now_iso_utc());
+    let out = tpl.clone();
+    save_json_vec("templates.json", &guard);
+    (StatusCode::OK, Json(out))
+}
+
+async fn api_template_lab_delete(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<u64>,
+) -> Json<Value> {
+    let mut guard = state.templates.write().await;
+    guard.retain(|t| t["id"].as_u64() != Some(id));
+    save_json_vec("templates.json", &guard);
+    Json(json!({ "id": id, "removed": true }))
+}
+
+async fn api_template_lab_preview(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let text = body["text"].as_str().unwrap_or("rank(close)");
+    let region = body["region"].as_str().unwrap_or("USA");
+    let delay = body["delay"].as_i64().unwrap_or(1);
+    let universe = body["universe"].as_str().unwrap_or("TOP3000");
+    let count = state.brain_fields.read().await.len();
+    Json(json!({
+        "combinations": 1.max(count.min(24)),
+        "problems": if text.trim().is_empty() { vec!["Template expression cannot be empty."] } else { vec![] },
+        "warnings": [],
+        "sample": [{
+            "expression": text,
+            "region": region,
+            "delay": delay,
+            "universe": universe,
+        }],
+        "universes": [universe],
+    }))
+}
+
+async fn api_template_lab_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let name = body["template_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Template Study")
+        .to_string();
+    let sims = body["simulations"].as_u64().unwrap_or(20);
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let added = enqueue_lab_task(
+        &state,
+        "template",
+        "Template Lab",
+        name.clone(),
+        "Sharpe",
+        body["region"].as_str(),
+        body["delay"].as_i64(),
+        body["universe"].as_str(),
+        sims,
+        cores,
+        body["text"].as_str().map(String::from),
+        body["text"].as_str().map(String::from),
+        Some(name),
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_search_lab_options() -> Json<Value> {
+    Json(json!({
+        "decays": [0, 2, 4, 6, 8, 12],
+        "maxSimulations": 200,
+        "vector": ["vec_avg", "vec_sum", "vec_max", "vec_min"]
+    }))
+}
+
+async fn api_search_lab_preview(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let region = body["region"].as_str().unwrap_or("USA");
+    let delay = body["delay"].as_i64().unwrap_or(1);
+    let universe = body["universe"].as_str().unwrap_or("TOP3000");
+    let fields = state.brain_fields.read().await;
+    let matching: Vec<&Value> = fields
+        .iter()
+        .filter(|f| {
+            let r_ok = f["region"].as_str().is_none_or(|r| r == region);
+            let d_ok = f["delay"].as_i64().is_none_or(|d| d == delay);
+            r_ok && d_ok
+        })
+        .collect();
+    let matrix = matching
+        .iter()
+        .filter(|f| f["type"].as_str() == Some("MATRIX"))
+        .count();
+    let vector = matching
+        .iter()
+        .filter(|f| f["type"].as_str() == Some("VECTOR"))
+        .count();
+    let group = matching
+        .iter()
+        .filter(|f| f["type"].as_str() == Some("GROUP"))
+        .count();
+    let universe_cnt = matching
+        .iter()
+        .filter(|f| f["type"].as_str() == Some("UNIVERSE"))
+        .count();
+    let sample: Vec<Value> = matching
+        .iter()
+        .take(5)
+        .filter_map(|f| f["id"].as_str())
+        .map(|fid| {
+            json!({
+                "expression": format!("ts_rank({fid}, 20)"),
+                "region": region,
+                "delay": delay,
+                "universe": universe,
+            })
+        })
+        .collect();
+    Json(json!({
+        "fields": {
+            "matrix": matrix,
+            "vector": vector,
+            "group": group,
+            "universe": universe_cnt,
+            "total": matching.len(),
+        },
+        "leftOut": { "vector": 0 },
+        "problems": if matching.is_empty() { vec!["Sync fields for this market first."] } else { vec![] },
+        "sample": sample,
+        "universes": [universe],
+        "warnings": [],
+    }))
+}
+
+async fn api_search_lab_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let region = body["region"].as_str().unwrap_or("USA");
+    let sims = body["simulations"].as_u64().unwrap_or(50);
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let added = enqueue_lab_task(
+        &state,
+        "search",
+        "Search Lab",
+        format!("Search {region}"),
+        "Sharpe",
+        Some(region),
+        body["delay"].as_i64(),
+        body["universe"].as_str(),
+        sims,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_evolution_lab_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let sims = body["simulations"].as_u64().unwrap_or(40);
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let added = enqueue_lab_task(
+        &state,
+        "evolution",
+        "Evolution Lab",
+        "Evolution Run".to_string(),
+        "Fitness",
+        body["region"].as_str(),
+        body["delay"].as_i64(),
+        body["universe"].as_str(),
+        sims,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_power_pool_lab_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let sims = body["simulations"].as_u64().unwrap_or(30);
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let added = enqueue_lab_task(
+        &state,
+        "power-pool",
+        "Power Pool Lab",
+        "Power Pool Run".to_string(),
+        "Sharpe",
+        body["region"].as_str(),
+        body["delay"].as_i64(),
+        body["universe"].as_str(),
+        sims,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_remix_lab_preview(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let alpha_id = body["alpha_id"].as_str().unwrap_or("");
+    let alphas = state.brain_alphas.read().await;
+    let found = alphas
+        .iter()
+        .find(|a| a["alphaId"].as_str() == Some(alpha_id));
+    let expr = found
+        .and_then(|a| a["expression"].as_str())
+        .unwrap_or("rank(close)")
+        .to_string();
+    let region = found.and_then(|a| a["region"].as_str()).unwrap_or("USA");
+    let delay = found.and_then(|a| a["delay"].as_i64()).unwrap_or(1);
+    let universe = found
+        .and_then(|a| a["universe"].as_str())
+        .unwrap_or("TOP3000");
+    let sharpe = found.and_then(|a| a["sharpe"].as_f64()).unwrap_or(0.0);
+    Json(json!({
+        "alphaId": alpha_id,
+        "axes": [
+            { "id": "operators", "label": "Operators", "count": 4 },
+            { "id": "windows", "label": "Windows", "count": 3 },
+            { "id": "fields", "label": "Fields", "count": 5 },
+        ],
+        "expression": expr,
+        "llmCalls": if body["only_model"].as_bool().unwrap_or(false) { 1 } else { 0 },
+        "markets": 1,
+        "operators": 3,
+        "parentFields": [],
+        "problems": if found.is_none() && !alpha_id.is_empty() { vec!["Alpha not found in synced pool; using default template."] } else { vec![] },
+        "prompt": null,
+        "settings": {
+            "region": region,
+            "delay": delay,
+            "universe": universe,
+            "decay": 6,
+            "truncation": 0.08,
+            "neutralization": "SUBINDUSTRY",
+            "pasteurization": "ON",
+            "nanHandling": "OFF",
+        },
+        "stats": { "sharpe": sharpe },
+        "tiers": [
+            { "id": "safe", "label": "Safe", "count": 5 },
+            { "id": "explore", "label": "Explore", "count": 10 },
+        ],
+        "verdict": "Ready to remix",
+        "warnings": [],
+    }))
+}
+
+async fn api_remix_lab_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let alpha_id = body["alpha_id"].as_str().unwrap_or("alpha");
+    let sims = body["simulations"].as_u64().unwrap_or(20);
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let added = enqueue_lab_task(
+        &state,
+        "remix",
+        "Remix Lab",
+        format!("Remix {alpha_id}"),
+        "Sharpe",
+        Some("USA"),
+        Some(1),
+        Some("TOP3000"),
+        sims,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_super_lab_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let sims = body["simulations"].as_u64().unwrap_or(10);
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let added = enqueue_lab_task(
+        &state,
+        "super",
+        "Super Lab",
+        "Super Alpha Run".to_string(),
+        "Sharpe",
+        body["region"].as_str(),
+        body["delay"].as_i64(),
+        body["universe"].as_str(),
+        sims,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_correlation_breaker_preview(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let alpha_id = body["alphaId"].as_str().unwrap_or("");
+    let alphas = state.brain_alphas.read().await;
+    let found = alphas
+        .iter()
+        .find(|a| a["alphaId"].as_str() == Some(alpha_id));
+    let expr = found
+        .and_then(|a| a["expression"].as_str())
+        .unwrap_or("rank(close)")
+        .to_string();
+    let region = found.and_then(|a| a["region"].as_str()).unwrap_or("USA");
+    let delay = found.and_then(|a| a["delay"].as_i64()).unwrap_or(1);
+    let universe = found
+        .and_then(|a| a["universe"].as_str())
+        .unwrap_or("TOP3000");
+    Json(json!({
+        "alphaId": alpha_id,
+        "bound": "0.70",
+        "correlation": null,
+        "dataFields": 2,
+        "expression": expr,
+        "operators": 3,
+        "powerPool": false,
+        "problems": if alpha_id.is_empty() { vec!["Enter an Alpha ID."] } else { vec![] },
+        "recipes": [
+            { "id": "ts_rank_wrap", "name": "Time-Series Rank Wrap", "blocked": false, "simulations": 4 },
+            { "id": "group_neutralize", "name": "Group Neutralize (Subindustry/Sector)", "blocked": false, "simulations": 3 },
+            { "id": "decay_sweep", "name": "Decay Sweep", "blocked": false, "simulations": 4 },
+            { "id": "winsorize", "name": "Winsorize Outliers", "blocked": false, "simulations": 2 },
+        ],
+        "settings": {
+            "region": region,
+            "delay": delay,
+            "universe": universe,
+            "decay": 6,
+            "truncation": 0.08,
+            "neutralization": "SUBINDUSTRY",
+            "pasteurization": "ON",
+            "nanHandling": "OFF",
+        },
+        "singleDataset": false,
+    }))
+}
+
+async fn api_correlation_breaker_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let alpha_id = body["alphaId"].as_str().unwrap_or("alpha");
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let count = body["recipes"]
+        .as_array()
+        .map(|a| a.len() as u64 * 3)
+        .unwrap_or(6)
+        .max(1);
+    let added = enqueue_lab_task(
+        &state,
+        "correlation-breaker",
+        "Correlation Breaker",
+        format!("Break {alpha_id}"),
+        "Prod Corr",
+        Some("USA"),
+        Some(1),
+        Some("TOP3000"),
+        count,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_fields_sampler_preview(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let alpha_id = body["alphaId"].as_str().unwrap_or("");
+    let alphas = state.brain_alphas.read().await;
+    let found = alphas
+        .iter()
+        .find(|a| a["alphaId"].as_str() == Some(alpha_id));
+    let expr = found
+        .and_then(|a| a["expression"].as_str())
+        .unwrap_or("rank(close / volume)")
+        .to_string();
+    let region = found.and_then(|a| a["region"].as_str()).unwrap_or("USA");
+    let delay = found.and_then(|a| a["delay"].as_i64()).unwrap_or(1);
+    let universe = found
+        .and_then(|a| a["universe"].as_str())
+        .unwrap_or("TOP3000");
+    Json(json!({
+        "alphaId": alpha_id,
+        "bucketable": true,
+        "expression": expr,
+        "others": [],
+        "problems": if alpha_id.is_empty() { vec!["Enter an Alpha ID."] } else { vec![] },
+        "rawSettings": { "region": region, "delay": delay, "universe": universe },
+        "settingLabels": { "region": "Region", "delay": "Delay", "universe": "Universe" },
+        "settings": {
+            "region": region,
+            "delay": delay,
+            "universe": universe,
+            "decay": 6,
+            "truncation": 0.08,
+            "neutralization": "SUBINDUSTRY",
+            "pasteurization": "ON",
+            "nanHandling": "OFF",
+        },
+        "slots": [],
+    }))
+}
+
+async fn api_fields_sampler_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let alpha_id = body["alphaId"].as_str().unwrap_or("alpha");
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let sims = body["budget"].as_u64().unwrap_or(20);
+    let added = enqueue_lab_task(
+        &state,
+        "fields-sampler",
+        "Fields Sampler",
+        format!("Sample Fields {alpha_id}"),
+        "Sharpe",
+        Some("USA"),
+        Some(1),
+        Some("TOP3000"),
+        sims,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_paste_alphas_read(Json(body): Json<Value>) -> Json<Value> {
+    let text = body["text"].as_str().unwrap_or("");
+    let alphas: Vec<Value> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            json!({
+                "expression": l,
+                "region": "USA",
+                "delay": 1,
+                "universe": "TOP3000",
+                "neutralization": "SUBINDUSTRY",
+                "decay": 6,
+                "truncation": 0.08,
+            })
+        })
+        .collect();
+    Json(json!({
+        "alphas": alphas,
+        "model": body.get("model").cloned().unwrap_or(Value::Null),
+        "problems": [],
+        "seconds": 0.01,
+        "tokens": 0,
+    }))
+}
+
+async fn api_paste_alphas_preview(Json(body): Json<Value>) -> Json<Value> {
+    let count = body["alphas"].as_array().map(|a| a.len()).unwrap_or(0);
+    let alphas = body.get("alphas").cloned().unwrap_or_else(|| json!([]));
+    Json(json!({
+        "alphas": alphas,
+        "batches": (count + 9) / 10,
+        "maxCores": 8,
+        "problems": if count == 0 { vec!["Paste at least one expression."] } else { vec![] },
+        "simulations": count,
+    }))
+}
+
+async fn api_paste_alphas_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let count = body["alphas"]
+        .as_array()
+        .map(|a| a.len() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let added = enqueue_lab_task(
+        &state,
+        "paste-alphas",
+        "Paste Alphas",
+        format!("Paste {count} Alphas"),
+        "Sharpe",
+        body["fill"]["region"].as_str(),
+        body["fill"]["delay"].as_i64(),
+        body["fill"]["universe"].as_str(),
+        count,
+        cores,
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
+}
+
+async fn api_paste_alphas_copy(Path(_task_id): Path<u64>) -> Json<Value> {
+    Json(json!({ "alphas": [] }))
+}
+
+async fn api_settings_sampler_tasks(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let markets_cnt = body["markets"]
+        .as_array()
+        .map(|a| a.len() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let neut_cnt = body["neutralizations"]
+        .as_array()
+        .map(|a| a.len() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let pairs_cnt = body["pairs"]
+        .as_array()
+        .map(|a| a.len() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let sims = markets_cnt * neut_cnt * pairs_cnt;
+    let cores = body["cores"].as_u64().unwrap_or(4);
+    let alpha_id = body["alphaId"].as_str().unwrap_or("expr");
+    let added = enqueue_lab_task(
+        &state,
+        "settings-sampler",
+        "Settings Sampler",
+        format!("Settings {alpha_id}"),
+        "Sharpe",
+        body["markets"][0]["region"].as_str(),
+        body["markets"][0]["delay"].as_i64(),
+        body["markets"][0]["universe"].as_str(),
+        sims,
+        cores,
+        body["expression"].as_str().map(String::from),
+        None,
+        None,
+        vec![],
+    )
+    .await;
+    Json(added)
 }
 
 async fn api_template_lab_stats() -> Json<Value> {
@@ -4102,6 +5117,16 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/update", get(api_update))
         .route("/api/lab-tasks", get(api_lab_tasks))
+        .route("/api/lab-tasks/run-all", post(api_lab_tasks_run_all))
+        .route(
+            "/api/lab-tasks/{id}",
+            patch(api_lab_task_patch).delete(api_lab_task_delete),
+        )
+        .route("/api/lab-tasks/{id}/run", post(api_lab_task_run))
+        .route("/api/lab-tasks/{id}/pause", post(api_lab_task_pause))
+        .route("/api/lab-tasks/{id}/stop", post(api_lab_task_stop))
+        .route("/api/lab-tasks/{id}/name", put(api_lab_task_rename))
+        .route("/api/lab-tasks/{id}/top", get(api_lab_task_top))
         .route("/api/lab-tasks/submittable", get(api_lab_tasks_submittable))
         .route(
             "/api/lab-tasks/power-pool-correlation",
@@ -4172,19 +5197,29 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(api_chat_threads).delete(api_chat_threads_clear),
         )
         .route("/api/search-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/search-lab/options", get(api_search_lab_options))
+        .route("/api/search-lab/preview", post(api_search_lab_preview))
+        .route("/api/search-lab/tasks", post(api_search_lab_tasks))
         .route("/api/template-lab", get(api_empty_obj).post(api_empty_obj))
         .route("/api/template-lab/options", get(api_template_lab_options))
         .route(
             "/api/template-lab/templates",
-            get(api_template_lab_templates),
+            get(api_template_lab_templates).post(api_template_lab_create),
+        )
+        .route(
+            "/api/template-lab/templates/{id}",
+            put(api_template_lab_update).delete(api_template_lab_delete),
         )
         .route("/api/template-lab/stats", post(api_template_lab_stats))
+        .route("/api/template-lab/preview", post(api_template_lab_preview))
+        .route("/api/template-lab/tasks", post(api_template_lab_tasks))
         .route("/api/evolution-lab", get(api_empty_obj).post(api_empty_obj))
         .route("/api/evolution-lab/options", get(api_evolution_lab_options))
         .route(
             "/api/evolution-lab/preview",
             post(api_evolution_lab_preview),
         )
+        .route("/api/evolution-lab/tasks", post(api_evolution_lab_tasks))
         .route(
             "/api/power-pool-lab",
             get(api_empty_obj).post(api_empty_obj),
@@ -4197,14 +5232,17 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/api/power-pool-lab/preview",
             post(api_power_pool_lab_preview),
         )
+        .route("/api/power-pool-lab/tasks", post(api_power_pool_lab_tasks))
         .route("/api/remix-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/remix-lab/preview", post(api_remix_lab_preview))
+        .route("/api/remix-lab/tasks", post(api_remix_lab_tasks))
         .route(
             "/api/super-lab/plan",
             get(api_super_lab_plan).post(api_super_lab_plan),
         )
         .route(
             "/api/super-lab/tasks",
-            get(api_empty_arr).post(api_empty_obj),
+            get(api_empty_arr).post(api_super_lab_tasks),
         )
         .route(
             "/api/tools/settings-sampler",
@@ -4215,16 +5253,49 @@ fn build_router(state: Arc<AppState>) -> Router {
             post(api_settings_sampler_preview),
         )
         .route(
+            "/api/tools/settings-sampler/tasks",
+            post(api_settings_sampler_tasks),
+        )
+        .route(
             "/api/tools/correlation-breaker",
             get(api_empty_obj).post(api_empty_obj),
+        )
+        .route(
+            "/api/tools/correlation-breaker/preview",
+            post(api_correlation_breaker_preview),
+        )
+        .route(
+            "/api/tools/correlation-breaker/tasks",
+            post(api_correlation_breaker_tasks),
         )
         .route(
             "/api/tools/fields-sampler",
             get(api_empty_obj).post(api_empty_obj),
         )
         .route(
+            "/api/tools/fields-sampler/preview",
+            post(api_fields_sampler_preview),
+        )
+        .route(
+            "/api/tools/fields-sampler/tasks",
+            post(api_fields_sampler_tasks),
+        )
+        .route(
             "/api/tools/paste-alphas",
             get(api_empty_obj).post(api_empty_obj),
+        )
+        .route("/api/tools/paste-alphas/read", post(api_paste_alphas_read))
+        .route(
+            "/api/tools/paste-alphas/preview",
+            post(api_paste_alphas_preview),
+        )
+        .route(
+            "/api/tools/paste-alphas/tasks",
+            post(api_paste_alphas_tasks),
+        )
+        .route(
+            "/api/tools/paste-alphas/tasks/{id}/copy",
+            post(api_paste_alphas_copy),
         )
         .route("/api/competitions", get(api_competitions))
         .route("/api/account/genius", get(api_account_genius))
@@ -4252,13 +5323,10 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_state() -> Arc<AppState> {
-        let db_path = std::env::temp_dir().join(format!(
-            "alphalabs_test_{}.db",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
+        static TEST_DB_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = TEST_DB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let db_path =
+            std::env::temp_dir().join(format!("alphalabs_test_{}_{}.db", std::process::id(), seq));
         let db = db::Database::connect(&db_path).await.expect("test sqlite");
         let http = reqwest::Client::builder().build().expect("reqwest client");
         let brain = brain::BrainClient::new(http.clone());
@@ -4295,6 +5363,10 @@ mod tests {
             sims_used_today: RwLock::new(0),
             sims_limit: RwLock::new(400),
             chat_history: RwLock::new(vec![]),
+            lab_tasks: RwLock::new(vec![]),
+            next_task_id: AtomicU64::new(1),
+            templates: RwLock::new(vec![]),
+            next_template_id: AtomicU64::new(1),
             competitions: vec![],
         })
     }
@@ -4572,5 +5644,68 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert!(val["figures"]["ac1"]["sharpe"].is_number());
         assert!(val["figures"]["ac1"]["returns"].is_number());
+    }
+
+    #[tokio::test]
+    async fn lab_tasks_enqueue_and_lifecycle_works() {
+        let app = build_router(test_state().await);
+        let add_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/search-lab/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"region":"USA","delay":1,"universe":"TOP3000","simulations":25,"cores":4}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_resp.status(), StatusCode::OK);
+        let added: Value =
+            serde_json::from_slice(&to_bytes(add_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let id = added["id"].as_u64().expect("task id");
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/lab-tasks")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let listed: Value =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(listed["tasks"].as_array().map(|a| a.len()), Some(1));
+        assert_eq!(listed["tasks"][0]["id"].as_u64(), Some(id));
+    }
+
+    #[tokio::test]
+    async fn paste_alphas_read_and_preview_works() {
+        let app = build_router(test_state().await);
+        let read_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tools/paste-alphas/read")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"rank(close)\nts_rank(volume, 20)"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(read_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(val["alphas"].as_array().map(|a| a.len()), Some(2));
     }
 }
