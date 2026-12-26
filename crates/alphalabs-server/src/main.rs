@@ -1318,10 +1318,13 @@ async fn api_chat_options() -> Json<Value> {
 }
 
 #[derive(Deserialize)]
-struct ChatImage {
+struct ChatAttachment {
     #[serde(rename = "mimeType")]
     mime_type: String,
     data: String,
+    name: Option<String>,
+    #[serde(rename = "textContent")]
+    text_content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1330,7 +1333,8 @@ struct ChatReq {
     model: Option<String>,
     thread_id: Option<i64>,
     reasoning: Option<String>,
-    images: Option<Vec<ChatImage>>,
+    images: Option<Vec<ChatAttachment>>,
+    attachments: Option<Vec<ChatAttachment>>,
 }
 
 async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Json<Value> {
@@ -1354,8 +1358,13 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
                 .read()
                 .await
                 .iter()
-                .take(8)
-                .filter_map(|f| f["field_id"].as_str().map(str::to_string))
+                .take(16)
+                .filter_map(|f| {
+                    f["id"]
+                        .as_str()
+                        .or_else(|| f["field_id"].as_str())
+                        .map(str::to_string)
+                })
                 .collect();
             let ctx = if field_sample.is_empty() {
                 String::new()
@@ -1365,19 +1374,46 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
                     field_sample.join(", ")
                 )
             };
-            let mut parts = vec![json!({
-                "text": format!("You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked. If the user pastes data fields, descriptions, or sample outputs, always include a clean FastExpr template expression inside a ```fastexpr code block using those exact field names so the user can load it directly into Template Lab.{ctx}\n\nUser: {}", req.text)
-            })];
+            let mut combined_attachments: Vec<&ChatAttachment> = Vec::new();
             if let Some(imgs) = &req.images {
-                for img in imgs.iter().take(4) {
-                    if !img.data.is_empty() {
-                        parts.push(json!({
-                            "inlineData": {
-                                "mimeType": img.mime_type,
-                                "data": img.data
-                            }
-                        }));
-                    }
+                combined_attachments.extend(imgs.iter());
+            }
+            if let Some(atts) = &req.attachments {
+                combined_attachments.extend(atts.iter());
+            }
+            let has_docs = combined_attachments
+                .iter()
+                .any(|a| !a.mime_type.starts_with("image/"));
+            let doc_note = if has_docs {
+                " The user uploaded a hypothesis document/PDF or data file. Extract the economic hypothesis, signals, and testable factors from the document and translate them into concrete WorldQuant BRAIN FastExpr alpha expressions (with recommended settings like region, decay, neutralization, and dataset fields) inside ```fastexpr blocks."
+            } else {
+                ""
+            };
+            let mut extra_text = String::new();
+            for att in combined_attachments.iter().take(6) {
+                if let Some(txt) = &att.text_content
+                    && !txt.trim().is_empty()
+                {
+                    let label = att.name.as_deref().unwrap_or("document");
+                    extra_text.push_str(&format!("\n\n[Attached file: {label}]\n{txt}"));
+                }
+            }
+            let mut parts = vec![json!({
+                "text": format!("You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked. If the user pastes data fields, descriptions, or sample outputs, always include a clean FastExpr template expression inside a ```fastexpr code block using those exact field names so the user can load it directly into Template Lab.{doc_note}{ctx}\n\nUser: {}{extra_text}", req.text)
+            })];
+            for att in combined_attachments.iter().take(6) {
+                if !att.data.is_empty() {
+                    let mime = if att.mime_type.is_empty() {
+                        "application/pdf"
+                    } else {
+                        att.mime_type.as_str()
+                    };
+                    parts.push(json!({
+                        "inlineData": {
+                            "mimeType": mime,
+                            "data": att.data
+                        }
+                    }));
                 }
             }
             let payload = json!({
@@ -1399,7 +1435,7 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
                 match state
                     .http
                     .post(&url)
-                    .timeout(std::time::Duration::from_secs(6))
+                    .timeout(std::time::Duration::from_secs(30))
                     .json(&payload)
                     .send()
                     .await
@@ -5356,7 +5392,10 @@ fn build_router(state: Arc<AppState>) -> Router {
             get(api_llm_provider_models),
         )
         .route("/api/llm/prompts", get(api_llm_prompts))
-        .route("/api/chat", post(api_chat))
+        .route(
+            "/api/chat",
+            post(api_chat).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
         .route("/api/chat/options", get(api_chat_options))
         .route(
             "/api/chat/threads",
@@ -5956,5 +5995,27 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(val["total"].as_u64(), Some(1));
         assert_eq!(val["results"][0]["alphaId"].as_str(), Some("reg1"));
+    }
+
+    #[tokio::test]
+    async fn chat_accepts_pdf_and_document_attachments() {
+        let app = build_router(test_state().await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/chat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"text":"Generate an alpha","model":"local-fastexpr","attachments":[{"name":"hypothesis.pdf","mimeType":"application/pdf","data":"JVBERi0xLjQK"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert!(val["reply"].as_str().is_some_and(|s| !s.is_empty()));
     }
 }
