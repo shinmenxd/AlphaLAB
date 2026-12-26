@@ -2467,32 +2467,34 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                 seen_ids.insert(id.to_string());
             }
         }
-        // Also fetch submitted (ACTIVE) alphas explicitly in case total > 1,000
-        for page in 0..10 {
-            let offset = page * 100;
-            let path = format!("/users/self/alphas?status=ACTIVE&limit=100&offset={offset}");
-            match state.brain.get_json::<Value>(&path).await {
-                Ok(v) => {
-                    if let Some(arr) = v["results"].as_array() {
-                        if arr.is_empty() {
-                            break;
-                        }
-                        for item in arr {
-                            let mapped = map_brain_alpha(item);
-                            if let Some(id) = mapped["alphaId"].as_str()
-                                && seen_ids.insert(id.to_string())
-                            {
-                                all_alphas.push(mapped);
+        // Also fetch submitted (ACTIVE) REGULAR and SUPER alphas explicitly in case total > 1,000
+        for extra_q in ["status=ACTIVE", "status=ACTIVE&type=SUPER"] {
+            for page in 0..10 {
+                let offset = page * 100;
+                let path = format!("/users/self/alphas?{extra_q}&limit=100&offset={offset}");
+                match state.brain.get_json::<Value>(&path).await {
+                    Ok(v) => {
+                        if let Some(arr) = v["results"].as_array() {
+                            if arr.is_empty() {
+                                break;
                             }
-                        }
-                        if arr.len() < 100 {
+                            for item in arr {
+                                let mapped = map_brain_alpha(item);
+                                if let Some(id) = mapped["alphaId"].as_str()
+                                    && seen_ids.insert(id.to_string())
+                                {
+                                    all_alphas.push(mapped);
+                                }
+                            }
+                            if arr.len() < 100 {
+                                break;
+                            }
+                        } else {
                             break;
                         }
-                    } else {
-                        break;
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
         all_alphas.len()
