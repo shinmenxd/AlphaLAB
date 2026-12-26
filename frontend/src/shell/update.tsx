@@ -40,8 +40,8 @@ function Installing({ version }: { version: string }) {
       <p className="text-title text-ink">Installing {version}</p>
       <p className="max-w-prose text-body text-ink-subtle">
         {stuck
-          ? 'This is taking longer than it should. Close this window and start AlphaLabs again — the update is applied on the way back up.'
-          : 'AlphaLabs is closing, installing the new version and starting again. This page reloads itself when it is ready.'}
+          ? 'This is taking longer than it should. Close this window and start AlphaLAB again — the update is applied on the way back up.'
+          : 'AlphaLAB is closing, installing the new version and starting again. This page reloads itself when it is ready.'}
       </p>
     </div>
   )
@@ -72,7 +72,7 @@ export function InstallingOverlay() {
   if (closed)
     return (
       <div className="fixed inset-0 z-100 flex flex-col items-center justify-center gap-3 bg-canvas/95 p-6 text-center">
-        <p className="text-title text-ink">AlphaLabs is closed</p>
+        <p className="text-title text-ink">AlphaLAB is closed</p>
         <p className="max-w-prose text-body text-ink-subtle">
           Queued simulations wait until you open it again, the same way you opened it this time. You
           can close this tab.
@@ -203,10 +203,10 @@ function LauncherNotice({
         }
       >
         <p className="text-body-compact text-ink-subtle">
-          AlphaLabs updates itself, but it cannot replace the program that starts it. Download{' '}
+          AlphaLAB updates itself, but it cannot replace the program that starts it. Download{' '}
           <span className="num">{file}</span> from the release, quit this one, then install and open
           the new one. Nothing you have is lost — your data, alphas and sign-in all stay. If you had
-          the old <span className="num">AlphaLabs</span> program, or a shortcut you made to it, that
+          the old <span className="num">AlphaLAB</span> program, or a shortcut you made to it, that
           can then go in the bin.
         </p>
       </Dialog>
@@ -252,7 +252,7 @@ export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
       <Dialog
         open={open}
         onOpenChange={setOpen}
-        title={`AlphaLabs ${data.latest}`}
+        title={`AlphaLAB ${data.latest}`}
         description={`You are running ${data.current}.`}
         footer={
           <>
@@ -286,7 +286,7 @@ export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
           {apply.isError && <ErrorNotice error={apply.error} title="The update did not start" />}
           {!data.canInstall && (
             <p className="text-body-compact text-ink-subtle">
-              This copy was not started by the AlphaLabs launcher, so it cannot update itself.
+              This copy was not started by the AlphaLAB launcher, so it cannot update itself.
               Install the new version the way you installed this one.
             </p>
           )}
@@ -297,7 +297,7 @@ export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
           )}
           {data.canInstall && (
             <p className="text-body-compact text-ink-subtle">
-              AlphaLabs closes, installs the new version and opens again. Simulations already
+              AlphaLAB closes, installs the new version and opens again. Simulations already
               running on BRAIN keep going and are picked up on the way back.
             </p>
           )}

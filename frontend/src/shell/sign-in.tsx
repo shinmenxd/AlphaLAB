@@ -65,7 +65,7 @@ export function SignIn({ storedEmail }: { storedEmail: string | null }) {
       <div className="flex w-full max-w-120 flex-col gap-8">
         <div className="flex items-center gap-3 self-center">
           <img src="/mark.svg" alt="" className="size-10" />
-          <span className="text-headline font-semibold text-ink">AlphaLabs</span>
+          <span className="text-headline font-semibold text-ink">AlphaLAB</span>
         </div>
 
         <form
@@ -264,7 +264,7 @@ export function Verification({
       <div className="flex flex-col gap-3">
         <p>
           {waiting
-            ? 'Finish the check in the window that opened. AlphaLabs carries on as soon as BRAIN accepts it — leave this page open.'
+            ? 'Finish the check in the window that opened. AlphaLAB carries on as soon as BRAIN accepts it — leave this page open.'
             : 'The check opens in its own window; you will not need to type your password again. Queued work waits until BRAIN accepts it.'}
         </p>
         {problem && <p className="text-status-warning">{problem}</p>}

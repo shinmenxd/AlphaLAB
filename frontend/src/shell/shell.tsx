@@ -47,15 +47,15 @@ export function Shell() {
               </code>
             </Empty>
           ) : (
-            <Empty icon={<ServerCrashIcon />} title="AlphaLabs is not running">
+            <Empty icon={<ServerCrashIcon />} title="AlphaLAB is not running">
               <p>
                 This window reconnects by itself as soon as it is back. If it does not come back,
-                open AlphaLabs again.
+                open AlphaLAB again.
               </p>
               <p className="mt-2">
                 If it keeps stopping, the reason is in <span className="num">launcher.log</span> in
                 its folder: on Windows,{' '}
-                <span className="num break-all">%LOCALAPPDATA%\AlphaLabs</span>.
+                <span className="num break-all">%LOCALAPPDATA%\AlphaLAB</span>.
               </p>
             </Empty>
           )}

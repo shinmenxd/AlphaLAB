@@ -234,7 +234,7 @@ export function BringInTagged({ suggested }: { suggested: string[] }) {
       <p className="text-body-compact text-ink-subtle">
         {invalid.length
           ? `${invalid.join(', ')}: a tag is letters, digits, _ and - only.`
-          : 'Stores every Alpha BRAIN holds under any of these tags, including ones made outside AlphaLabs. Reads only; no simulations.'}
+          : 'Stores every Alpha BRAIN holds under any of these tags, including ones made outside AlphaLAB. Reads only; no simulations.'}
       </p>
       <JobLine job={job} />
     </div>

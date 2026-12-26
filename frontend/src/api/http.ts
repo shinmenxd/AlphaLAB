@@ -28,8 +28,8 @@ export class ApiError extends Error {
 function describe(status: number): string {
   if (status === 0)
     return import.meta.env.DEV
-      ? 'Cannot reach the AlphaLabs backend. Start it on port 8000 and try again.'
-      : 'Cannot reach AlphaLabs: it is not running. Open it again.'
+      ? 'Cannot reach the AlphaLAB backend. Start it on port 8000 and try again.'
+      : 'Cannot reach AlphaLAB: it is not running. Open it again.'
   if (status >= 500) return 'The backend failed while handling that request.'
   return `The request was refused (${status}).`
 }

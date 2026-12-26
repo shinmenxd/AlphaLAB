@@ -59,7 +59,7 @@ export function pausesOf(status: EngineStatus | undefined): Pause[] {
       key: 'busy',
       chip: 'Busy elsewhere',
       title: 'BRAIN is busy with simulations started elsewhere',
-      body: 'BRAIN is already running simulations you started elsewhere (website or notebook). AlphaLabs waits for free slots.',
+      body: 'BRAIN is already running simulations you started elsewhere (website or notebook). AlphaLAB waits for free slots.',
     })
   }
   return pauses
@@ -81,7 +81,7 @@ export function PauseAlerts() {
 
   const paused = pauses.length > 0
   useEffect(() => {
-    document.title = paused ? 'Paused · AlphaLabs' : 'AlphaLabs'
+    document.title = paused ? 'Paused · AlphaLAB' : 'AlphaLAB'
   }, [paused])
 
   useEffect(() => {

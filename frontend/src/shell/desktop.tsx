@@ -188,7 +188,7 @@ export function DesktopNotifications() {
     const before = offered.current
     offered.current = now
     if (before !== undefined && now && now !== before)
-      void notify(`AlphaLabs ${now} is available`, 'Open AlphaLabs to install it.')
+      void notify(`AlphaLAB ${now} is available`, 'Open AlphaLAB to install it.')
   }, [update.data])
 
   return null

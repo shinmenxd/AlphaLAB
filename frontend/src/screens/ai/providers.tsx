@@ -391,7 +391,7 @@ function AddKeyDialog({
             {provider.paid && (
               <Field
                 label="Daily request cap"
-                hint="AlphaLabs stops at this many requests a day on this key, and starts again when each model's day resets. You can change it later."
+                hint="AlphaLAB stops at this many requests a day on this key, and starts again when each model's day resets. You can change it later."
               >
                 <Input
                   type="number"

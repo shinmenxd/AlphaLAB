@@ -28,7 +28,7 @@ import { NAV } from './nav'
 import { SETTINGS_SHORTCUT, useSettings } from './settings'
 import { UpdateBadge, useQuitApp, useUpdateStatus } from './update'
 
-const FEEDBACK_URL = 'https://github.com/shinmenxd/AlphaLabss/issues/new/choose'
+const FEEDBACK_URL = 'https://github.com/shinmenxd/AlphaLAB/issues/new/choose'
 
 const ONBOARDING: readonly string[] = ['data', 'ai']
 
@@ -277,7 +277,7 @@ export function AccountMenu({ you }: { you: Today['you'] }) {
           ...(launched
             ? [
                 {
-                  label: 'Quit AlphaLabs',
+                  label: 'Quit AlphaLAB',
                   icon: <PowerIcon />,
                   onClick: () => setQuitting(true),
                 },
@@ -312,12 +312,12 @@ export function AccountMenu({ you }: { you: Today['you'] }) {
       <Confirm
         open={quitting}
         onOpenChange={setQuitting}
-        title="Quit AlphaLabs?"
+        title="Quit AlphaLAB?"
         confirmLabel="Quit"
         pending={quit.isPending}
         onConfirm={() => quit.mutate()}
       >
-        Simulations already on BRAIN keep running there. Queued work waits until you open AlphaLabs
+        Simulations already on BRAIN keep running there. Queued work waits until you open AlphaLAB
         again.
       </Confirm>
     </>
