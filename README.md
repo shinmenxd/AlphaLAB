@@ -2,8 +2,6 @@
 
 A local WorldQuant BRAIN client built with Rust (Axum + SQLite) and React.
 
-Maintained by [Shinmen](https://github.com/shinmenxd).
-
 ## What it does
 
 - Keeps your BRAIN session cookies and synced data (alphas, datasets, fields, operators, pyramids, daily PnL) in local SQLite so filtering and chart updates don't hit BRAIN on every page switch.
