@@ -21,7 +21,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        Path, Request, State,
+        Path, Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderValue, StatusCode, header},
@@ -1667,6 +1667,76 @@ async fn api_lab_tasks_submittable() -> Json<Value> {
     ]))
 }
 
+fn extract_expression_fields(expr: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let token = &expr[start..i];
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let next_ch = bytes.get(j).copied();
+            // Operators precede '(' and keyword arguments precede '='; skip constants too.
+            if next_ch != Some(b'(') && next_ch != Some(b'=') {
+                let lower = token.to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "true" | "false" | "nan" | "inf" | "null" | "none"
+                ) && !fields.contains(&lower)
+                {
+                    fields.push(lower);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    fields
+}
+
+async fn api_catalog_field_search(
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    State(state): State<Arc<AppState>>,
+) -> Json<Value> {
+    let q = params
+        .get("q")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let fields = state.brain_fields.read().await;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for f in fields.iter() {
+        let Some(id) = f["id"].as_str() else {
+            continue;
+        };
+        let id_lower = id.to_ascii_lowercase();
+        let desc_lower = f["description"].as_str().unwrap_or("").to_ascii_lowercase();
+        if !q.is_empty() && !id_lower.contains(&q) && !desc_lower.contains(&q) {
+            continue;
+        }
+        if seen.insert(id_lower) {
+            out.push(json!({
+                "id": id,
+                "description": f["description"],
+                "alphaCount": f["alphaCount"].as_i64().unwrap_or(0),
+            }));
+            if out.len() >= 40 {
+                break;
+            }
+        }
+    }
+    Json(Value::Array(out))
+}
+
 async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
     use std::collections::{BTreeMap, BTreeSet};
     let real = state.brain_alphas.read().await;
@@ -1679,6 +1749,7 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
         let unsubmitted = total.saturating_sub(submitted);
         let mut scope_map: BTreeMap<(String, i64, String), (usize, f64)> = BTreeMap::new();
         let mut tag_set: BTreeSet<String> = BTreeSet::new();
+        let mut field_counts: BTreeMap<String, usize> = BTreeMap::new();
         for a in real.iter() {
             let region = a["region"].as_str().unwrap_or("USA").to_string();
             let delay = a["delay"].as_i64().unwrap_or(1);
@@ -1698,7 +1769,19 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
                     }
                 }
             }
+            if let Some(expr) = a["expression"].as_str() {
+                for tok in extract_expression_fields(expr) {
+                    *field_counts.entry(tok).or_insert(0) += 1;
+                }
+            }
         }
+        let mut field_list: Vec<(String, usize)> = field_counts.into_iter().collect();
+        field_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let fields: Vec<Value> = field_list
+            .into_iter()
+            .take(150)
+            .map(|(name, count)| json!({ "name": name, "count": count }))
+            .collect();
         let scopes: Vec<Value> = scope_map
             .into_iter()
             .map(|((region, delay, universe), (cnt, best_sharpe))| {
@@ -1724,9 +1807,19 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
             },
             "lastSync": unix_timestamp_string(),
             "scopes": scopes,
-            "tags": tags
+            "tags": tags,
+            "fields": fields
         }));
     }
+    let catalog_fields = state.brain_fields.read().await;
+    let mut seen_fields = BTreeSet::new();
+    let fallback_fields: Vec<Value> = catalog_fields
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .filter(|id| seen_fields.insert(id.to_ascii_lowercase()))
+        .take(40)
+        .map(|id| json!({ "name": id, "count": 0 }))
+        .collect();
     Json(json!({
         "backfilling": false,
         "counts": {
@@ -1737,7 +1830,8 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
         },
         "lastSync": null,
         "scopes": [],
-        "tags": []
+        "tags": [],
+        "fields": fallback_fields
     }))
 }
 
@@ -1827,6 +1921,10 @@ async fn api_vault_alphas_query(
                 .collect()
         })
         .unwrap_or_default();
+    let fields_all = req
+        .get("fields_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let tags_all = req
         .get("tags_all")
         .and_then(|v| v.as_bool())
@@ -1884,8 +1982,17 @@ async fn api_vault_alphas_query(
                 }
             }
             if !field_filters.is_empty() {
-                let expr = a["expression"].as_str().unwrap_or("").to_lowercase();
-                if !field_filters.iter().all(|f| expr.contains(f.as_str())) {
+                let expr = a["expression"].as_str().unwrap_or("");
+                let tokens = extract_expression_fields(expr);
+                let expr_lower = expr.to_ascii_lowercase();
+                let matches_field =
+                    |f: &str| tokens.iter().any(|t| t == f) || expr_lower.contains(f);
+                let matched = if fields_all {
+                    field_filters.iter().all(|f| matches_field(f.as_str()))
+                } else {
+                    field_filters.iter().any(|f| matches_field(f.as_str()))
+                };
+                if !matched {
                     return false;
                 }
             }
@@ -5169,7 +5276,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/catalog/datasets", get(api_catalog_datasets))
         .route("/api/catalog/tree", get(api_catalog_tree))
         .route("/api/catalog/pyramids", get(api_catalog_pyramids))
-        .route("/api/catalog/field-search", get(api_empty_arr))
+        .route("/api/catalog/field-search", get(api_catalog_field_search))
         .route("/api/llm/keys", get(api_llm_keys).post(api_llm_keys_add))
         .route("/api/llm/keys/check", post(api_empty_arr))
         .route(
@@ -5707,5 +5814,59 @@ mod tests {
             serde_json::from_slice(&to_bytes(read_resp.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
         assert_eq!(val["alphas"].as_array().map(|a| a.len()), Some(2));
+    }
+
+    #[tokio::test]
+    async fn vault_extracts_and_filters_by_fields() {
+        let state = test_state().await;
+        *state.brain_alphas.write().await = vec![
+            json!({"alphaId": "f1", "status": "UNSUBMITTED", "region": "USA", "delay": 1, "universe": "TOP3000", "expression": "ts_rank(close / volume, 20)", "dateCreated": "2026-12-01"}),
+            json!({"alphaId": "f2", "status": "UNSUBMITTED", "region": "USA", "delay": 1, "universe": "TOP3000", "expression": "rank(vwap)", "dateCreated": "2026-12-02"}),
+        ];
+        let app = build_router(state);
+
+        let vault_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vault")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vault_resp.status(), StatusCode::OK);
+        let v: Value =
+            serde_json::from_slice(&to_bytes(vault_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        let field_names: Vec<&str> = v["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["name"].as_str())
+            .collect();
+        assert!(field_names.contains(&"close"));
+        assert!(field_names.contains(&"volume"));
+        assert!(field_names.contains(&"vwap"));
+        assert!(!field_names.contains(&"ts_rank"));
+
+        let query_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vault/alphas/query")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"submitted":false,"fields":["close","vwap"],"fields_all":false,"limit":10,"offset":0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(query_resp.status(), StatusCode::OK);
+        let q: Value =
+            serde_json::from_slice(&to_bytes(query_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(q["total"].as_u64(), Some(2));
     }
 }
