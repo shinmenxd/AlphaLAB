@@ -339,20 +339,25 @@ async fn main() -> anyhow::Result<()> {
 
     if !saved.email.is_empty()
         && let Some(pw) = saved.password.clone().filter(|p| !p.is_empty())
+        && let Ok(brain::models::LoginOutcome::Authenticated {
+            user_id,
+            email: resolved_email,
+            full_name,
+            permissions,
+        }) = state.brain.authenticate(&saved.email, &pw).await
     {
+        let is_tutorial_only = permissions.len() == 1 && permissions[0] == "TUTORIAL";
+        *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
+        *state.signed_in.write().await = true;
+        *state.email.write().await = resolved_email;
+        *state.password.write().await = Some(pw);
+        *state.user_id.write().await = user_id;
+        *state.full_name.write().await = full_name;
+        *state.permissions.write().await = permissions;
         let st = state.clone();
-        let em = saved.email.clone();
-        if let Ok(resp) = st
-            .http
-            .post("https://api.worldquantbrain.com/authentication")
-            .basic_auth(&em, Some(&pw))
-            .send()
-            .await
-            && resp.status().is_success()
-        {
-            let body = resp.json::<Value>().await.ok();
-            fetch_and_store_brain_session(&st, &em, Some(pw), body).await;
-        }
+        tokio::spawn(async move {
+            fetch_brain_account_data(&st).await;
+        });
     }
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr)
@@ -2309,7 +2314,43 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             }
         }
     }
-    let alphas_count = all_alphas.len();
+    let alphas_count = {
+        let mut seen_ids = std::collections::HashSet::new();
+        for a in &all_alphas {
+            if let Some(id) = a["alphaId"].as_str() {
+                seen_ids.insert(id.to_string());
+            }
+        }
+        // Also fetch submitted (ACTIVE) alphas explicitly in case total > 1,000
+        for page in 0..10 {
+            let offset = page * 100;
+            let path = format!("/users/self/alphas?status=ACTIVE&limit=100&offset={offset}");
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(v) => {
+                    if let Some(arr) = v["results"].as_array() {
+                        if arr.is_empty() {
+                            break;
+                        }
+                        for item in arr {
+                            let mapped = map_brain_alpha(item);
+                            if let Some(id) = mapped["alphaId"].as_str()
+                                && seen_ids.insert(id.to_string())
+                            {
+                                all_alphas.push(mapped);
+                            }
+                        }
+                        if arr.len() < 100 {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        all_alphas.len()
+    };
     if !all_alphas.is_empty()
         && let Err(e) = state.sync.persist_alphas(&all_alphas).await
     {
@@ -2709,50 +2750,133 @@ async fn api_settings_options() -> Json<Value> {
 }
 
 async fn api_catalog_facets(State(state): State<Arc<AppState>>) -> Json<Value> {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     let ds = state.brain_datasets.read().await;
     let fields = state.brain_fields.read().await;
-    let mut cats = BTreeSet::new();
-    let mut subcats = BTreeSet::new();
-    let mut ds_names = Vec::new();
+    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut subcat_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut ds_facets: BTreeMap<String, (Option<String>, Option<String>, usize)> = BTreeMap::new();
+
     for d in ds.iter() {
-        if let Some(c) = d["category"]["name"].as_str() {
-            cats.insert(c.to_string());
+        let cat = d["category"]["name"].as_str().map(str::to_string);
+        let subcat = d["subcategory"]["name"].as_str().map(str::to_string);
+        let fc = d["fieldCount"].as_u64().unwrap_or(1) as usize;
+        if let Some(ref c) = cat {
+            *cat_counts.entry(c.clone()).or_insert(0) += fc;
         }
-        if let Some(sc) = d["subcategory"]["name"].as_str() {
-            subcats.insert(sc.to_string());
+        if let (Some(c), Some(sc)) = (&cat, &subcat) {
+            *subcat_counts.entry((c.clone(), sc.clone())).or_insert(0) += fc;
         }
-        if let (Some(id), Some(name)) = (d["id"].as_str(), d["name"].as_str()) {
-            ds_names.push(json!({ "value": id, "label": name }));
+        if let Some(id) = d["id"].as_str() {
+            ds_facets
+                .entry(id.to_string())
+                .and_modify(|e| e.2 += fc)
+                .or_insert((cat, subcat, fc));
         }
     }
-    let mut types = BTreeSet::new();
+
+    let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
     for f in fields.iter() {
         if let Some(t) = f["type"].as_str() {
-            types.insert(t.to_string());
+            *type_counts.entry(t.to_string()).or_insert(0) += 1;
         }
     }
+
+    let categories: Vec<Value> = cat_counts
+        .into_iter()
+        .map(|(name, n)| json!({ "id": name, "name": name, "n": n }))
+        .collect();
+    let subcategories: Vec<Value> = subcat_counts
+        .into_iter()
+        .map(|((cat, sc), n)| json!({ "id": sc, "name": sc, "category_id": cat, "n": n }))
+        .collect();
+    let datasets: Vec<Value> = ds_facets
+        .into_iter()
+        .map(|(id, (cat, subcat, n))| {
+            json!({ "id": id, "n": n, "category_id": cat, "subcategory_id": subcat })
+        })
+        .collect();
+    let types: Vec<Value> = type_counts
+        .into_iter()
+        .map(|(t, n)| json!({ "type": t, "n": n }))
+        .collect();
+
     Json(json!({
         "availability": {
             "fast_d1": fields.len(),
             "region_agnostic": 0,
             "region_exclusive": 0
         },
-        "categories": cats.into_iter().collect::<Vec<_>>(),
-        "datasets": ds_names,
+        "categories": categories,
+        "datasets": datasets,
         "date_added": [],
-        "subcategories": subcats.into_iter().collect::<Vec<_>>(),
-        "types": types.into_iter().collect::<Vec<_>>()
+        "subcategories": subcategories,
+        "types": types
     }))
 }
 
-async fn api_catalog_fields(State(state): State<Arc<AppState>>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct CatalogScopeQuery {
+    region: Option<String>,
+    delay: Option<i64>,
+    universe: Option<String>,
+}
+
+async fn api_catalog_fields(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
     let fields = state.brain_fields.read().await;
-    let total = fields.len();
+    let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let limit = req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+    let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let search = req
+        .get("search")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let filtered: Vec<Value> = fields
+        .iter()
+        .filter(|f| {
+            if let Some(ref r) = q.region
+                && f["region"].as_str() != Some(r.as_str())
+            {
+                return false;
+            }
+            if let Some(d) = q.delay
+                && f["delay"].as_i64() != Some(d)
+            {
+                return false;
+            }
+            if let Some(ref u) = q.universe
+                && f["universe"].as_str() != Some(u.as_str())
+            {
+                return false;
+            }
+            if let Some(ref s) = search {
+                let id_m = f["field_id"]
+                    .as_str()
+                    .is_some_and(|x| x.to_lowercase().contains(s));
+                let desc_m = f["description"]
+                    .as_str()
+                    .is_some_and(|x| x.to_lowercase().contains(s));
+                if !id_m && !desc_m {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    let total = filtered.len();
+    let slice: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
     Json(json!({
-        "limit": 100,
-        "offset": 0,
-        "results": *fields,
+        "limit": limit,
+        "offset": offset,
+        "results": slice,
         "total": total
     }))
 }
@@ -2876,16 +3000,20 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
                     .copied()
                     .unwrap_or(0);
                 cells.push(json!({
-                    "category": c,
+                    "categoryId": c,
                     "region": r,
                     "delay": d,
                     "multiplier": mult,
-                    "alphas": cnt
+                    "alphaCount": cnt,
+                    "synced": true
                 }));
             }
             return Json(json!({
                 "period": "2026-Q4",
-                "periods": ["2026-Q4", "2026-Q3"],
+                "quarters": [
+                    { "id": "2026-Q4", "label": "2026-Q4", "start": "2026-10-01", "end": "2026-12-31" },
+                    { "id": "2026-Q3", "label": "2026-Q3", "start": "2026-07-01", "end": "2026-09-30" }
+                ],
                 "alphasPerPyramid": 3,
                 "categories": categories,
                 "columns": columns,
@@ -2895,7 +3023,10 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
     }
     Json(json!({
         "period": "2026-Q4",
-        "periods": ["2026-Q4", "2026-Q3"],
+        "quarters": [
+            { "id": "2026-Q4", "label": "2026-Q4", "start": "2026-10-01", "end": "2026-12-31" },
+            { "id": "2026-Q3", "label": "2026-Q3", "start": "2026-07-01", "end": "2026-09-30" }
+        ],
         "alphasPerPyramid": 3,
         "categories": [],
         "columns": [],
