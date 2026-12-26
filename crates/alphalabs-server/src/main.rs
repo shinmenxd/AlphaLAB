@@ -2194,7 +2194,100 @@ async fn api_catalog_tree(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-async fn api_catalog_pyramids() -> Json<Value> {
+async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if *state.signed_in.read().await {
+        let mut mults: Vec<Value> = vec![];
+        let mut alphas: Vec<Value> = vec![];
+        if let Ok(resp) = state
+            .http
+            .get("https://api.worldquantbrain.com/users/self/activities/pyramid-multipliers")
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v["pyramids"].as_array() {
+                        mults = arr.clone();
+                    }
+                }
+            }
+        }
+        if let Ok(resp) = state
+            .http
+            .get("https://api.worldquantbrain.com/users/self/activities/pyramid-alphas")
+            .timeout(std::time::Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v["pyramids"].as_array() {
+                        alphas = arr.clone();
+                    }
+                }
+            }
+        }
+        if !mults.is_empty() || !alphas.is_empty() {
+            use std::collections::BTreeSet;
+            let mut cat_set: BTreeSet<String> = BTreeSet::new();
+            let mut col_set: BTreeSet<(String, i64)> = BTreeSet::new();
+            let mut alpha_map: std::collections::HashMap<(String, String, i64), i64> = std::collections::HashMap::new();
+            for a in &alphas {
+                if let (Some(c), Some(r), Some(d), Some(cnt)) = (
+                    a["category"]["name"].as_str().or_else(|| a["category"].as_str()),
+                    a["region"].as_str(),
+                    a["delay"].as_i64(),
+                    a["alphaCount"].as_i64(),
+                ) {
+                    cat_set.insert(c.to_string());
+                    col_set.insert((r.to_string(), d));
+                    alpha_map.insert((c.to_string(), r.to_string(), d), cnt);
+                }
+            }
+            for m in &mults {
+                if let (Some(c), Some(r), Some(d)) = (
+                    m["category"]["name"].as_str().or_else(|| m["category"].as_str()),
+                    m["region"].as_str(),
+                    m["delay"].as_i64(),
+                ) {
+                    cat_set.insert(c.to_string());
+                    col_set.insert((r.to_string(), d));
+                }
+            }
+            let categories: Vec<Value> = cat_set
+                .iter()
+                .map(|c| json!({ "id": c, "name": c }))
+                .collect();
+            let columns: Vec<Value> = col_set
+                .iter()
+                .map(|(r, d)| json!({ "region": r, "delay": d, "label": format!("{r} D{d}") }))
+                .collect();
+            let mut cells: Vec<Value> = Vec::new();
+            for m in &mults {
+                let c = m["category"]["name"].as_str().or_else(|| m["category"].as_str()).unwrap_or("");
+                let r = m["region"].as_str().unwrap_or("");
+                let d = m["delay"].as_i64().unwrap_or(1);
+                let mult = m["multiplier"].as_f64().unwrap_or(1.0);
+                let cnt = alpha_map.get(&(c.to_string(), r.to_string(), d)).copied().unwrap_or(0);
+                cells.push(json!({
+                    "category": c,
+                    "region": r,
+                    "delay": d,
+                    "multiplier": mult,
+                    "alphas": cnt
+                }));
+            }
+            return Json(json!({
+                "period": "2026-Q4",
+                "periods": ["2026-Q4", "2026-Q3"],
+                "alphasPerPyramid": 3,
+                "categories": categories,
+                "columns": columns,
+                "cells": cells
+            }));
+        }
+    }
     Json(json!({
         "period": "2026-Q4",
         "periods": ["2026-Q4", "2026-Q3"],
@@ -2530,13 +2623,25 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
                 consultant_eligible = true;
-                value_factor = v["valueFactor"].as_f64();
-                osmosis = v["combinedOsmosisPerformance"].as_f64().or_else(|| v["osmosis"].as_f64());
-                combined_alpha = v["combinedAlphaPerformance"].as_f64();
-                combined_selected = v["combinedSelectedAlphaPerformance"].as_f64();
-                combined_pp = v["combinedPowerPoolAlphaPerformance"].as_f64();
-                community_points = v["communityActivity"].as_f64();
-                if let Some(gl) = v["geniusLevel"].as_str() {
+                let cur = &v["performance"]["current"];
+                value_factor = cur["valueFactor"].as_f64().or_else(|| v["valueFactor"].as_f64());
+                osmosis = cur["combinedOsmosisPerformance"]
+                    .as_f64()
+                    .or_else(|| v["combinedOsmosisPerformance"].as_f64())
+                    .or_else(|| v["osmosis"].as_f64());
+                combined_alpha = cur["combinedAlphaPerformance"]
+                    .as_f64()
+                    .or_else(|| v["combinedAlphaPerformance"].as_f64());
+                combined_selected = cur["combinedSelectedAlphaPerformance"]
+                    .as_f64()
+                    .or_else(|| v["combinedSelectedAlphaPerformance"].as_f64());
+                combined_pp = cur["combinedPowerPoolAlphaPerformance"]
+                    .as_f64()
+                    .or_else(|| v["combinedPowerPoolAlphaPerformance"].as_f64());
+                community_points = cur["communityActivity"]
+                    .as_f64()
+                    .or_else(|| v["communityActivity"].as_f64());
+                if let Some(gl) = v["geniusLevel"].as_str().or_else(|| cur["geniusLevel"].as_str()) {
                     genius_level = Some(gl.to_string());
                 }
             }
