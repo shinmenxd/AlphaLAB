@@ -1,1 +1,0 @@
-import{t as e}from"./pyramids-LsGhVA-r.js";export{e as PyramidsScreen};

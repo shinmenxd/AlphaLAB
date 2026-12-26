@@ -1,0 +1,1 @@
+import{g as e}from"./state-oPPVY9CJ.js";var t=e(`alpha-labs-seed-pick`,`/labs/evolution`);export{t};

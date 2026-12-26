@@ -1,0 +1,1 @@
+import{t as e}from"./pyramids-2uAF7vQ_.js";export{e as PyramidsScreen};

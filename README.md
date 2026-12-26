@@ -9,12 +9,14 @@ Live account status, daily simulation quota tracking, quarterly/competition goal
 
 ![Dashboard & BRAIN Genius Metrics](docs/screenshots/dashboard.png)
 
-### 2. Stored & Submittable Alphas
-Syncs stored and submittable alphas directly from your WorldQuant BRAIN account with submission check details, cumulative PnL charts, and portfolio correlation/returns analysis.
+### 2. Stored, Submittable & Portfolio Analysis
+Syncs stored and submittable alphas directly from your WorldQuant BRAIN account with submission check details, Blue/Green Regular vs. Power Pool tier highlighting, a collapsible Category/Dataset/Field tree filter, cumulative PnL charts, and portfolio correlation/returns analysis.
 
 ![Stored Alphas](docs/screenshots/stored-alphas.png)
 
 ![Submittable Alphas & Top Picks](docs/screenshots/submittable-alphas.png)
+
+![Portfolio Analysis](docs/screenshots/portfolio.png)
 
 ### 3. Data Explorer & Sync
 Browse datasets and equity data fields across regions, delays, and universes.
@@ -22,7 +24,7 @@ Browse datasets and equity data fields across regions, delays, and universes.
 ![Data Explorer](docs/screenshots/data-explorer.png)
 
 ### 4. Alpha Chatbox
-Interactive FastExpr assistant with a collapsible Recents sidebar, multi-thread local history, inline message editing, and Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`) + local FastExpr fallback.
+Interactive FastExpr assistant with a collapsible Recents sidebar, multi-thread local history, inline message editing, bottom model selector, image & hypothesis PDF attachment support for alpha creation, one-click **Open in Template Lab**, and Google Gemini (`gemini-3-flash-preview`, `gemini-3.1-flash-lite-preview`, `gemini-flash-lite-latest`) + local FastExpr fallback.
 
 ![Alpha Chatbox](docs/screenshots/alpha-chatbox.png)
 
