@@ -96,6 +96,21 @@ export function TemplateLabScreen() {
   const [deleting, setDeleting] = useState(false)
   const [opening, setOpening] = useState<Openable | null>(null)
 
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem('alphalabs_template_prefill')
+      if (raw) {
+        sessionStorage.removeItem('alphalabs_template_prefill')
+        const parsed = JSON.parse(raw) as { text?: string }
+        if (parsed.text) {
+          set({ text: parsed.text, templateId: null })
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [set])
+
   const options = useQuery({
     queryKey: ['template-lab', 'options'],
     queryFn: async () => {

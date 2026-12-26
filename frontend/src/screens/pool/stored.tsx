@@ -36,6 +36,7 @@ import { Pager, type Sort } from '@/ui/table'
 import type { alphasMarkdown } from './copy'
 import { alphaIds } from './detail'
 import { BringInTagged, TagAnalysis, TagFilter } from './tag-groups'
+import { FieldFilter } from './field-filter'
 
 const BOUNDS: { key: AlphaMetricKey; label: string; div: number }[] = [
   { key: 'sharpe', label: 'Sharpe', div: 1 },
@@ -108,6 +109,9 @@ export function Stored({
   const [submitted, setSubmitted] = useState<'no' | 'yes'>('no')
   const [copying, setCopying] = useState(false)
   const [search, setSearch] = useState('')
+  const [fields, setFields] = useState<string[]>([])
+  const [fieldsAll, setFieldsAll] = useState(false)
+  const [submittableTiers, setSubmittableTiers] = useState<string[]>([])
   const [regions, setRegions] = useState<string[]>([])
   const [delays, setDelays] = useState<string[]>([])
   const [universes, setUniverses] = useState<string[]>([])
@@ -142,6 +146,11 @@ export function Stored({
     delays: market ? [market.delay] : delays.length ? delays.map(Number) : null,
     universes: market ? [market.universe] : universes.length ? universes : null,
     search: quietSearch.trim() || null,
+    fields: fields.length ? fields : null,
+    fields_all: fieldsAll,
+    submittable_tiers: submittableTiers.length
+      ? (submittableTiers as ('power-pool' | 'regular' | 'unsubmittable')[])
+      : null,
     tags: tags.length ? tags : null,
     tags_all: tagsAll,
     created_after: createdAfter || null,
@@ -184,6 +193,10 @@ export function Stored({
     label: v,
   }))
   const tagItems = (overview.data?.tags ?? []).map((v) => ({ value: v, label: v }))
+  const fieldOptions = useMemo(() => {
+    if (overview.data?.fields?.length) return overview.data.fields
+    return []
+  }, [overview.data?.fields])
 
   const toggle = (ids: string[], on: boolean) =>
     useSeedPick.setState((s) => ({
@@ -192,6 +205,8 @@ export function Stored({
   const activeBounds =
     BOUNDS.filter((b) => bounds[b.key]?.min || bounds[b.key]?.max).length +
     tags.length +
+    fields.length +
+    submittableTiers.length +
     (createdAfter ? 1 : 0) +
     (createdBefore ? 1 : 0) +
     (market ? 0 : regions.length + delays.length + universes.length)
@@ -356,6 +371,55 @@ export function Stored({
                 <BringInTagged suggested={tags} />
               </Fieldset>
             )}
+            <Fieldset
+              legend="Fields"
+              hint="Click fields to filter Alphas, or search to find and select any field from BRAIN."
+            >
+              <FieldFilter
+                options={fieldOptions}
+                selected={fields}
+                every={fieldsAll}
+                onChange={(next, every) => {
+                  setFields(next)
+                  setFieldsAll(every)
+                  setOffset(0)
+                }}
+              />
+            </Fieldset>
+            <Fieldset
+              legend="Submittable"
+              hint="Regular submittable is highlighted Blue, Power Pool is Green, and unsubmittable stays normal."
+            >
+              <Chips
+                label="Submittable status"
+                value={submittableTiers}
+                onChange={reset(setSubmittableTiers)}
+                items={[
+                  {
+                    value: 'regular',
+                    label: (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="size-2 rounded-full bg-blue-500" aria-hidden />
+                        <span>Regular Submittable</span>
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'power-pool',
+                    label: (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="size-2 rounded-full bg-green-500" aria-hidden />
+                        <span>Power Pool</span>
+                      </span>
+                    ),
+                  },
+                  {
+                    value: 'unsubmittable',
+                    label: <span>unsubmit</span>,
+                  },
+                ]}
+              />
+            </Fieldset>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-4">
               {BOUNDS.map((b) => (
                 <Fieldset key={b.key} legend={b.label}>

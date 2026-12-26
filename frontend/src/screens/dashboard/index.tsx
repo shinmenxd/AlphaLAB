@@ -7,6 +7,7 @@ import type { components } from '@/api/generated'
 import { http } from '@/api/http'
 import { cn } from '@/lib/cn'
 import { fmt } from '@/lib/format'
+import { PyramidsScreen } from '@/screens/pyramids'
 
 type QuarterStanding = components['schemas']['QuarterStanding']
 
@@ -293,6 +294,8 @@ export function DashboardScreen() {
           </>
         )}
       </Panel>
+
+      <PyramidsScreen />
 
       <GoalsAndTiers submitted={quarter.data?.submitted ?? 0} quarterLabel={quarter.data?.label} />
     </Page>

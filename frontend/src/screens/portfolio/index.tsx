@@ -19,11 +19,14 @@ import {
 } from '@/screens/alpha-table'
 import { INVESTABILITY, submittableTier } from '@/screens/alpha-table/columns'
 import { alphaIds, useDetailSheet } from '@/screens/pool/detail'
+import { pool } from '@/screens/pool/api'
+import { extractExpressionFields, FieldFilter } from '@/screens/pool/field-filter'
 import {
   Button,
   Chips,
   Disclosure,
   ErrorNotice,
+  Fieldset,
   Notice,
   Page,
   PageHeader,
@@ -139,6 +142,8 @@ export function PortfolioScreen() {
   useRefreshOnSync()
 
   const [picked, setPicked] = useState<Record<string, string[]>>({})
+  const [selectedFields, setSelectedFields] = useState<string[]>([])
+  const [fieldsAll, setFieldsAll] = useState(false)
   const [selection, setSelection] = useState('')
   const quietSelection = useDebounced(selection, 300)
   const [overrides, setOverrides] = useState<ReadonlyMap<string, boolean>>(new Map())
@@ -156,12 +161,51 @@ export function PortfolioScreen() {
     if (!(e instanceof SelectionError)) throw e
     ruleError = e.message
   }
-  const matches = (m: PortfolioMember) =>
-    FACETS.every((f) => {
-      const want = picked[f.key] ?? []
-      return !want.length || f.values(m).some((v) => want.includes(v))
-    }) &&
-    (rule?.test(m.metrics) ?? true)
+  const overview = useQuery({
+    queryKey: ['pool', 'overview'],
+    queryFn: pool.overview,
+  })
+  const fieldOptions = useMemo(() => {
+    const metaByName = new Map(
+      (overview.data?.fields ?? []).map((f) => [f.name.toLowerCase(), f]),
+    )
+    const counts = new Map<string, number>()
+    for (const m of all) {
+      const expr = (m as { expression?: string }).expression ?? ''
+      for (const f of extractExpressionFields(expr)) {
+        counts.set(f, (counts.get(f) ?? 0) + 1)
+      }
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([name, count]) => {
+        const meta = metaByName.get(name)
+        return {
+          name,
+          count,
+          ...(meta?.category ? { category: meta.category } : {}),
+          ...(meta?.subcategory ? { subcategory: meta.subcategory } : {}),
+          ...(meta?.dataset ? { dataset: meta.dataset } : {}),
+        }
+      })
+  }, [all, overview.data?.fields])
+  const matches = (m: PortfolioMember) => {
+    const expr = (m as { expression?: string }).expression ?? ''
+    const exprLower = expr.toLowerCase()
+    const tokens = extractExpressionFields(expr)
+    const hasField = (f: string) => tokens.includes(f) || exprLower.includes(f)
+    const fieldsOk =
+      !selectedFields.length ||
+      (fieldsAll ? selectedFields.every(hasField) : selectedFields.some(hasField))
+    return (
+      fieldsOk &&
+      FACETS.every((f) => {
+        const want = picked[f.key] ?? []
+        return !want.length || f.values(m).some((v) => want.includes(v))
+      }) &&
+      (rule?.test(m.metrics) ?? true)
+    )
+  }
   const choose = (key: string, value: string[]) => {
     setPicked((prev) => ({ ...prev, [key]: value }))
     setOverrides(new Map())
@@ -249,6 +293,7 @@ export function PortfolioScreen() {
               <span className="num">{all.length}</span> SUBMITTED selected
             </span>
             {(Object.values(picked).some((v) => v.length > 0) ||
+              selectedFields.length > 0 ||
               selection.trim() !== '' ||
               overrides.size > 0) && (
               <Button
@@ -256,6 +301,8 @@ export function PortfolioScreen() {
                 variant="ghost"
                 onClick={() => {
                   setPicked({})
+                  setSelectedFields([])
+                  setFieldsAll(false)
                   setSelection('')
                   setOverrides(new Map())
                 }}
@@ -289,6 +336,21 @@ export function PortfolioScreen() {
               onChange={(v) => choose('pyramid', v)}
             />
           </div>
+          <Fieldset
+            legend="Fields"
+            className="rounded-md border border-hairline bg-surface-2 p-3"
+          >
+            <FieldFilter
+              options={fieldOptions}
+              selected={selectedFields}
+              every={fieldsAll}
+              onChange={(next, every) => {
+                setSelectedFields(next)
+                setFieldsAll(every)
+                setOverrides(new Map())
+              }}
+            />
+          </Fieldset>
           <Disclosure
             summary={
               rule?.conditions

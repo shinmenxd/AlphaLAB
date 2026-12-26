@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
-import { ClockIcon, PauseIcon, SearchIcon, ZapIcon } from 'lucide-react'
+import { Link, useRouter, useRouterState } from '@tanstack/react-router'
+import { ArrowLeftIcon, ArrowRightIcon, ClockIcon, PauseIcon, ZapIcon } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { simulations, today } from '@/api/core'
 import type { Today } from '@/api/types'
@@ -10,17 +10,62 @@ import { useCores, useLive } from '@/lib/live'
 import { coreBlocks } from '@/lib/matrix'
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
-import { Button, Kbd, STATUS } from '@/ui/kit'
+import { Button, STATUS } from '@/ui/kit'
 import { Tooltip } from '@/ui/overlay'
-import { useCommandMenu } from './command-menu'
-import { inDesktop, MOD, onMac, WindowControls } from './desktop'
+import { inDesktop, onMac, WindowControls } from './desktop'
 import { pausesOf } from './pause'
 import { AccountMenu } from './sidebar'
 import { ThemePicker } from './theme'
 
-export function Header({ you }: { you: Today['you'] }) {
-  const openMenu = useCommandMenu((s) => s.setOpen)
+function HistoryNav() {
+  const router = useRouter()
+  const navState = useRouterState({
+    select: (s) => ({
+      href: s.location.href,
+      index:
+        typeof (s.location.state as { __TSR_index?: number } | undefined)?.__TSR_index === 'number'
+          ? (s.location.state as { __TSR_index: number }).__TSR_index
+          : null,
+    }),
+  })
+  const [maxIndex, setMaxIndex] = useState(0)
+  useEffect(() => {
+    if (navState.index !== null && navState.index > maxIndex) {
+      setMaxIndex(navState.index)
+    }
+  }, [navState.index, maxIndex])
+  const canBack = navState.index !== null ? navState.index > 0 : window.history.length > 1
+  const canForward = navState.index !== null && navState.index < maxIndex
 
+  return (
+    <div className="flex items-center gap-1" role="group" aria-label="Page navigation">
+      <Tooltip content="Back">
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label="Go back"
+          disabled={!canBack}
+          onClick={() => router.history.back()}
+        >
+          <ArrowLeftIcon className="size-4" />
+        </Button>
+      </Tooltip>
+      <Tooltip content="Forward">
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label="Go forward"
+          disabled={!canForward}
+          onClick={() => router.history.forward()}
+        >
+          <ArrowRightIcon className="size-4" />
+        </Button>
+      </Tooltip>
+    </div>
+  )
+}
+
+export function Header({ you }: { you: Today['you'] }) {
   return (
     <header
       data-tauri-drag-region={inDesktop ? 'deep' : undefined}
@@ -29,32 +74,18 @@ export function Header({ you }: { you: Today['you'] }) {
         inDesktop && (onMac ? 'pl-20' : 'pr-0'),
       )}
     >
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 items-center gap-2">
         <Link to="/dashboard" className="flex items-center gap-2 text-body font-semibold text-ink">
           <img src="/mark.svg" alt="AlphaLAB" className="size-6 shrink-0 rounded-xs" />
           <span>AlphaLAB</span>
         </Link>
+        <HistoryNav />
       </div>
       <div className="flex shrink-0 items-center gap-3">
         <ThemePicker />
         <Clocks />
         <PauseChip />
         <ConnectionNotice />
-        <Tooltip
-          content={
-            <span className="flex items-center gap-2">
-              Go to a screen or lab <Kbd>{MOD}K</Kbd>
-            </span>
-          }
-        >
-          <Button
-            size="icon-sm"
-            aria-label={`Go to a screen or lab (${MOD}K)`}
-            onClick={() => openMenu(true)}
-          >
-            <SearchIcon />
-          </Button>
-        </Tooltip>
         <AccountMenu you={you} />
         {inDesktop && !onMac && <WindowControls />}
       </div>

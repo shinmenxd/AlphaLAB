@@ -3,6 +3,7 @@ import { RefreshCwIcon, XIcon } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { catalog } from '@/api/catalog'
+import { http } from '@/api/http'
 import { REGION_AGNOSTIC_REGION } from '@/api/platform'
 import type { Scope, SyncMarket, SyncRun } from '@/api/types'
 import { cn } from '@/lib/cn'
@@ -82,6 +83,21 @@ export function SyncHero({
     queryKey: ['catalog', 'size'],
     queryFn: catalog.size,
   })
+  const progress = useQuery({
+    queryKey: ['catalog', 'sync-progress'],
+    queryFn: () =>
+      http.get<{
+        status: string
+        totalMarkets: number
+        doneMarkets: number
+        currentMarket: string | null
+        elapsedSeconds: number
+        etaSeconds: number | null
+        percent: number
+      }>('/api/catalog/sync-progress'),
+    refetchInterval: (q) => (q.state.data?.status === 'RUNNING' ? 1500 : 8000),
+  })
+  const liveProgress = progress.data?.status === 'RUNNING' ? progress.data : null
 
   const run = useLive((s) => s.sync)
   const { full, running } = ownRun(run, false)
@@ -157,7 +173,30 @@ export function SyncHero({
       title="BRAIN Datasets"
       description={
         <span className="mt-1.5 flex flex-wrap items-center gap-2">
-          {running ? (
+          {liveProgress ? (
+            <>
+              <span className={STAT}>
+                Syncing {liveProgress.currentMarket ?? 'markets'}
+              </span>
+              <span className={STAT}>
+                <span className="num text-ink">
+                  {fmt.int(liveProgress.doneMarkets)}/{fmt.int(liveProgress.totalMarkets)}
+                </span>
+                markets
+              </span>
+              <span className={STAT}>
+                <span className="num text-ink">{liveProgress.percent}%</span>
+              </span>
+              <span className={STAT}>
+                Elapsed <span className="num text-ink">{fmt.duration(liveProgress.elapsedSeconds)}</span>
+              </span>
+              {liveProgress.etaSeconds != null && liveProgress.etaSeconds > 0 && (
+                <span className={STAT}>
+                  ETA <span className="num text-ink">~{fmt.duration(liveProgress.etaSeconds)}</span>
+                </span>
+              )}
+            </>
+          ) : running ? (
             <>
               <span className={STAT}>
                 {running.stage === 'details' ? 'Filling in Dataset Details' : 'Syncing Data Fields'}
@@ -209,6 +248,15 @@ export function SyncHero({
       }
       bodyClassName="flex flex-col gap-4"
     >
+      {liveProgress && (
+        <Progress
+          value={
+            liveProgress.totalMarkets > 0
+              ? liveProgress.doneMarkets / liveProgress.totalMarkets
+              : 0
+          }
+        />
+      )}
       {markets.isError && (
         <ErrorNotice error={markets.error} title="Could not list BRAIN's markets" />
       )}

@@ -14,7 +14,7 @@ import {
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { create } from 'zustand'
-import { type Preferences, simulations, update } from '@/api/core'
+import { type Preferences, simulations, today, update } from '@/api/core'
 import type { components } from '@/api/generated'
 import { errorMessage } from '@/api/http'
 import { REGION_AGNOSTIC_REGION, SIMULATION_SLOTS } from '@/api/platform'
@@ -49,6 +49,9 @@ const SECTIONS: { id: SectionId; label: string; icon: LucideIcon }[] = [
 
 export function SettingsDialog() {
   const { open, setOpen } = useSettings()
+  const youQuery = useQuery({ queryKey: ['today'], queryFn: () => today.get(), enabled: open })
+  const userId = youQuery.data?.you.userId
+  const fullName = youQuery.data?.you.fullName
   const [section, setSection] = useState<SectionId>('simulations')
   const content = useRef<HTMLDivElement>(null)
 
@@ -90,6 +93,28 @@ export function SettingsDialog() {
                 {s.label}
               </button>
             ))}
+            {userId && (
+              <div className="mt-auto border-t border-hairline px-2 pt-3 pb-1">
+                <div className="text-[11px] font-medium tracking-wide text-ink-subtle uppercase">
+                  BRAIN User ID
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(userId)
+                    toast.success(`Copied ${userId}`)
+                  }}
+                  title="Click to copy User ID"
+                  className="mt-1 flex w-full items-center justify-between rounded-md border border-hairline bg-surface-2 px-2 py-1 text-left font-mono text-caption font-medium text-ink transition-colors hover:border-hairline-strong"
+                >
+                  <span>{userId}</span>
+                  <span className="text-[10px] text-ink-subtle">Copy</span>
+                </button>
+                {fullName && (
+                  <div className="mt-1 truncate text-[11px] text-ink-subtle">{fullName}</div>
+                )}
+              </div>
+            )}
           </nav>
           <div
             ref={content}

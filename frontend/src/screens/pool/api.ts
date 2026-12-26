@@ -25,6 +25,9 @@ export interface AlphaPageRequest {
   minimum?: Partial<Record<AlphaMetricKey, number>>
   maximum?: Partial<Record<AlphaMetricKey, number>>
   search?: string | null
+  fields?: string[] | null
+  fields_all?: boolean
+  submittable_tiers?: ('power-pool' | 'regular' | 'unsubmittable')[] | null
   tags?: string[] | null
   tags_all?: boolean
   created_after?: string | null
@@ -36,7 +39,17 @@ export interface AlphaPageRequest {
 
 type Schemas = components['schemas']
 
-export type VaultOverview = Schemas['VaultOverview']
+export interface VaultFieldOption {
+  name: string
+  count: number
+  category?: string
+  subcategory?: string
+  dataset?: string
+}
+
+export type VaultOverview = Schemas['VaultOverview'] & {
+  fields?: VaultFieldOption[]
+}
 export type AlphaRow = Schemas['AlphaRow']
 export type AlphaPage = Schemas['AlphaPage']
 export type AlphaSettings = Schemas['AlphaSettings']

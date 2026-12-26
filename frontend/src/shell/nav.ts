@@ -9,7 +9,6 @@ import {
   ListChecksIcon,
   RefreshCwIcon,
   SparklesIcon,
-  TriangleIcon,
   TrophyIcon,
   WrenchIcon,
 } from 'lucide-react'
@@ -107,12 +106,6 @@ export const NAV = [
     group: 'BRAIN',
     label: 'Competitions',
     icon: TrophyIcon,
-  },
-  {
-    to: '/pyramids',
-    group: 'BRAIN',
-    label: 'Pyramids',
-    icon: TriangleIcon,
   },
   {
     to: '/sync',

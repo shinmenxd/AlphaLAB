@@ -15,7 +15,15 @@ import { Button, Checkbox, Input, Switch } from '@/ui/kit'
 import { Dialog } from '@/ui/overlay'
 import { type Column, DataTable, type Sort } from '@/ui/table'
 import { ToggleTitle } from '@/ui/tile'
-import { AnglesContext, GROUPS, NET_OF_COST, OPTIONS, type Option, sortValue } from './columns'
+import {
+  AnglesContext,
+  GROUPS,
+  NET_OF_COST,
+  OPTIONS,
+  type Option,
+  sortValue,
+  submittableTier,
+} from './columns'
 import type { AlphaTableRow } from './row'
 
 export { type Option, option } from './columns'
@@ -154,8 +162,12 @@ export function sortAlphas<T extends AlphaTableRow>(
 
 export const PASSING_ROW = 'bg-pnl-positive-tint'
 
-export const passingRow = (r: AlphaTableRow) =>
-  (r.submittable || r.pending) && !r.submitted ? PASSING_ROW : undefined
+export const passingRow = (r: AlphaTableRow) => {
+  const tier = submittableTier(r)
+  if (tier === 'power-pool') return 'tier-row-power-pool'
+  if (tier === 'regular') return 'tier-row-regular'
+  return undefined
+}
 
 export function AlphaTable({
   view,

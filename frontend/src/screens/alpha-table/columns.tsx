@@ -181,9 +181,12 @@ function QuickBadge({ row }: { row: AlphaTableRow }) {
 }
 
 export function submittableTier(r: AlphaTableRow): 'power-pool' | 'regular' | 'unsubmittable' {
-  if (r.submittable || r.pending || r.submitted || Boolean(r.dateSubmitted)) {
+  if ((r.failedChecks?.length ?? 0) > 0) return 'unsubmittable'
+  const passes =
+    Boolean(r.submittable) || r.status === 'ACTIVE' || Boolean(r.submitted) || Boolean(r.dateSubmitted)
+  if (passes) {
     const isPowerPool =
-      r.isPowerPoolLab ||
+      Boolean(r.isPowerPoolLab) ||
       (r.powerPoolCorrelation !== null &&
         r.powerPoolCorrelation !== undefined &&
         r.powerPoolCorrelation < 0.7) ||
@@ -201,18 +204,18 @@ const SUBMITTABLE_PILL: Record<
     label: 'Power Pool',
     rank: 2,
     style: {
-      backgroundColor: 'var(--color-surface-2)',
-      color: 'var(--color-ink)',
-      borderColor: 'var(--color-hairline-strong)',
+      backgroundColor: 'var(--spec-tier-power-bg)',
+      color: 'var(--spec-tier-power-text)',
+      borderColor: 'var(--spec-tier-power-edge)',
     },
   },
   regular: {
     label: 'Regular',
     rank: 1,
     style: {
-      backgroundColor: 'var(--color-surface-2)',
-      color: 'var(--color-ink-muted)',
-      borderColor: 'var(--color-hairline)',
+      backgroundColor: 'var(--spec-tier-regular-bg)',
+      color: 'var(--spec-tier-regular-text)',
+      borderColor: 'var(--spec-tier-regular-edge)',
     },
   },
   unsubmittable: {
