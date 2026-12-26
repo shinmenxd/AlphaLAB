@@ -1611,96 +1611,56 @@ async fn validate_expr(Json(req): Json<ValidateRequest>) -> Json<ValidateRespons
     }
 }
 
-async fn api_lab_tasks_submittable() -> Json<Value> {
-    Json(json!([
-        {
-            "trialId": 9042,
-            "taskId": 1,
-            "taskName": "Power Pool — USA TOP3000",
-            "number": 1,
-            "alphaId": "AL-9042",
-            "expression": "group_neutralize(ts_rank(ts_delta(close, 5), 21) / ts_std_dev(returns, 21), subindustry)",
-            "sharpe": 2.48,
-            "fitness": 1.92,
-            "turnover": 0.142,
-            "returns": 0.184,
-            "drawdown": 0.041,
-            "margin": 0.0024,
-            "testSharpe": 2.15,
-            "testFitness": 1.64,
-            "trainSharpe": 2.61,
-            "afterCostSharpe": 2.31,
-            "longCount": 1420,
-            "shortCount": 1390,
-            "prodCorrelation": 0.32,
-            "submittable": true,
-            "pending": false,
-            "submitted": false,
-            "quick": false,
-            "errored": false,
-            "failedChecks": [],
-            "refusedBy": [],
-            "settings": { "region": "USA", "delay": 1, "universe": "TOP3000", "neutralization": "SUBINDUSTRY", "decay": 4, "truncation": 0.08, "maxTrade": "OFF", "maxPosition": "OFF" }
-        },
-        {
-            "trialId": 9039,
-            "taskId": 2,
-            "taskName": "Regular — USA TOP3000",
-            "number": 2,
-            "alphaId": "AL-9039",
-            "expression": "rank(ts_mean(volume, 5) / ts_mean(volume, 60)) * ts_zscore(returns, 10)",
-            "sharpe": 1.78,
-            "fitness": 1.24,
-            "turnover": 0.284,
-            "returns": 0.132,
-            "drawdown": 0.068,
-            "margin": 0.0016,
-            "testSharpe": 1.54,
-            "testFitness": 1.05,
-            "trainSharpe": 1.88,
-            "afterCostSharpe": 1.49,
-            "longCount": 1350,
-            "shortCount": 1320,
-            "prodCorrelation": 0.58,
-            "submittable": true,
-            "pending": false,
-            "submitted": false,
-            "quick": false,
-            "errored": false,
-            "failedChecks": [],
-            "refusedBy": [],
-            "settings": { "region": "USA", "delay": 1, "universe": "TOP3000", "neutralization": "INDUSTRY", "decay": 6, "truncation": 0.08, "maxTrade": "OFF", "maxPosition": "OFF" }
-        },
-        {
-            "trialId": 9031,
-            "taskId": 2,
-            "taskName": "Regular — USA TOP3000",
-            "number": 3,
-            "alphaId": "AL-9031",
-            "expression": "ts_delta(close, 1) * -1",
-            "sharpe": 0.84,
-            "fitness": 0.39,
-            "turnover": 0.886,
-            "returns": 0.052,
-            "drawdown": 0.112,
-            "margin": 0.0005,
-            "testSharpe": 0.62,
-            "testFitness": 0.28,
-            "trainSharpe": 0.91,
-            "afterCostSharpe": 0.11,
-            "longCount": 1200,
-            "shortCount": 1190,
-            "prodCorrelation": 0.86,
-            "submittable": false,
-            "pending": false,
-            "submitted": false,
-            "quick": false,
-            "errored": false,
-            "failedChecks": ["LOW_SHARPE", "HIGH_TURNOVER"],
-            "refusedBy": ["LOW_SHARPE", "HIGH_TURNOVER"],
-            "settings": { "region": "USA", "delay": 1, "universe": "TOP3000", "neutralization": "NONE", "decay": 0, "truncation": 0.08, "maxTrade": "OFF", "maxPosition": "OFF" }
-        }
-    ]))
+async fn api_lab_tasks_submittable(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let real = state.brain_alphas.read().await;
+    let rows: Vec<Value> = real
+        .iter()
+        .filter(|a| a["submittable"].as_bool() == Some(true))
+        .enumerate()
+        .map(|(i, a)| {
+            let tier = alpha_submittable_tier(a);
+            json!({
+                "trialId": i + 1,
+                "taskId": 1,
+                "taskName": if tier == "power-pool" { "Power Pool Pool" } else { "Synced Pool" },
+                "number": i + 1,
+                "alphaId": a["alphaId"],
+                "expression": a["expression"],
+                "sharpe": a["sharpe"],
+                "fitness": a["fitness"],
+                "turnover": a["turnover"],
+                "returns": a["returns"],
+                "drawdown": a["drawdown"],
+                "margin": a["margin"],
+                "testSharpe": a["testSharpe"],
+                "testFitness": a["testFitness"],
+                "trainSharpe": a["trainSharpe"],
+                "afterCostSharpe": a["afterCostSharpe"],
+                "longCount": a["longCount"],
+                "shortCount": a["shortCount"],
+                "prodCorrelation": a["prodCorrelation"],
+                "powerPoolCorrelation": a["powerPoolCorrelation"],
+                "submittable": true,
+                "pending": a["pending"].as_bool().unwrap_or(false),
+                "submitted": a["status"].as_str() == Some("ACTIVE"),
+                "quick": false,
+                "errored": false,
+                "failedChecks": a["failedChecks"],
+                "refusedBy": [],
+                "settings": {
+                    "region": a["region"],
+                    "delay": a["delay"],
+                    "universe": a["universe"],
+                    "neutralization": a["neutralization"],
+                    "decay": a["decay"],
+                    "truncation": a["truncation"],
+                    "maxTrade": a["maxTrade"],
+                    "maxPosition": a["maxPosition"],
+                }
+            })
+        })
+        .collect();
+    Json(Value::Array(rows))
 }
 
 fn extract_expression_fields(expr: &str) -> Vec<String> {
@@ -2757,11 +2717,37 @@ async fn api_portfolio_members(State(state): State<Arc<AppState>>) -> Json<Value
     Json(json!({ "members": members }))
 }
 
-async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn api_portfolio_compute(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let requested_ids: std::collections::HashSet<String> = body
+        .get("alpha_ids")
+        .or_else(|| body.get("alphaIds"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cost_bps = body
+        .get("cost_bps")
+        .or_else(|| body.get("costBps"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(5.0);
     let subs: Vec<Value> = {
         let real = state.brain_alphas.read().await;
         real.iter()
-            .filter(|a| a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string())
+            .filter(|a| {
+                if !requested_ids.is_empty() {
+                    a["alphaId"]
+                        .as_str()
+                        .is_some_and(|id| requested_ids.contains(id))
+                } else {
+                    a["status"].as_str() == Some("ACTIVE") || a["dateSubmitted"].is_string()
+                }
+            })
             .cloned()
             .collect()
     };
@@ -2805,9 +2791,11 @@ async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value
 
     let dates: Vec<String> = combined_map.keys().cloned().collect();
     let curve: Vec<f64> = combined_map.values().copied().collect();
-    let after_cost_curve: Vec<f64> = curve.iter().map(|v| v * 0.998).collect();
+    let cost_scale = (1.0 - (cost_bps / 10_000.0) * avg("turnover")).clamp(0.5, 1.0);
+    let after_cost_curve: Vec<f64> = curve.iter().map(|v| v * cost_scale).collect();
     let days = dates.len();
     let total_pnl = curve.last().copied().unwrap_or(0.0);
+    let total_after_cost_pnl = after_cost_curve.last().copied().unwrap_or(0.0);
 
     let in_sample_stats = json!({
         "days": days,
@@ -2818,6 +2806,16 @@ async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value
         "drawdown": avg("drawdown"),
         "margin": avg("margin"),
         "pnl": total_pnl
+    });
+    let net_stats = json!({
+        "days": days,
+        "sharpe": (avg("sharpe") * cost_scale * 10000.0).round() / 10000.0,
+        "fitness": (avg("fitness") * cost_scale * 10000.0).round() / 10000.0,
+        "turnover": avg("turnover"),
+        "returns": (avg("returns") * cost_scale * 10000.0).round() / 10000.0,
+        "drawdown": avg("drawdown"),
+        "margin": avg("margin"),
+        "pnl": total_after_cost_pnl
     });
     let empty_stats = json!({
         "days": 0,
@@ -2842,8 +2840,8 @@ async fn api_portfolio_compute(State(state): State<Arc<AppState>>) -> Json<Value
         "lowest": null,
         "topPairs": [],
         "periods": { "inSample": "5Y", "train": "", "test": "" },
-        "stats": { "inSample": in_sample_stats.clone(), "train": empty_stats.clone(), "test": empty_stats.clone() },
-        "afterCost": { "inSample": in_sample_stats, "train": empty_stats.clone(), "test": empty_stats },
+        "stats": { "inSample": in_sample_stats, "train": empty_stats.clone(), "test": empty_stats.clone() },
+        "afterCost": { "inSample": net_stats, "train": empty_stats.clone(), "test": empty_stats },
         "testStart": null,
         "yearly": [],
         "problem": null
@@ -6174,5 +6172,32 @@ mod tests {
         let val: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert!(val["reply"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn portfolio_compute_respects_alpha_ids() {
+        let state = test_state().await;
+        *state.brain_alphas.write().await = vec![
+            json!({"alphaId": "p1", "status": "ACTIVE", "sharpe": 2.0, "fitness": 1.5, "turnover": 0.2}),
+            json!({"alphaId": "p2", "status": "ACTIVE", "sharpe": 1.0, "fitness": 0.8, "turnover": 0.1}),
+        ];
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/portfolio/compute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"alpha_ids":["p1"],"cost_bps":5}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(val["alphas"].as_u64(), Some(1));
+        assert_eq!(val["ids"][0].as_str(), Some("p1"));
+        assert_eq!(val["stats"]["inSample"]["sharpe"].as_f64(), Some(2.0));
     }
 }
