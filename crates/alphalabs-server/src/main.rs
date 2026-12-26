@@ -37,6 +37,7 @@ struct AppState {
     brain_alphas: RwLock<Vec<Value>>,
     brain_datasets: RwLock<Vec<Value>>,
     brain_fields: RwLock<Vec<Value>>,
+    brain_operators: RwLock<Vec<Value>>,
     brain_fields_total: RwLock<usize>,
     sims_used_today: RwLock<i64>,
     sims_limit: RwLock<i64>,
@@ -246,6 +247,7 @@ async fn main() {
         brain_alphas: RwLock::new(vec![]),
         brain_datasets: RwLock::new(vec![]),
         brain_fields: RwLock::new(vec![]),
+        brain_operators: RwLock::new(vec![]),
         brain_fields_total: RwLock::new(0),
         sims_used_today: RwLock::new(0),
         sims_limit: RwLock::new(400),
@@ -500,10 +502,11 @@ async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-async fn api_operators() -> Json<Value> {
+async fn api_operators(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let ops = state.brain_operators.read().await;
     Json(json!({
         "label": "Q4 2026",
-        "operators": []
+        "operators": *ops
     }))
 }
 
@@ -889,10 +892,23 @@ async fn api_chat(
     let mut catalog_note: Option<String> = None;
     if requested_model != "local-fastexpr" {
         if let Some(key) = gemini_key {
+            let field_sample: Vec<String> = state
+                .brain_fields
+                .read()
+                .await
+                .iter()
+                .take(8)
+                .filter_map(|f| f["field_id"].as_str().map(str::to_string))
+                .collect();
+            let ctx = if field_sample.is_empty() {
+                String::new()
+            } else {
+                format!(" Available account fields include: {}.", field_sample.join(", "))
+            };
             let payload = json!({
                 "contents": [{
                     "parts": [{
-                        "text": format!("You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.\n\nUser: {}", req.text)
+                        "text": format!("You are Alpha Chatbox inside AlphaLAB, a WorldQuant BRAIN FastExpr quantitative research assistant. Answer concisely and provide valid FastExpr ideas when asked.{ctx}\n\nUser: {}", req.text)
                     }]
                 }]
             });
@@ -1610,8 +1626,16 @@ async fn api_catalog_markets() -> Json<Value> {
     ]))
 }
 
-async fn api_catalog_counts() -> Json<Value> {
-    Json(json!({ "datasets": 42, "fields": 4200, "operators": 115 }))
+async fn api_catalog_counts(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let ds = state.brain_datasets.read().await.len();
+    let tot_f = *state.brain_fields_total.read().await;
+    let fields = if tot_f > 0 { tot_f } else { state.brain_fields.read().await.len() };
+    let ops = state.brain_operators.read().await.len();
+    Json(json!({
+        "datasets": if ds > 0 { ds } else { 42 },
+        "fields": if fields > 0 { fields } else { 4200 },
+        "operators": if ops > 0 { ops } else { 115 }
+    }))
 }
 
 async fn api_catalog_stats() -> Json<Value> {
@@ -1804,13 +1828,14 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         *state.brain_alphas.write().await = all_alphas;
     }
 
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/data-sets?region=USA&delay=1&universe=TOP3000&limit=50")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
+    let (ds_res, fld_res, ops_res, sim_res) = tokio::join!(
+        state.http.get("https://api.worldquantbrain.com/data-sets?region=USA&delay=1&universe=TOP3000&limit=50").timeout(std::time::Duration::from_secs(10)).send(),
+        state.http.get("https://api.worldquantbrain.com/data-fields?instrumentType=EQUITY&region=USA&delay=1&universe=TOP3000&limit=50").timeout(std::time::Duration::from_secs(10)).send(),
+        state.http.get("https://api.worldquantbrain.com/operators").timeout(std::time::Duration::from_secs(10)).send(),
+        state.http.get("https://api.worldquantbrain.com/users/self/activities/simulations").timeout(std::time::Duration::from_secs(6)).send(),
+    );
+
+    if let Ok(resp) = ds_res {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
                 if let Some(arr) = v["results"].as_array() {
@@ -1820,13 +1845,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
     }
 
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/data-fields?instrumentType=EQUITY&region=USA&delay=1&universe=TOP3000&limit=50")
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-    {
+    if let Ok(resp) = fld_res {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
                 if let Some(cnt) = v["count"].as_u64() {
@@ -1859,17 +1878,23 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
     }
 
+    if let Ok(resp) = ops_res {
+        if resp.status().is_success() {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let Some(arr) = v.as_array() {
+                    *state.brain_operators.write().await = arr.clone();
+                } else if let Some(arr) = v["results"].as_array() {
+                    *state.brain_operators.write().await = arr.clone();
+                }
+            }
+        }
+    }
+
     let perms = state.permissions.read().await.clone();
     let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
     *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
 
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/users/self/activities/simulations")
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-    {
+    if let Ok(resp) = sim_res {
         if resp.status().is_success() {
             if let Ok(v) = resp.json::<Value>().await {
                 let today_str = chrono_today_utc();
@@ -2094,6 +2119,7 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.brain_alphas.write().await.clear();
     state.brain_datasets.write().await.clear();
     state.brain_fields.write().await.clear();
+    state.brain_operators.write().await.clear();
     *state.brain_fields_total.write().await = 0;
     *state.sims_used_today.write().await = 0;
     let email = state.email.read().await.clone();
@@ -2123,18 +2149,41 @@ async fn api_settings_options() -> Json<Value> {
     }))
 }
 
-async fn api_catalog_facets() -> Json<Value> {
+async fn api_catalog_facets(State(state): State<Arc<AppState>>) -> Json<Value> {
+    use std::collections::BTreeSet;
+    let ds = state.brain_datasets.read().await;
+    let fields = state.brain_fields.read().await;
+    let mut cats = BTreeSet::new();
+    let mut subcats = BTreeSet::new();
+    let mut ds_names = Vec::new();
+    for d in ds.iter() {
+        if let Some(c) = d["category"]["name"].as_str() {
+            cats.insert(c.to_string());
+        }
+        if let Some(sc) = d["subcategory"]["name"].as_str() {
+            subcats.insert(sc.to_string());
+        }
+        if let (Some(id), Some(name)) = (d["id"].as_str(), d["name"].as_str()) {
+            ds_names.push(json!({ "value": id, "label": name }));
+        }
+    }
+    let mut types = BTreeSet::new();
+    for f in fields.iter() {
+        if let Some(t) = f["type"].as_str() {
+            types.insert(t.to_string());
+        }
+    }
     Json(json!({
         "availability": {
-            "fast_d1": 0,
+            "fast_d1": fields.len(),
             "region_agnostic": 0,
             "region_exclusive": 0
         },
-        "categories": [],
-        "datasets": [],
+        "categories": cats.into_iter().collect::<Vec<_>>(),
+        "datasets": ds_names,
         "date_added": [],
-        "subcategories": [],
-        "types": []
+        "subcategories": subcats.into_iter().collect::<Vec<_>>(),
+        "types": types.into_iter().collect::<Vec<_>>()
     }))
 }
 

@@ -95,23 +95,11 @@ export function SignIn({ storedEmail }: { storedEmail: string | null }) {
             signIn.mutate()
           }}
         >
-          <div className="mb-1 flex flex-col gap-2 text-center">
+          <div className="mb-2 flex flex-col gap-1.5 text-center">
             <h1 className="text-headline font-semibold tracking-tight text-ink">
               Sign in to BRAIN
             </h1>
-            <p className="text-body text-ink-subtle">
-              Connect your WorldQuant BRAIN account to sync alphas, 5Y after-cost PnL, and live quotas.
-            </p>
-            <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
-              {['Direct BRAIN Sync', '5Y After-Cost VF', 'Alpha Chatbox'].map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full border border-hairline bg-surface-2 px-2.5 py-0.5 text-[11px] text-ink-muted"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
+            <p className="text-body text-ink-subtle">Use your WorldQuant BRAIN account.</p>
           </div>
 
           <Field
