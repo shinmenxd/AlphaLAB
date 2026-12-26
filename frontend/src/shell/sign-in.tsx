@@ -61,24 +61,57 @@ export function SignIn({ storedEmail }: { storedEmail: string | null }) {
   }
 
   return (
-    <div className="flex min-h-svh flex-col items-center justify-center p-6">
-      <div className="flex w-full max-w-120 flex-col gap-8">
-        <div className="flex items-center gap-3 self-center">
-          <img src="/mark.svg" alt="" className="size-10" />
-          <span className="text-headline font-semibold text-ink">AlphaLAB</span>
+    <div className="relative flex min-h-svh flex-col items-center justify-center overflow-hidden bg-canvas p-6">
+      <div
+        aria-hidden
+        className="pointer-events-none fixed inset-0 opacity-60"
+        style={{
+          backgroundImage:
+            'radial-gradient(circle at 50% 20%, color-mix(in oklab, var(--color-primary) 12%, transparent), transparent 55%), radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px)',
+          backgroundSize: '100% 100%, 24px 24px',
+        }}
+      />
+
+      <div className="relative z-10 flex w-full max-w-120 flex-col gap-6">
+        <div className="flex flex-col items-center gap-2.5 self-center">
+          <div className="flex items-center gap-3">
+            <div className="flex size-11 items-center justify-center rounded-2xl border border-hairline-strong bg-surface-2 shadow-sm">
+              <img src="/mark.svg" alt="" className="size-7" />
+            </div>
+            <div className="flex flex-col">
+              <span className="text-headline font-semibold tracking-tight text-ink">AlphaLAB</span>
+              <span className="text-[10px] font-medium tracking-widest text-ink-subtle uppercase">
+                Quant Studio · Pure Rust
+              </span>
+            </div>
+          </div>
         </div>
 
         <form
           autoComplete="off"
-          className="panel-highlight flex flex-col gap-5 rounded-lg border border-hairline bg-surface-1 p-10"
+          className="panel-highlight flex flex-col gap-5 rounded-3xl border border-hairline-strong bg-surface-1/90 p-8 backdrop-blur-md sm:p-10"
           onSubmit={(event: FormEvent) => {
             event.preventDefault()
             signIn.mutate()
           }}
         >
-          <div className="mb-2 flex flex-col gap-2 text-center">
-            <h1 className="text-headline">Sign in to BRAIN</h1>
-            <p className="text-title text-ink-subtle">Use your WorldQuant BRAIN account.</p>
+          <div className="mb-1 flex flex-col gap-2 text-center">
+            <h1 className="text-headline font-semibold tracking-tight text-ink">
+              Sign in to BRAIN
+            </h1>
+            <p className="text-body text-ink-subtle">
+              Connect your WorldQuant BRAIN account to sync alphas, 5Y after-cost PnL, and live quotas.
+            </p>
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+              {['Direct BRAIN Sync', '5Y After-Cost VF', 'Alpha Chatbox'].map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded-full border border-hairline bg-surface-2 px-2.5 py-0.5 text-[11px] text-ink-muted"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
           </div>
 
           <Field
@@ -148,11 +181,24 @@ export function SignIn({ storedEmail }: { storedEmail: string | null }) {
             type="submit"
             variant="primary"
             loading={signIn.isPending}
-            className="mt-1 h-11 text-title"
+            className="mt-1 h-11 rounded-xl text-title font-medium"
           >
             {signIn.isPending ? 'Signing in…' : 'Sign in'}
           </Button>
         </form>
+
+        <p className="text-center text-caption text-ink-subtle">
+          Built by{' '}
+          <a
+            href="https://github.com/shinmenxd"
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 font-medium text-ink transition-colors hover:text-primary hover:underline"
+          >
+            Shinmen
+            <span aria-hidden>↗</span>
+          </a>
+        </p>
       </div>
     </div>
   )
