@@ -2025,14 +2025,14 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
         .send()
         .await;
     *state.signed_in.write().await = false;
-    *state.password.write().await = None;
     *state.user_id.write().await = None;
     *state.permissions.write().await = vec![];
     *state.verification_url.write().await = None;
     let email = state.email.read().await.clone();
+    let saved_pw = state.password.read().await.clone();
     write_saved_session(&SavedSession {
         email: email.clone(),
-        password: None,
+        password: saved_pw,
         user_id: None,
         full_name: String::new(),
         permissions: vec![],
