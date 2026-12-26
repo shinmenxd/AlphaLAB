@@ -15,8 +15,8 @@ impl AppConfig {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("AlphaLAB");
         let db_path = data_dir.join("alphalabs.db");
-        let bind_addr = std::env::var("ALPHALAB_BIND")
-            .unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+        let bind_addr =
+            std::env::var("ALPHALAB_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
         let web_dir = std::env::var("ALPHALAB_WEB_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("web"));

@@ -124,9 +124,15 @@ impl SyncEngine {
     }
 
     pub async fn clear_local_data(&self) {
-        let _ = sqlx::query("DELETE FROM alphas").execute(self.db.pool()).await;
-        let _ = sqlx::query("DELETE FROM datasets").execute(self.db.pool()).await;
-        let _ = sqlx::query("DELETE FROM fields").execute(self.db.pool()).await;
+        let _ = sqlx::query("DELETE FROM alphas")
+            .execute(self.db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM datasets")
+            .execute(self.db.pool())
+            .await;
+        let _ = sqlx::query("DELETE FROM fields")
+            .execute(self.db.pool())
+            .await;
         self.cache.clear().await;
     }
 

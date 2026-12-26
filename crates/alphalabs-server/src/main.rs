@@ -78,12 +78,17 @@ fn load_chat_history() -> Vec<Value> {
 
 fn save_chat_history(history: &[Value]) {
     let path = chat_history_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json_str) = serde_json::to_string_pretty(history) {
-        let _ = std::fs::write(path, json_str);
-    }
+    let Ok(json_str) = serde_json::to_string_pretty(history) else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(&path, json_str).await {
+            tracing::warn!(error = %e, path = %path.display(), "failed to save chat history");
+        }
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,12 +121,17 @@ fn load_llm_keys() -> Vec<StoredLlmKey> {
 
 fn save_llm_keys(keys: &[StoredLlmKey]) {
     let path = llm_keys_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json_str) = serde_json::to_string_pretty(keys) {
-        let _ = std::fs::write(path, json_str);
-    }
+    let Ok(json_str) = serde_json::to_string_pretty(keys) else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(&path, json_str).await {
+            tracing::warn!(error = %e, path = %path.display(), "failed to save llm keys");
+        }
+    });
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -147,12 +157,17 @@ fn load_saved_session() -> Option<SavedSession> {
 
 fn write_saved_session(s: &SavedSession) {
     let path = session_file_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json_str) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(path, json_str);
-    }
+    let Ok(json_str) = serde_json::to_string_pretty(s) else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(&path, json_str).await {
+            tracing::warn!(error = %e, path = %path.display(), "failed to save session");
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -181,7 +196,10 @@ struct ValidateResponse {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "alphalabs_server=info,tower_http=info".into()))
+        .with(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "alphalabs_server=info,tower_http=info".into()),
+        )
         .with(fmt::layer())
         .init();
 
@@ -232,12 +250,18 @@ async fn main() -> anyhow::Result<()> {
     let sync = SyncEngine::new(brain.clone(), db.clone());
     let cached_alphas = sync.load_cached_alphas().await;
     if !cached_alphas.is_empty() {
-        tracing::info!(count = cached_alphas.len(), "hydrated alphas from sqlite cache");
+        tracing::info!(
+            count = cached_alphas.len(),
+            "hydrated alphas from sqlite cache"
+        );
     }
 
     let saved = load_saved_session().unwrap_or_default();
     let saved_keys = load_llm_keys();
-    let initial_models = if saved_keys.iter().any(|k| k.enabled && k.provider == "gemini") {
+    let initial_models = if saved_keys
+        .iter()
+        .any(|k| k.enabled && k.provider == "gemini")
+    {
         vec![json!({
             "id": "gemini-3-flash-preview",
             "provider": "gemini",
@@ -302,118 +326,23 @@ async fn main() -> anyhow::Result<()> {
         ],
     });
 
-    let static_files = ServeDir::new("web").fallback(ServeFile::new("web/index.html"));
+    let app = build_router(state.clone());
 
-    let app = Router::new()
-        .route("/ws", get(ws_handler))
-        .route("/api/health", get(|| async { "ok" }))
-        .route("/api/today", get(api_today))
-        .route("/api/today/bar", get(api_today_bar))
-        .route("/api/today/run", post(api_empty_ok))
-        .route("/api/quarter", get(api_quarter))
-        .route("/api/quarter/operators", get(api_operators))
-        .route("/api/simulations/engine", get(api_engine))
-        .route("/api/simulations/active", get(api_active_sims))
-        .route("/api/preferences", get(api_preferences).patch(api_preferences_patch))
-        .route("/api/preferences/tag-groups", get(api_tag_groups).put(api_tag_groups).patch(api_tag_groups))
-        .route("/api/preferences/correlation-breaker", get(api_empty_obj).put(api_empty_obj).patch(api_empty_obj))
-        .route("/api/preferences/super-lab", get(api_empty_obj).put(api_empty_obj).patch(api_empty_obj))
-        .route("/api/update", get(api_update))
-        .route("/api/lab-tasks", get(api_lab_tasks))
-        .route("/api/lab-tasks/submittable", get(api_lab_tasks_submittable))
-        .route("/api/lab-tasks/power-pool-correlation", post(api_power_pool_correlation))
-        .route("/api/tasks", get(api_tasks))
-        .route("/api/vault", get(api_vault))
-        .route("/api/vault/alphas/query", post(api_vault_alphas_query))
-        .route("/api/vault/alphas/group", post(api_vault_alphas_group))
-        .route("/api/vault/alphas/after-cost", post(api_vault_after_cost))
-        .route("/api/vault/alphas/{alpha_id}/detail", get(api_vault_alpha_detail))
-        .route("/api/vault/alphas/{alpha_id}/pnl", get(api_vault_alpha_pnl))
-        .route("/api/vault/submittable", get(api_vault_submittable))
-        .route("/api/vault/sync", post(api_empty_obj))
-        .route("/api/vault/download-pnl", post(api_empty_obj))
-        .route("/api/vault/import-tagged", post(api_empty_obj))
-        .route("/api/alphas/summary", get(api_alphas_summary))
-        .route("/api/alphas/tags", get(api_alphas_tags))
-        .route("/api/alphas/{alpha_id}", get(api_alpha_info))
-        .route("/api/portfolio/members", get(api_portfolio_members))
-        .route("/api/portfolio/compute", post(api_portfolio_compute))
-        .route("/api/portfolio/markdown", post(api_empty_obj))
-        .route("/api/portfolio/sync", post(api_empty_obj))
-        .route("/api/auth/login", post(api_auth_login))
-        .route("/api/auth/verify", post(api_auth_verify))
-        .route("/api/auth/logout", post(api_auth_logout))
-        .route("/api/auth/settings-options", post(api_settings_options))
-        .route("/api/catalog/scopes", get(api_catalog_scopes))
-        .route("/api/catalog/size", get(api_catalog_size))
-        .route("/api/catalog/markets", get(api_catalog_markets))
-        .route("/api/catalog/counts", get(api_catalog_counts))
-        .route("/api/catalog/stats", get(api_catalog_stats))
-        .route("/api/catalog/facets", post(api_catalog_facets))
-        .route("/api/catalog/fields", post(api_catalog_fields))
-        .route("/api/catalog/datasets", get(api_catalog_datasets))
-        .route("/api/catalog/tree", get(api_catalog_tree))
-        .route("/api/catalog/pyramids", get(api_catalog_pyramids))
-        .route("/api/catalog/field-search", get(api_empty_arr))
-        .route("/api/llm/keys", get(api_llm_keys).post(api_llm_keys_add))
-        .route("/api/llm/keys/check", post(api_empty_arr))
-        .route("/api/llm/keys/{id}", axum::routing::put(api_llm_keys_update).delete(api_llm_keys_delete))
-        .route("/api/llm/keys/{id}/check", post(api_llm_keys_check))
-        .route("/api/llm/custom-connect", post(api_empty_ok))
-        .route("/api/llm/models", get(api_llm_models).put(api_llm_models_set).delete(api_llm_models_del))
-        .route("/api/llm/providers", get(api_llm_providers))
-        .route("/api/llm/providers/{provider}/models", get(api_llm_provider_models))
-        .route("/api/llm/prompts", get(api_llm_prompts))
-        .route("/api/chat", post(api_chat))
-        .route("/api/chat/options", get(api_chat_options))
-        .route("/api/chat/threads", get(api_chat_threads).delete(api_chat_threads_clear))
-        .route("/api/search-lab", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/template-lab", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/template-lab/options", get(api_template_lab_options))
-        .route("/api/template-lab/templates", get(api_template_lab_templates))
-        .route("/api/template-lab/stats", post(api_template_lab_stats))
-        .route("/api/evolution-lab", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/evolution-lab/options", get(api_evolution_lab_options))
-        .route("/api/evolution-lab/preview", post(api_evolution_lab_preview))
-        .route("/api/power-pool-lab", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/power-pool-lab/options", get(api_power_pool_lab_options))
-        .route("/api/power-pool-lab/preview", post(api_power_pool_lab_preview))
-        .route("/api/remix-lab", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/super-lab/plan", get(api_super_lab_plan).post(api_super_lab_plan))
-        .route("/api/super-lab/tasks", get(api_empty_arr).post(api_empty_obj))
-        .route("/api/tools/settings-sampler", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/tools/settings-sampler/preview", post(api_settings_sampler_preview))
-        .route("/api/tools/correlation-breaker", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/tools/fields-sampler", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/tools/paste-alphas", get(api_empty_obj).post(api_empty_obj))
-        .route("/api/competitions", get(api_competitions))
-        .route("/api/account/genius", get(api_account_genius))
-        .route("/api/account/submission-performance", get(api_submission_performance))
-        .route("/api/goals", get(get_goal).post(set_goal))
-        .route("/api/alphas", get(list_alphas))
-        .route("/api/validate", post(validate_expr))
-        .route("/api/{*rest}", any(api_empty_obj))
-        .layer(middleware::from_fn(no_store_api))
-        .layer(TraceLayer::new_for_http())
-        .fallback_service(static_files)
-        .with_state(state.clone());
-
-    if !saved.email.is_empty() {
-        if let Some(pw) = saved.password.clone().filter(|p| !p.is_empty()) {
-            let st = state.clone();
-            let em = saved.email.clone();
-            if let Ok(resp) = st
-                .http
-                .post("https://api.worldquantbrain.com/authentication")
-                .basic_auth(&em, Some(&pw))
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    let body = resp.json::<Value>().await.ok();
-                    fetch_and_store_brain_session(&st, &em, Some(pw), body).await;
-                }
-            }
+    if !saved.email.is_empty()
+        && let Some(pw) = saved.password.clone().filter(|p| !p.is_empty())
+    {
+        let st = state.clone();
+        let em = saved.email.clone();
+        if let Ok(resp) = st
+            .http
+            .post("https://api.worldquantbrain.com/authentication")
+            .basic_auth(&em, Some(&pw))
+            .send()
+            .await
+            && resp.status().is_success()
+        {
+            let body = resp.json::<Value>().await.ok();
+            fetch_and_store_brain_session(&st, &em, Some(pw), body).await;
         }
     }
 
@@ -436,7 +365,11 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
     let enabled_keys = keys.iter().filter(|k| k.enabled).count();
     let field_count = {
         let tot = *state.brain_fields_total.read().await;
-        if tot > 0 { tot } else { state.brain_fields.read().await.len() }
+        if tot > 0 {
+            tot
+        } else {
+            state.brain_fields.read().await.len()
+        }
     };
     let sim_used = *state.sims_used_today.read().await;
     let sim_limit = *state.sims_limit.read().await;
@@ -520,7 +453,10 @@ async fn api_active_sims() -> Json<Value> {
 
 async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
     let real = state.brain_alphas.read().await;
-    let submitted = real.iter().filter(|a| a["status"].as_str() == Some("ACTIVE")).count();
+    let submitted = real
+        .iter()
+        .filter(|a| a["status"].as_str() == Some("ACTIVE"))
+        .count();
     Json(json!({
         "label": "Q4 2026",
         "start": "2026-10-01",
@@ -658,7 +594,14 @@ async fn api_llm_keys_add(
     Json(req): Json<AddKeyPayload>,
 ) -> Json<Value> {
     let raw = req.key.trim().to_string();
-    let tail: String = raw.chars().rev().take(4).collect::<String>().chars().rev().collect();
+    let tail: String = raw
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
     let head: String = raw.chars().take(4).collect();
     let hint = if raw.len() > 8 {
         format!("{head}…{tail}")
@@ -807,11 +750,26 @@ async fn api_llm_models_set(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let provider = body.get("provider").and_then(|v| v.as_str()).unwrap_or("gemini");
-    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("gemini-2.5-flash");
-    let rpm = body.get("requests_per_minute").and_then(|v| v.as_i64()).unwrap_or(15);
-    let rpd = body.get("requests_per_day").and_then(|v| v.as_i64()).unwrap_or(1500);
-    let tz = body.get("reset_timezone").and_then(|v| v.as_str()).unwrap_or("UTC");
+    let provider = body
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini");
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini-2.5-flash");
+    let rpm = body
+        .get("requests_per_minute")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(15);
+    let rpd = body
+        .get("requests_per_day")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1500);
+    let tz = body
+        .get("reset_timezone")
+        .and_then(|v| v.as_str())
+        .unwrap_or("UTC");
     let max_pt = body.get("max_prompt_tokens").and_then(|v| v.as_i64());
     let entry = json!({
         "id": model,
@@ -822,7 +780,10 @@ async fn api_llm_models_set(
         "maxPromptTokens": max_pt
     });
     let mut models = state.llm_models.write().await;
-    models.retain(|m| !(m.get("provider").and_then(|v| v.as_str()) == Some(provider) && m.get("id").and_then(|v| v.as_str()) == Some(model)));
+    models.retain(|m| {
+        !(m.get("provider").and_then(|v| v.as_str()) == Some(provider)
+            && m.get("id").and_then(|v| v.as_str()) == Some(model))
+    });
     models.push(entry.clone());
     Json(entry)
 }
@@ -903,10 +864,7 @@ struct ChatReq {
     reasoning: Option<String>,
 }
 
-async fn api_chat(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatReq>,
-) -> Json<Value> {
+async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Json<Value> {
     let reasoning = req.reasoning.unwrap_or_else(|| "medium".into());
     let thread_id = req.thread_id.unwrap_or(1);
     let gemini_key = {
@@ -933,7 +891,10 @@ async fn api_chat(
             let ctx = if field_sample.is_empty() {
                 String::new()
             } else {
-                format!(" Available account fields include: {}.", field_sample.join(", "))
+                format!(
+                    " Available account fields include: {}.",
+                    field_sample.join(", ")
+                )
             };
             let payload = json!({
                 "contents": [{
@@ -962,12 +923,13 @@ async fn api_chat(
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
-                        if let Ok(v) = resp.json::<Value>().await {
-                            if let Some(txt) = v["candidates"][0]["content"]["parts"][0]["text"].as_str() {
-                                reply_text = Some(txt.to_string());
-                                used_model = model.to_string();
-                                break;
-                            }
+                        if let Ok(v) = resp.json::<Value>().await
+                            && let Some(txt) =
+                                v["candidates"][0]["content"]["parts"][0]["text"].as_str()
+                        {
+                            reply_text = Some(txt.to_string());
+                            used_model = model.to_string();
+                            break;
                         }
                     }
                     Ok(resp) => {
@@ -1034,23 +996,18 @@ async fn api_chat_threads_clear(State(state): State<Arc<AppState>>) -> StatusCod
 }
 
 async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
-    if *state.signed_in.read().await {
-        if let Ok(resp) = state
+    if *state.signed_in.read().await
+        && let Ok(resp) = state
             .http
             .get("https://api.worldquantbrain.com/competitions")
             .send()
             .await
-        {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.json::<Value>().await {
-                    if let Some(results) = body.get("results").and_then(|v| v.as_array()) {
-                        if !results.is_empty() {
-                            return Json(json!({ "competitions": results }));
-                        }
-                    }
-                }
-            }
-        }
+        && resp.status().is_success()
+        && let Ok(body) = resp.json::<Value>().await
+        && let Some(results) = body.get("results").and_then(|v| v.as_array())
+        && !results.is_empty()
+    {
+        return Json(json!({ "competitions": results }));
     }
     Json(json!({ "competitions": state.competitions }))
 }
@@ -1182,7 +1139,10 @@ async fn api_vault(State(state): State<Arc<AppState>>) -> Json<Value> {
     let real = state.brain_alphas.read().await;
     if !real.is_empty() {
         let total = real.len();
-        let submitted = real.iter().filter(|a| a["status"].as_str() == Some("ACTIVE")).count();
+        let submitted = real
+            .iter()
+            .filter(|a| a["status"].as_str() == Some("ACTIVE"))
+            .count();
         let unsubmitted = total.saturating_sub(submitted);
         let best_sharpe = real
             .iter()
@@ -1245,9 +1205,15 @@ async fn api_alphas_summary(State(state): State<Arc<AppState>>) -> Json<Value> {
     let real = state.brain_alphas.read().await;
     if !real.is_empty() {
         let total = real.len();
-        let submitted = real.iter().filter(|a| a["status"].as_str() == Some("ACTIVE")).count();
+        let submitted = real
+            .iter()
+            .filter(|a| a["status"].as_str() == Some("ACTIVE"))
+            .count();
         let unsubmitted = total.saturating_sub(submitted);
-        let submittable = real.iter().filter(|a| a["submittable"].as_bool() == Some(true)).count();
+        let submittable = real
+            .iter()
+            .filter(|a| a["submittable"].as_bool() == Some(true))
+            .count();
         return Json(json!({
             "total": total,
             "submitted": submitted,
@@ -1334,7 +1300,10 @@ async fn api_vault_alpha_detail(
 ) -> Json<Value> {
     {
         let real = state.brain_alphas.read().await;
-        if let Some(a) = real.iter().find(|x| x["alphaId"].as_str() == Some(alpha_id.as_str())) {
+        if let Some(a) = real
+            .iter()
+            .find(|x| x["alphaId"].as_str() == Some(alpha_id.as_str()))
+        {
             let checks = a.get("checks").cloned().unwrap_or_else(|| json!([]));
             return Json(json!({
                 "alphaId": alpha_id,
@@ -1360,18 +1329,45 @@ async fn api_vault_alpha_detail(
             }));
         }
     }
-    let (expr, sharpe, fitness, turnover, decay, neut, pp_corr, pass_all): (&str, f64, f64, f64, i32, &str, f64, bool) = match alpha_id.as_str() {
+    let (expr, sharpe, fitness, turnover, decay, neut, pp_corr, pass_all): (
+        &str,
+        f64,
+        f64,
+        f64,
+        i32,
+        &str,
+        f64,
+        bool,
+    ) = match alpha_id.as_str() {
         "AL-9042" => (
             "group_neutralize(ts_rank(ts_delta(close, 5), 21) / ts_std_dev(returns, 21), subindustry)",
-            2.48, 1.92, 0.142, 4, "SUBINDUSTRY", 0.41, true,
+            2.48,
+            1.92,
+            0.142,
+            4,
+            "SUBINDUSTRY",
+            0.41,
+            true,
         ),
         "AL-9039" => (
             "rank(ts_mean(volume, 5) / ts_mean(volume, 60)) * ts_zscore(returns, 10)",
-            1.78, 1.24, 0.284, 6, "INDUSTRY", 0.74, true,
+            1.78,
+            1.24,
+            0.284,
+            6,
+            "INDUSTRY",
+            0.74,
+            true,
         ),
         _ => (
             "ts_delta(close, 1) * -1",
-            0.84, 0.39, 0.886, 0, "NONE", 0.86, false,
+            0.84,
+            0.39,
+            0.886,
+            0,
+            "NONE",
+            0.86,
+            false,
         ),
     };
     Json(json!({
@@ -1410,28 +1406,31 @@ async fn api_vault_alpha_pnl(
 ) -> Json<Value> {
     if *state.signed_in.read().await && !alpha_id.starts_with("AL-") {
         let url = format!("https://api.worldquantbrain.com/alphas/{alpha_id}/recordsets/pnl");
-        if let Ok(resp) = state.http.get(&url).timeout(std::time::Duration::from_secs(8)).send().await {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(records) = v.get("records").and_then(|r| r.as_array()) {
-                        let mut dates = Vec::with_capacity(records.len());
-                        let mut pnl = Vec::with_capacity(records.len());
-                        for row in records {
-                            if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
-                                dates.push(d.to_string());
-                                pnl.push(p);
-                            }
-                        }
-                        if !dates.is_empty() {
-                            return Json(json!({
-                                "dates": dates,
-                                "days": dates.len(),
-                                "pnl": pnl,
-                                "problem": null
-                            }));
-                        }
-                    }
+        if let Ok(resp) = state
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<Value>().await
+            && let Some(records) = v.get("records").and_then(|r| r.as_array())
+        {
+            let mut dates = Vec::with_capacity(records.len());
+            let mut pnl = Vec::with_capacity(records.len());
+            for row in records {
+                if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
+                    dates.push(d.to_string());
+                    pnl.push(p);
                 }
+            }
+            if !dates.is_empty() {
+                return Json(json!({
+                    "dates": dates,
+                    "days": dates.len(),
+                    "pnl": pnl,
+                    "problem": null
+                }));
             }
         }
     }
@@ -1441,11 +1440,23 @@ async fn api_vault_alpha_pnl(
         _ => 0.25,
     };
     let dates = vec![
-        "2026-01-15", "2026-02-15", "2026-03-15", "2026-04-15",
-        "2026-05-15", "2026-06-15", "2026-07-15", "2026-08-15",
-        "2026-09-15", "2026-10-15", "2026-11-15", "2026-12-15",
+        "2026-01-15",
+        "2026-02-15",
+        "2026-03-15",
+        "2026-04-15",
+        "2026-05-15",
+        "2026-06-15",
+        "2026-07-15",
+        "2026-08-15",
+        "2026-09-15",
+        "2026-10-15",
+        "2026-11-15",
+        "2026-12-15",
     ];
-    let base = vec![0.0, 12000.0, 26500.0, 24000.0, 41000.0, 58000.0, 63500.0, 79000.0, 91200.0, 108000.0, 121500.0, 142000.0];
+    let base = vec![
+        0.0, 12000.0, 26500.0, 24000.0, 41000.0, 58000.0, 63500.0, 79000.0, 91200.0, 108000.0,
+        121500.0, 142000.0,
+    ];
     let pnl: Vec<f64> = base.into_iter().map(|v| v * mult).collect();
     Json(json!({
         "dates": dates,
@@ -1459,16 +1470,21 @@ async fn api_alpha_info(Path(alpha_id): Path<String>) -> Json<Value> {
     let (expr, sharpe, fitness, turnover, decay, neut) = match alpha_id.as_str() {
         "AL-9042" => (
             "group_neutralize(ts_rank(ts_delta(close, 5), 21) / ts_std_dev(returns, 21), subindustry)",
-            2.48, 1.92, 0.142, 4, "SUBINDUSTRY",
+            2.48,
+            1.92,
+            0.142,
+            4,
+            "SUBINDUSTRY",
         ),
         "AL-9039" => (
             "rank(ts_mean(volume, 5) / ts_mean(volume, 60)) * ts_zscore(returns, 10)",
-            1.78, 1.24, 0.284, 6, "INDUSTRY",
+            1.78,
+            1.24,
+            0.284,
+            6,
+            "INDUSTRY",
         ),
-        _ => (
-            "ts_delta(close, 1) * -1",
-            0.84, 0.39, 0.886, 0, "NONE",
-        ),
+        _ => ("ts_delta(close, 1) * -1", 0.84, 0.39, 0.886, 0, "NONE"),
     };
     Json(json!({
         "alphaId": alpha_id,
@@ -1545,7 +1561,10 @@ async fn api_vault_submittable(State(state): State<Arc<AppState>>) -> Json<Value
             .collect();
         let near: Vec<Value> = real
             .iter()
-            .filter(|a| a["submittable"].as_bool() != Some(true) && a["sharpe"].as_f64().unwrap_or(0.0) >= 1.1)
+            .filter(|a| {
+                a["submittable"].as_bool() != Some(true)
+                    && a["sharpe"].as_f64().unwrap_or(0.0) >= 1.1
+            })
             .take(10)
             .map(to_sub_card)
             .collect();
@@ -1659,7 +1678,11 @@ async fn api_catalog_markets() -> Json<Value> {
 async fn api_catalog_counts(State(state): State<Arc<AppState>>) -> Json<Value> {
     let ds = state.brain_datasets.read().await.len();
     let tot_f = *state.brain_fields_total.read().await;
-    let fields = if tot_f > 0 { tot_f } else { state.brain_fields.read().await.len() };
+    let fields = if tot_f > 0 {
+        tot_f
+    } else {
+        state.brain_fields.read().await.len()
+    };
     let ops = state.brain_operators.read().await.len();
     Json(json!({
         "datasets": if ds > 0 { ds } else { 42 },
@@ -1691,11 +1714,18 @@ async fn fetch_and_store_brain_session(
     let mut perms: Vec<String> = Vec::new();
 
     if let Some(body) = body_opt {
-        if let Some(uid) = body.get("user").and_then(|u| u.get("id")).and_then(|v| v.as_str()) {
+        if let Some(uid) = body
+            .get("user")
+            .and_then(|u| u.get("id"))
+            .and_then(|v| v.as_str())
+        {
             user_id = Some(uid.to_string());
         }
         if let Some(arr) = body.get("permissions").and_then(|v| v.as_array()) {
-            perms = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+            perms = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
         }
     }
 
@@ -1704,22 +1734,20 @@ async fn fetch_and_store_brain_session(
         .get("https://api.worldquantbrain.com/users/self")
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(u) = resp.json::<Value>().await
     {
-        if resp.status().is_success() {
-            if let Ok(u) = resp.json::<Value>().await {
-                if let Some(id) = u.get("id").and_then(|v| v.as_str()) {
-                    user_id = Some(id.to_string());
-                }
-                if let Some(em) = u.get("email").and_then(|v| v.as_str()) {
-                    email = em.to_string();
-                }
-                let first = u.get("firstName").and_then(|v| v.as_str()).unwrap_or("");
-                let last = u.get("lastName").and_then(|v| v.as_str()).unwrap_or("");
-                let joined = format!("{} {}", first, last).trim().to_string();
-                if !joined.is_empty() {
-                    full_name = joined;
-                }
-            }
+        if let Some(id) = u.get("id").and_then(|v| v.as_str()) {
+            user_id = Some(id.to_string());
+        }
+        if let Some(em) = u.get("email").and_then(|v| v.as_str()) {
+            email = em.to_string();
+        }
+        let first = u.get("firstName").and_then(|v| v.as_str()).unwrap_or("");
+        let last = u.get("lastName").and_then(|v| v.as_str()).unwrap_or("");
+        let joined = format!("{} {}", first, last).trim().to_string();
+        if !joined.is_empty() {
+            full_name = joined;
         }
     }
 
@@ -1762,18 +1790,29 @@ fn map_brain_alpha(raw: &Value) -> Value {
     let is_stats = &raw["is"];
     let train = &raw["train"];
     let test = &raw["test"];
-    let checks = is_stats.get("checks").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    let checks = is_stats
+        .get("checks")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
     let has_fail = checks.iter().any(|c| {
         let r = c["result"].as_str().unwrap_or("");
         r == "FAIL" || r == "ERROR"
     });
-    let pending = checks.iter().any(|c| c["result"].as_str() == Some("PENDING"));
+    let pending = checks
+        .iter()
+        .any(|c| c["result"].as_str() == Some("PENDING"));
     let status = raw["status"].as_str().unwrap_or("UNSUBMITTED");
-    let submittable = status == "UNSUBMITTED" && !has_fail && is_stats["sharpe"].as_f64().unwrap_or(0.0) >= 1.25;
+    let submittable =
+        status == "UNSUBMITTED" && !has_fail && is_stats["sharpe"].as_f64().unwrap_or(0.0) >= 1.25;
     let sharpe = is_stats["sharpe"].as_f64().unwrap_or(0.0);
     let drawdown = is_stats["drawdown"].as_f64().unwrap_or(0.0);
     let returns = is_stats["returns"].as_f64().unwrap_or(0.0);
-    let calmar = if drawdown.abs() > 1e-6 { (returns / drawdown * 100.0).round() / 100.0 } else { 0.0 };
+    let calmar = if drawdown.abs() > 1e-6 {
+        (returns / drawdown * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
     let classifications: Vec<Value> = raw["classifications"]
         .as_array()
         .map(|arr| {
@@ -1829,8 +1868,15 @@ fn map_brain_alpha(raw: &Value) -> Value {
 async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let mut all_alphas = Vec::new();
     for offset in [0, 100, 200] {
-        let url = format!("https://api.worldquantbrain.com/users/self/alphas?limit=100&offset={offset}");
-        if let Ok(resp) = state.http.get(&url).timeout(std::time::Duration::from_secs(12)).send().await {
+        let url =
+            format!("https://api.worldquantbrain.com/users/self/alphas?limit=100&offset={offset}");
+        if let Ok(resp) = state
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(12))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<Value>().await {
                     if let Some(arr) = v["results"].as_array() {
@@ -1868,58 +1914,54 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         state.http.get("https://api.worldquantbrain.com/users/self/activities/simulations").timeout(std::time::Duration::from_secs(6)).send(),
     );
 
-    if let Ok(resp) = ds_res {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(arr) = v["results"].as_array() {
-                    *state.brain_datasets.write().await = arr.clone();
-                }
-            }
+    if let Ok(resp) = ds_res
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<Value>().await
+        && let Some(arr) = v["results"].as_array()
+    {
+        *state.brain_datasets.write().await = arr.clone();
+    }
+
+    if let Ok(resp) = fld_res
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<Value>().await
+    {
+        if let Some(cnt) = v["count"].as_u64() {
+            *state.brain_fields_total.write().await = cnt as usize;
+        }
+        if let Some(arr) = v["results"].as_array() {
+            let mapped: Vec<Value> = arr
+                .iter()
+                .map(|f| {
+                    json!({
+                        "field_id": f["id"],
+                        "description": f["description"],
+                        "dataset_id": f["dataset"]["id"],
+                        "dataset_name": f["dataset"]["name"],
+                        "category": f["category"]["name"],
+                        "subcategory": f["subcategory"]["name"],
+                        "type": f["type"],
+                        "coverage": f["coverage"],
+                        "user_count": f["userCount"],
+                        "alpha_count": f["alphaCount"],
+                        "region": f["region"],
+                        "delay": f["delay"],
+                        "universe": f["universe"]
+                    })
+                })
+                .collect();
+            *state.brain_fields.write().await = mapped;
         }
     }
 
-    if let Ok(resp) = fld_res {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(cnt) = v["count"].as_u64() {
-                    *state.brain_fields_total.write().await = cnt as usize;
-                }
-                if let Some(arr) = v["results"].as_array() {
-                    let mapped: Vec<Value> = arr
-                        .iter()
-                        .map(|f| {
-                            json!({
-                                "field_id": f["id"],
-                                "description": f["description"],
-                                "dataset_id": f["dataset"]["id"],
-                                "dataset_name": f["dataset"]["name"],
-                                "category": f["category"]["name"],
-                                "subcategory": f["subcategory"]["name"],
-                                "type": f["type"],
-                                "coverage": f["coverage"],
-                                "user_count": f["userCount"],
-                                "alpha_count": f["alphaCount"],
-                                "region": f["region"],
-                                "delay": f["delay"],
-                                "universe": f["universe"]
-                            })
-                        })
-                        .collect();
-                    *state.brain_fields.write().await = mapped;
-                }
-            }
-        }
-    }
-
-    if let Ok(resp) = ops_res {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                if let Some(arr) = v.as_array() {
-                    *state.brain_operators.write().await = arr.clone();
-                } else if let Some(arr) = v["results"].as_array() {
-                    *state.brain_operators.write().await = arr.clone();
-                }
-            }
+    if let Ok(resp) = ops_res
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<Value>().await
+    {
+        if let Some(arr) = v.as_array() {
+            *state.brain_operators.write().await = arr.clone();
+        } else if let Some(arr) = v["results"].as_array() {
+            *state.brain_operators.write().await = arr.clone();
         }
     }
 
@@ -1927,21 +1969,20 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
     *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
 
-    if let Ok(resp) = sim_res {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                let today_str = chrono_today_utc();
-                let mut used_today = 0;
-                if let Some(arr) = v["records"]["records"].as_array() {
-                    for row in arr {
-                        if row[0].as_str() == Some(today_str.as_str()) {
-                            used_today = row[1].as_i64().unwrap_or(0);
-                        }
-                    }
+    if let Ok(resp) = sim_res
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<Value>().await
+    {
+        let today_str = chrono_today_utc();
+        let mut used_today = 0;
+        if let Some(arr) = v["records"]["records"].as_array() {
+            for row in arr {
+                if row[0].as_str() == Some(today_str.as_str()) {
+                    used_today = row[1].as_i64().unwrap_or(0);
                 }
-                *state.sims_used_today.write().await = used_today;
             }
         }
+        *state.sims_used_today.write().await = used_today;
     }
 
     let alphas_count = state.brain_alphas.read().await.len();
@@ -1949,7 +1990,14 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let fields_count = state.brain_fields.read().await.len();
     state
         .sync
-        .record_sync_run("USA/D1/TOP3000", "ok", alphas_count, ds_count, fields_count, None)
+        .record_sync_run(
+            "USA/D1/TOP3000",
+            "ok",
+            alphas_count,
+            ds_count,
+            fields_count,
+            None,
+        )
         .await;
 }
 
@@ -2275,14 +2323,11 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
             .timeout(std::time::Duration::from_secs(6))
             .send()
             .await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<Value>().await
+            && let Some(arr) = v["pyramids"].as_array()
         {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(arr) = v["pyramids"].as_array() {
-                        mults = arr.clone();
-                    }
-                }
-            }
+            mults = arr.clone();
         }
         if let Ok(resp) = state
             .http
@@ -2290,23 +2335,23 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
             .timeout(std::time::Duration::from_secs(6))
             .send()
             .await
+            && resp.status().is_success()
+            && let Ok(v) = resp.json::<Value>().await
+            && let Some(arr) = v["pyramids"].as_array()
         {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(arr) = v["pyramids"].as_array() {
-                        alphas = arr.clone();
-                    }
-                }
-            }
+            alphas = arr.clone();
         }
         if !mults.is_empty() || !alphas.is_empty() {
             use std::collections::BTreeSet;
             let mut cat_set: BTreeSet<String> = BTreeSet::new();
             let mut col_set: BTreeSet<(String, i64)> = BTreeSet::new();
-            let mut alpha_map: std::collections::HashMap<(String, String, i64), i64> = std::collections::HashMap::new();
+            let mut alpha_map: std::collections::HashMap<(String, String, i64), i64> =
+                std::collections::HashMap::new();
             for a in &alphas {
                 if let (Some(c), Some(r), Some(d), Some(cnt)) = (
-                    a["category"]["name"].as_str().or_else(|| a["category"].as_str()),
+                    a["category"]["name"]
+                        .as_str()
+                        .or_else(|| a["category"].as_str()),
                     a["region"].as_str(),
                     a["delay"].as_i64(),
                     a["alphaCount"].as_i64(),
@@ -2318,7 +2363,9 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
             }
             for m in &mults {
                 if let (Some(c), Some(r), Some(d)) = (
-                    m["category"]["name"].as_str().or_else(|| m["category"].as_str()),
+                    m["category"]["name"]
+                        .as_str()
+                        .or_else(|| m["category"].as_str()),
                     m["region"].as_str(),
                     m["delay"].as_i64(),
                 ) {
@@ -2336,11 +2383,17 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
                 .collect();
             let mut cells: Vec<Value> = Vec::new();
             for m in &mults {
-                let c = m["category"]["name"].as_str().or_else(|| m["category"].as_str()).unwrap_or("");
+                let c = m["category"]["name"]
+                    .as_str()
+                    .or_else(|| m["category"].as_str())
+                    .unwrap_or("");
                 let r = m["region"].as_str().unwrap_or("");
                 let d = m["delay"].as_i64().unwrap_or(1);
                 let mult = m["multiplier"].as_f64().unwrap_or(1.0);
-                let cnt = alpha_map.get(&(c.to_string(), r.to_string(), d)).copied().unwrap_or(0);
+                let cnt = alpha_map
+                    .get(&(c.to_string(), r.to_string(), d))
+                    .copied()
+                    .unwrap_or(0);
                 cells.push(json!({
                     "category": c,
                     "region": r,
@@ -2428,11 +2481,13 @@ async fn api_template_lab_stats() -> Json<Value> {
     Json(json!({
         "stats": [
             {
-                "combinations": 1,
-                "fields": 1,
-                "operators": 1,
-                "problems": [],
-                "sample": ["rank(close)"]
+                "fields": [1, 1],
+                "holes": 0,
+                "limits": [3, 8],
+                "missing": [],
+                "operators": [1, 1],
+                "powerPool": [1, 1],
+                "problem": null
             }
         ]
     }))
@@ -2507,8 +2562,14 @@ async fn api_super_lab_plan() -> Json<Value> {
 }
 
 async fn api_settings_sampler_preview(Json(body): Json<Value>) -> Json<Value> {
-    let expr = body.get("expression").and_then(|v| v.as_str()).unwrap_or("rank(close)");
-    let alpha_id = body.get("alphaId").and_then(|v| v.as_str()).unwrap_or("custom");
+    let expr = body
+        .get("expression")
+        .and_then(|v| v.as_str())
+        .unwrap_or("rank(close)");
+    let alpha_id = body
+        .get("alphaId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("custom");
     Json(json!({
         "alphaId": alpha_id,
         "dataFields": [],
@@ -2521,7 +2582,15 @@ async fn api_settings_sampler_preview(Json(body): Json<Value>) -> Json<Value> {
                 "region": "USA",
                 "cost": 1,
                 "delays": [1],
-                "markets": [{ "region": "USA", "instrumentType": "EQUITY", "delay": 1, "universe": "TOP3000" }],
+                "markets": [{
+                    "region": "USA",
+                    "instrumentType": "EQUITY",
+                    "delay": 1,
+                    "universe": "TOP3000",
+                    "agentTruncation": 0.08,
+                    "coverage": 1.0,
+                    "total": 5
+                }],
                 "neutralizations": ["SUBINDUSTRY", "INDUSTRY", "SECTOR", "MARKET", "NONE"],
                 "pairs": [{ "maxTrade": "OFF", "maxPosition": "OFF" }],
                 "positionAvailable": true,
@@ -2540,7 +2609,7 @@ async fn api_settings_sampler_preview(Json(body): Json<Value>) -> Json<Value> {
             "nanHandling": "ON",
             "testPeriod": "P1Y0M"
         },
-        "totals": { "simulations": 5, "cost": 5, "cores": 5 },
+        "totals": { "batches": 1, "total": 5, "simulations": 5, "cost": 5, "cores": 5 },
         "warnings": []
     }))
 }
@@ -2576,13 +2645,11 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
         .timeout(std::time::Duration::from_secs(6))
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(u) = resp.json::<Value>().await
     {
-        if resp.status().is_success() {
-            if let Ok(u) = resp.json::<Value>().await {
-                level = u["level"].as_str().map(str::to_string);
-                genius_level = u["geniusLevel"].as_str().map(str::to_string);
-            }
-        }
+        level = u["level"].as_str().map(str::to_string);
+        genius_level = u["geniusLevel"].as_str().map(str::to_string);
     }
 
     let mut sims_ytd: Option<i64> = None;
@@ -2594,15 +2661,16 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
         .timeout(std::time::Duration::from_secs(6))
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<Value>().await
     {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                sims_ytd = v["ytd"]["value"].as_i64();
-                if let Some(arr) = v["records"]["records"].as_array() {
-                    sim_records = arr.clone();
-                    max_streak = sim_records.iter().filter(|r| r[1].as_i64().unwrap_or(0) > 0).count() as i64;
-                }
-            }
+        sims_ytd = v["ytd"]["value"].as_i64();
+        if let Some(arr) = v["records"]["records"].as_array() {
+            sim_records = arr.clone();
+            max_streak = sim_records
+                .iter()
+                .filter(|r| r[1].as_i64().unwrap_or(0) > 0)
+                .count() as i64;
         }
     }
 
@@ -2614,14 +2682,12 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
         .timeout(std::time::Duration::from_secs(6))
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(v) = resp.json::<Value>().await
     {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                subs_ytd = v["ytd"]["value"].as_i64();
-                if let Some(arr) = v["records"]["records"].as_array() {
-                    sub_records = arr.clone();
-                }
-            }
+        subs_ytd = v["ytd"]["value"].as_i64();
+        if let Some(arr) = v["records"]["records"].as_array() {
+            sub_records = arr.clone();
         }
     }
 
@@ -2643,7 +2709,8 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
             while i < bytes.len() {
                 if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
                     let start = i;
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
                         i += 1;
                     }
                     let tok = &expr[start..i];
@@ -2653,7 +2720,14 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
                     }
                     if j < bytes.len() && bytes[j] == b'(' {
                         uniq_ops.insert(tok.to_string());
-                    } else if tok != "true" && tok != "false" && tok != "subindustry" && tok != "industry" && tok != "sector" && tok != "market" && tok != "country" {
+                    } else if tok != "true"
+                        && tok != "false"
+                        && tok != "subindustry"
+                        && tok != "industry"
+                        && tok != "sector"
+                        && tok != "market"
+                        && tok != "country"
+                    {
                         alpha_fields.insert(tok.to_string());
                         uniq_fields.insert(tok.to_string());
                     }
@@ -2695,7 +2769,9 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
             if let Ok(v) = resp.json::<Value>().await {
                 consultant_eligible = true;
                 let cur = &v["performance"]["current"];
-                value_factor = cur["valueFactor"].as_f64().or_else(|| v["valueFactor"].as_f64());
+                value_factor = cur["valueFactor"]
+                    .as_f64()
+                    .or_else(|| v["valueFactor"].as_f64());
                 osmosis = cur["combinedOsmosisPerformance"]
                     .as_f64()
                     .or_else(|| v["combinedOsmosisPerformance"].as_f64())
@@ -2712,7 +2788,10 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
                 community_points = cur["communityActivity"]
                     .as_f64()
                     .or_else(|| v["communityActivity"].as_f64());
-                if let Some(gl) = v["geniusLevel"].as_str().or_else(|| cur["geniusLevel"].as_str()) {
+                if let Some(gl) = v["geniusLevel"]
+                    .as_str()
+                    .or_else(|| cur["geniusLevel"].as_str())
+                {
                     genius_level = Some(gl.to_string());
                 }
             }
@@ -2807,21 +2886,22 @@ async fn api_submission_performance(State(state): State<Arc<AppState>>) -> Json<
         }));
     }
 
-    let mut combined_map: std::collections::BTreeMap<String, (f64, f64)> = std::collections::BTreeMap::new();
+    let mut combined_map: std::collections::BTreeMap<String, (f64, f64)> =
+        std::collections::BTreeMap::new();
     for h in handles {
-        if let Ok((drag_ratio, Some(v))) = h.await {
-            if let Some(records) = v["records"].as_array() {
-                let step = (records.len() / 60).max(1);
-                for (idx, row) in records.iter().enumerate() {
-                    if idx % step != 0 && idx != records.len() - 1 {
-                        continue;
-                    }
-                    if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
-                        let ac = row[2].as_f64().unwrap_or(p * (1.0 - drag_ratio));
-                        let entry = combined_map.entry(d.to_string()).or_insert((0.0, 0.0));
-                        entry.0 += p;
-                        entry.1 += ac;
-                    }
+        if let Ok((drag_ratio, Some(v))) = h.await
+            && let Some(records) = v["records"].as_array()
+        {
+            let step = (records.len() / 60).max(1);
+            for (idx, row) in records.iter().enumerate() {
+                if idx % step != 0 && idx != records.len() - 1 {
+                    continue;
+                }
+                if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
+                    let ac = row[2].as_f64().unwrap_or(p * (1.0 - drag_ratio));
+                    let entry = combined_map.entry(d.to_string()).or_insert((0.0, 0.0));
+                    entry.0 += p;
+                    entry.1 += ac;
                 }
             }
         }
@@ -2843,4 +2923,317 @@ async fn api_submission_performance(State(state): State<Arc<AppState>>) -> Json<
         "submissions": out_subs,
         "series": series
     }))
+}
+
+async fn api_not_found() -> error::AppError {
+    error::AppError::NotFound("API route not found".into())
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
+    let static_files = ServeDir::new("web").fallback(ServeFile::new("web/index.html"));
+
+    Router::new()
+        .route("/ws", get(ws_handler))
+        .route("/api/health", get(|| async { "ok" }))
+        .route("/api/today", get(api_today))
+        .route("/api/today/bar", get(api_today_bar))
+        .route("/api/today/run", post(api_empty_ok))
+        .route("/api/quarter", get(api_quarter))
+        .route("/api/quarter/operators", get(api_operators))
+        .route("/api/simulations/engine", get(api_engine))
+        .route("/api/simulations/active", get(api_active_sims))
+        .route(
+            "/api/preferences",
+            get(api_preferences).patch(api_preferences_patch),
+        )
+        .route(
+            "/api/preferences/tag-groups",
+            get(api_tag_groups)
+                .put(api_tag_groups)
+                .patch(api_tag_groups),
+        )
+        .route(
+            "/api/preferences/correlation-breaker",
+            get(api_empty_obj).put(api_empty_obj).patch(api_empty_obj),
+        )
+        .route(
+            "/api/preferences/super-lab",
+            get(api_empty_obj).put(api_empty_obj).patch(api_empty_obj),
+        )
+        .route("/api/update", get(api_update))
+        .route("/api/lab-tasks", get(api_lab_tasks))
+        .route("/api/lab-tasks/submittable", get(api_lab_tasks_submittable))
+        .route(
+            "/api/lab-tasks/power-pool-correlation",
+            post(api_power_pool_correlation),
+        )
+        .route("/api/tasks", get(api_tasks))
+        .route("/api/vault", get(api_vault))
+        .route("/api/vault/alphas/query", post(api_vault_alphas_query))
+        .route("/api/vault/alphas/group", post(api_vault_alphas_group))
+        .route("/api/vault/alphas/after-cost", post(api_vault_after_cost))
+        .route(
+            "/api/vault/alphas/{alpha_id}/detail",
+            get(api_vault_alpha_detail),
+        )
+        .route("/api/vault/alphas/{alpha_id}/pnl", get(api_vault_alpha_pnl))
+        .route("/api/vault/submittable", get(api_vault_submittable))
+        .route("/api/vault/sync", post(api_empty_obj))
+        .route("/api/vault/download-pnl", post(api_empty_obj))
+        .route("/api/vault/import-tagged", post(api_empty_obj))
+        .route("/api/alphas/summary", get(api_alphas_summary))
+        .route("/api/alphas/tags", get(api_alphas_tags))
+        .route("/api/alphas/{alpha_id}", get(api_alpha_info))
+        .route("/api/portfolio/members", get(api_portfolio_members))
+        .route("/api/portfolio/compute", post(api_portfolio_compute))
+        .route("/api/portfolio/markdown", post(api_empty_obj))
+        .route("/api/portfolio/sync", post(api_empty_obj))
+        .route("/api/auth/login", post(api_auth_login))
+        .route("/api/auth/verify", post(api_auth_verify))
+        .route("/api/auth/logout", post(api_auth_logout))
+        .route("/api/auth/settings-options", post(api_settings_options))
+        .route("/api/catalog/scopes", get(api_catalog_scopes))
+        .route("/api/catalog/size", get(api_catalog_size))
+        .route("/api/catalog/markets", get(api_catalog_markets))
+        .route("/api/catalog/counts", get(api_catalog_counts))
+        .route("/api/catalog/stats", get(api_catalog_stats))
+        .route("/api/catalog/facets", post(api_catalog_facets))
+        .route("/api/catalog/fields", post(api_catalog_fields))
+        .route("/api/catalog/datasets", get(api_catalog_datasets))
+        .route("/api/catalog/tree", get(api_catalog_tree))
+        .route("/api/catalog/pyramids", get(api_catalog_pyramids))
+        .route("/api/catalog/field-search", get(api_empty_arr))
+        .route("/api/llm/keys", get(api_llm_keys).post(api_llm_keys_add))
+        .route("/api/llm/keys/check", post(api_empty_arr))
+        .route(
+            "/api/llm/keys/{id}",
+            axum::routing::put(api_llm_keys_update).delete(api_llm_keys_delete),
+        )
+        .route("/api/llm/keys/{id}/check", post(api_llm_keys_check))
+        .route("/api/llm/custom-connect", post(api_empty_ok))
+        .route(
+            "/api/llm/models",
+            get(api_llm_models)
+                .put(api_llm_models_set)
+                .delete(api_llm_models_del),
+        )
+        .route("/api/llm/providers", get(api_llm_providers))
+        .route(
+            "/api/llm/providers/{provider}/models",
+            get(api_llm_provider_models),
+        )
+        .route("/api/llm/prompts", get(api_llm_prompts))
+        .route("/api/chat", post(api_chat))
+        .route("/api/chat/options", get(api_chat_options))
+        .route(
+            "/api/chat/threads",
+            get(api_chat_threads).delete(api_chat_threads_clear),
+        )
+        .route("/api/search-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/template-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/template-lab/options", get(api_template_lab_options))
+        .route(
+            "/api/template-lab/templates",
+            get(api_template_lab_templates),
+        )
+        .route("/api/template-lab/stats", post(api_template_lab_stats))
+        .route("/api/evolution-lab", get(api_empty_obj).post(api_empty_obj))
+        .route("/api/evolution-lab/options", get(api_evolution_lab_options))
+        .route(
+            "/api/evolution-lab/preview",
+            post(api_evolution_lab_preview),
+        )
+        .route(
+            "/api/power-pool-lab",
+            get(api_empty_obj).post(api_empty_obj),
+        )
+        .route(
+            "/api/power-pool-lab/options",
+            get(api_power_pool_lab_options),
+        )
+        .route(
+            "/api/power-pool-lab/preview",
+            post(api_power_pool_lab_preview),
+        )
+        .route("/api/remix-lab", get(api_empty_obj).post(api_empty_obj))
+        .route(
+            "/api/super-lab/plan",
+            get(api_super_lab_plan).post(api_super_lab_plan),
+        )
+        .route(
+            "/api/super-lab/tasks",
+            get(api_empty_arr).post(api_empty_obj),
+        )
+        .route(
+            "/api/tools/settings-sampler",
+            get(api_empty_obj).post(api_empty_obj),
+        )
+        .route(
+            "/api/tools/settings-sampler/preview",
+            post(api_settings_sampler_preview),
+        )
+        .route(
+            "/api/tools/correlation-breaker",
+            get(api_empty_obj).post(api_empty_obj),
+        )
+        .route(
+            "/api/tools/fields-sampler",
+            get(api_empty_obj).post(api_empty_obj),
+        )
+        .route(
+            "/api/tools/paste-alphas",
+            get(api_empty_obj).post(api_empty_obj),
+        )
+        .route("/api/competitions", get(api_competitions))
+        .route("/api/account/genius", get(api_account_genius))
+        .route(
+            "/api/account/submission-performance",
+            get(api_submission_performance),
+        )
+        .route("/api/goals", get(get_goal).post(set_goal))
+        .route("/api/alphas", get(list_alphas))
+        .route("/api/validate", post(validate_expr))
+        .route("/api/{*rest}", any(api_not_found))
+        .layer(middleware::from_fn(no_store_api))
+        .layer(TraceLayer::new_for_http())
+        .fallback_service(static_files)
+        .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    async fn test_state() -> Arc<AppState> {
+        let db_path = std::env::temp_dir().join(format!(
+            "alphalabs_test_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let db = db::Database::connect(&db_path).await.expect("test sqlite");
+        let http = reqwest::Client::builder().build().expect("reqwest client");
+        let brain = brain::BrainClient::new(http.clone());
+        let sync = sync::SyncEngine::new(brain.clone(), db.clone());
+        Arc::new(AppState {
+            db,
+            brain,
+            sync,
+            goal: RwLock::new(ResearchGoal {
+                mode: GoalMode::Quarter,
+                scope: "Q4".into(),
+                target_alphas: 30,
+                target_sharpe: 2.0,
+                submitted: 12,
+            }),
+            alphas: RwLock::new(vec![]),
+            http,
+            signed_in: RwLock::new(false),
+            email: RwLock::new(String::new()),
+            password: RwLock::new(None),
+            user_id: RwLock::new(None),
+            full_name: RwLock::new(String::new()),
+            permissions: RwLock::new(vec![]),
+            verification_url: RwLock::new(None),
+            llm_keys: RwLock::new(vec![]),
+            llm_models: RwLock::new(vec![]),
+            brain_alphas: RwLock::new(vec![]),
+            brain_datasets: RwLock::new(vec![]),
+            brain_fields: RwLock::new(vec![]),
+            brain_operators: RwLock::new(vec![]),
+            brain_fields_total: RwLock::new(0),
+            sims_used_today: RwLock::new(0),
+            sims_limit: RwLock::new(400),
+            chat_history: RwLock::new(vec![]),
+            competitions: vec![],
+        })
+    }
+
+    #[tokio::test]
+    async fn health_returns_ok() {
+        let app = build_router(test_state().await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"ok");
+    }
+
+    #[tokio::test]
+    async fn unknown_api_route_returns_404() {
+        let app = build_router(test_state().await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn settings_sampler_preview_returns_valid_market_rows() {
+        let app = build_router(test_state().await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tools/settings-sampler/preview")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"expressions":["rank(close)"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            val["regions"][0]["markets"]
+                .as_array()
+                .is_some_and(|m| !m.is_empty())
+        );
+        assert!(val["regions"][0]["markets"][0]["agentTruncation"].is_number());
+        assert!(val["totals"]["batches"].is_number());
+    }
+
+    #[tokio::test]
+    async fn template_lab_stats_returns_tuple_arrays() {
+        let app = build_router(test_state().await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/template-lab/stats")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"region":"USA","delay":1,"templates":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        let stat = &val["stats"][0];
+        assert!(stat["limits"].as_array().is_some_and(|a| a.len() == 2));
+        assert!(stat["fields"].as_array().is_some_and(|a| a.len() == 2));
+        assert!(stat["operators"].as_array().is_some_and(|a| a.len() == 2));
+        assert!(stat["missing"].is_array());
+    }
 }

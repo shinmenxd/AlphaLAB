@@ -82,7 +82,11 @@ impl BrainClient {
         }
     }
 
-    pub async fn authenticate(&self, email: &str, password: &str) -> Result<LoginOutcome, AppError> {
+    pub async fn authenticate(
+        &self,
+        email: &str,
+        password: &str,
+    ) -> Result<LoginOutcome, AppError> {
         let url = Self::resolve_brain_url("/authentication");
         let resp = self
             .http
@@ -107,7 +111,8 @@ impl BrainClient {
             .map(Self::resolve_brain_url);
 
         if status.is_success() {
-            self.set_credentials(email.to_string(), password.to_string()).await;
+            self.set_credentials(email.to_string(), password.to_string())
+                .await;
             let body = resp.json::<BrainAuthBody>().await.ok();
             let mut user_id = body.as_ref().and_then(|b| b.user.as_ref()?.id.clone());
             let permissions = body.map(|b| b.permissions).unwrap_or_default();
@@ -158,7 +163,8 @@ impl BrainClient {
                 .map(|s| s.split('&').next().unwrap_or(s).to_string())
                 .unwrap_or_else(|| verification_url.clone());
 
-            self.set_credentials(email.to_string(), password.to_string()).await;
+            self.set_credentials(email.to_string(), password.to_string())
+                .await;
             tracing::info!(inquiry = %inquiry, "BRAIN requires Persona verification");
             return Ok(LoginOutcome::PersonaRequired {
                 verification_url,
@@ -233,7 +239,12 @@ impl BrainClient {
                     .unwrap_or_else(|| backoff_secs(attempt));
 
                 if attempt < MAX_RETRIES {
-                    tracing::warn!(path, attempt, retry_after, "BRAIN rate limited; backing off");
+                    tracing::warn!(
+                        path,
+                        attempt,
+                        retry_after,
+                        "BRAIN rate limited; backing off"
+                    );
                     tokio::time::sleep(Duration::from_secs(retry_after.min(10))).await;
                     continue;
                 }
@@ -256,7 +267,9 @@ impl BrainClient {
             )));
         }
 
-        Err(AppError::Upstream(format!("{method} {path} exhausted retries")))
+        Err(AppError::Upstream(format!(
+            "{method} {path} exhausted retries"
+        )))
     }
 
     async fn try_refresh_session(&self) -> bool {

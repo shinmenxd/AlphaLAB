@@ -121,9 +121,15 @@ mod tests {
     #[test]
     fn classifies_tiers_correctly() {
         assert_eq!(classify_alpha(true, true, Some(0.41)), AlphaTier::PowerPool);
-        assert_eq!(classify_alpha(true, false, Some(0.64)), AlphaTier::PowerPool);
+        assert_eq!(
+            classify_alpha(true, false, Some(0.64)),
+            AlphaTier::PowerPool
+        );
         assert_eq!(classify_alpha(true, false, None), AlphaTier::Regular);
-        assert_eq!(classify_alpha(false, true, Some(0.20)), AlphaTier::Unsubmittable);
+        assert_eq!(
+            classify_alpha(false, true, Some(0.20)),
+            AlphaTier::Unsubmittable
+        );
     }
 
     #[test]
