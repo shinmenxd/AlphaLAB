@@ -275,6 +275,13 @@ async fn main() -> anyhow::Result<()> {
         vec![]
     };
 
+    let initial_limit = if saved.permissions.len() == 1 && saved.permissions[0] == "TUTORIAL" {
+        400
+    } else if !saved.permissions.is_empty() {
+        1800
+    } else {
+        400
+    };
     let state = Arc::new(AppState {
         db,
         brain,
@@ -304,7 +311,7 @@ async fn main() -> anyhow::Result<()> {
         brain_markets: RwLock::new(vec![]),
         brain_fields_total: RwLock::new(0),
         sims_used_today: RwLock::new(0),
-        sims_limit: RwLock::new(400),
+        sims_limit: RwLock::new(initial_limit),
         chat_history: RwLock::new(load_chat_history()),
         competitions: vec![
             CompetitionInfo {
@@ -356,12 +363,62 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn eastern_date_and_reset_secs() -> (String, i64) {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    // Standard EST is UTC-5; EDT (March 2nd Sunday to Nov 1st Sunday) is UTC-4.
+    let utc_days = unix_secs.div_euclid(86400);
+    let (_yr, mo, dy) = civil_from_days(utc_days);
+    let is_dst = (mo > 3 && mo < 11) || (mo == 3 && dy >= 10) || (mo == 11 && dy < 3);
+    let offset_secs = if is_dst { -4 * 3600 } else { -5 * 3600 };
+    let eastern_secs = unix_secs + offset_secs;
+    let eastern_days = eastern_secs.div_euclid(86400);
+    let secs_in_day = eastern_secs.rem_euclid(86400);
+    let reset_secs = (86400 - secs_in_day).max(1);
+    let (ey, em, ed) = civil_from_days(eastern_days);
+    (format!("{ey:04}-{em:02}-{ed:02}"), reset_secs)
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let yr = y + if m <= 2 { 1 } else { 0 };
+    (yr, m, d)
+}
+
+async fn compute_simulation_quota(state: &AppState) -> (i64, i64, i64, bool, i64) {
+    let (_, default_reset) = eastern_date_and_reset_secs();
+    let base_limit = *state.sims_limit.read().await;
+    let base_used = *state.sims_used_today.read().await;
+    let snap = state.brain.quota().await;
+    let reset_secs = snap.reset_secs.map(|r| r as i64).unwrap_or(default_reset);
+    if let Some(rem) = snap.remaining {
+        let lim = snap.limit.unwrap_or(base_limit);
+        let rem_i = rem as i64;
+        let used_i = (lim - rem_i).max(0);
+        (lim, used_i, rem_i, true, reset_secs)
+    } else {
+        let rem_i = (base_limit - base_used).max(0);
+        (base_limit, base_used, rem_i, false, reset_secs)
+    }
+}
+
 async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
     let signed_in = *state.signed_in.read().await;
     let email = state.email.read().await.clone();
     let user_id = state.user_id.read().await.clone();
     let full_name = state.full_name.read().await.clone();
     let permissions = state.permissions.read().await.clone();
+    let verification_url = state.verification_url.read().await.clone();
     let keys = state.llm_keys.read().await;
     let total_keys = keys.len();
     let enabled_keys = keys.iter().filter(|k| k.enabled).count();
@@ -373,9 +430,24 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             state.brain_fields.read().await.len()
         }
     };
-    let sim_used = *state.sims_used_today.read().await;
-    let sim_limit = *state.sims_limit.read().await;
-    let sim_remaining = (sim_limit - sim_used).max(0);
+    let primary_scope = {
+        let markets = state.brain_markets.read().await;
+        if let Some(m) = markets
+            .iter()
+            .find(|m| m["fields"].as_u64().unwrap_or(0) > 0)
+        {
+            format!(
+                "EQUITY/{}/D{}/{}",
+                m["region"].as_str().unwrap_or("USA"),
+                m["delay"].as_i64().unwrap_or(1),
+                m["universe"].as_str().unwrap_or("TOP3000")
+            )
+        } else {
+            "EQUITY/USA/D1/TOP3000".to_string()
+        }
+    };
+    let (sim_limit, sim_used, sim_remaining, exact, resets_in) =
+        compute_simulation_quota(&state).await;
     Json(json!({
         "step": if signed_in { "ready" } else { "sign-in" },
         "you": {
@@ -384,8 +456,8 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "userId": user_id,
             "fullName": if full_name.is_empty() { Value::Null } else { json!(full_name) },
             "permissions": permissions,
-            "canRunTenAtOnce": true,
-            "verificationUrl": null
+            "canRunTenAtOnce": permissions.iter().any(|p| p == "MULTI_SIMULATION"),
+            "verificationUrl": verification_url
         },
         "simulations": {
             "limit": sim_limit,
@@ -393,8 +465,8 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "remaining": sim_remaining,
             "queued": 0,
             "unspoken": sim_remaining,
-            "exact": true,
-            "resetsInSeconds": 64800,
+            "exact": exact,
+            "resetsInSeconds": resets_in,
             "resetsAt": "midnight US Eastern",
             "engine": engine_json(),
             "headline": format!("{sim_remaining} simulations remaining today on the pure-Rust engine.")
@@ -408,11 +480,11 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "headline": "Pure-Rust Axum backend active."
         },
         "catalog": {
-            "scope": "EQUITY/USA/D1/TOP3000",
-            "synced": true,
+            "scope": primary_scope,
+            "synced": field_count > 0,
             "fields": field_count,
             "running": null,
-            "anySynced": true
+            "anySynced": field_count > 0
         }
     }))
 }
@@ -525,9 +597,7 @@ async fn api_lab_tasks() -> Json<Value> {
 async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
     let signed_in = *state.signed_in.read().await;
     let full_name = state.full_name.read().await.clone();
-    let sim_used = *state.sims_used_today.read().await;
-    let sim_limit = *state.sims_limit.read().await;
-    let sim_remaining = (sim_limit - sim_used).max(0);
+    let (sim_limit, _, sim_remaining, exact, resets_in) = compute_simulation_quota(&state).await;
     Json(json!({
         "signedIn": signed_in,
         "fullName": if full_name.is_empty() { Value::Null } else { json!(full_name) },
@@ -535,10 +605,10 @@ async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
         "simulations": {
             "remaining": sim_remaining,
             "limit": sim_limit,
-            "exact": true,
+            "exact": exact,
             "queued": 0
         },
-        "resetsInSeconds": 64800
+        "resetsInSeconds": resets_in
     }))
 }
 
@@ -1975,14 +2045,7 @@ async fn fetch_and_store_brain_session(
         }
     }
 
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/users/self")
-        .send()
-        .await
-        && resp.status().is_success()
-        && let Ok(u) = resp.json::<Value>().await
-    {
+    if let Ok(u) = state.brain.get_json::<Value>("/users/self").await {
         if let Some(id) = u.get("id").and_then(|v| v.as_str()) {
             user_id = Some(id.to_string());
         }
@@ -2018,6 +2081,8 @@ async fn fetch_and_store_brain_session(
         state.sync.clear_local_data().await;
     }
 
+    let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
+    *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
     *state.signed_in.write().await = true;
     *state.email.write().await = email.clone();
     *state.password.write().await = final_pw.clone();
@@ -2400,7 +2465,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
 
     if let Ok(v) = sim_res {
-        let today_str = chrono_today_utc();
+        let (today_str, _) = eastern_date_and_reset_secs();
         let mut used_today = 0;
         if let Some(arr) = v["records"]["records"].as_array() {
             for row in arr {
@@ -2467,6 +2532,18 @@ async fn api_auth_login(
             full_name,
             permissions,
         }) => {
+            let prev_email = state.email.read().await.clone();
+            if !prev_email.is_empty() && !prev_email.eq_ignore_ascii_case(&resolved_email) {
+                state.brain_alphas.write().await.clear();
+                state.brain_datasets.write().await.clear();
+                state.brain_fields.write().await.clear();
+                state.brain_operators.write().await.clear();
+                state.brain_markets.write().await.clear();
+                *state.brain_fields_total.write().await = 0;
+                state.sync.clear_local_data().await;
+            }
+            let is_tutorial_only = permissions.len() == 1 && permissions[0] == "TUTORIAL";
+            *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 1800 };
             *state.signed_in.write().await = true;
             *state.email.write().await = resolved_email.clone();
             *state.password.write().await = Some(password.clone());
@@ -3779,5 +3856,12 @@ mod tests {
                 ("CHN".into(), 1, "TOP2000U".into()),
             ]
         );
+    }
+
+    #[test]
+    fn eastern_date_and_reset_secs_is_valid() {
+        let (date, reset) = eastern_date_and_reset_secs();
+        assert_eq!(date.len(), 10);
+        assert!(reset >= 1 && reset <= 86400);
     }
 }
