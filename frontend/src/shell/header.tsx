@@ -97,9 +97,6 @@ export function Header({ you }: { you: Today['you'] }) {
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
-        <div className="hidden shrink-0 xl:flex">
-          <HeaderCores />
-        </div>
         <HistoryNav />
         {current && (
           <span className="hidden min-w-0 items-center gap-2 text-[13px] text-ink-subtle 2xl:inline-flex">
