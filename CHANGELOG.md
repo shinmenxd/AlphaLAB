@@ -29,6 +29,18 @@ previous releases shipped as v1.0.0/v1.1.0 while the workspace reported
 - Graceful degradation if `fastexpr.wasm` fails to load (see
   `docs/fastexpr-wasm.md`).
 
+### Fixed
+- Task results screen no longer crashes on a completed task:
+  `GET /api/lab-tasks/{id}/top` now returns the full ranked-alpha
+  contract (`refusedBy`, `failedChecks`, `submittable`, `quick`,
+  `value`, …) with the metrics stored on each result, instead of
+  omitting fields and reading a nested metrics object that was never
+  written. The submittable and vault-submittable lists got the same
+  treatment, and `/top` honours limits up to the frontend's 5000.
+- Mobile layout: below the `md` breakpoint the sidebar stays on its
+  icon rail instead of taking 248px of a phone screen, and the page
+  no longer scrolls sideways.
+
 ### Changed
 - Single frontend lockfile: npm (`package-lock.json`); the pnpm
   lockfile and workspace file were removed.

@@ -92,7 +92,7 @@ function Workspace({ you }: { you: Today['you'] }) {
         {inDesktop && <DesktopNotifications />}
         <PauseAlerts />
         <VerificationBanner />
-        <main className="min-h-0 flex-1 overflow-auto">
+        <main className="min-h-0 min-w-0 flex-1 overflow-auto max-md:overflow-x-hidden">
           <Suspense fallback={<ScreenSkeleton />}>
             <Outlet />
           </Suspense>

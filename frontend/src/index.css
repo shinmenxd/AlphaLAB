@@ -862,6 +862,16 @@
     background: color-mix(in oklab, var(--spec-surface-3) 55%, transparent);
   }
 
+  /* Phones: the page itself never scrolls sideways; wide tables keep
+     scrolling inside their own containers. */
+  @media (max-width: 767px) {
+    html,
+    body {
+      max-width: 100%;
+      overflow-x: clip;
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     *,
     ::before,

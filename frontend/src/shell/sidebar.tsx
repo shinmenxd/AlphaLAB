@@ -12,7 +12,13 @@ import {
   SettingsIcon,
   ShieldCheckIcon,
 } from 'lucide-react'
-import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react'
+import {
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import { toast } from 'sonner'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
@@ -95,6 +101,23 @@ export const useSidebarHidden = create<{
   ),
 )
 
+const NARROW_QUERY = '(max-width: 767px)'
+
+/** Below md the labelled sidebar would leave almost no room for content
+ * (248px of a 390px phone), so it stays on the icon rail there whatever
+ * width was stored on desktop. */
+function useNarrowViewport() {
+  return useSyncExternalStore(
+    (onChange) => {
+      const query = window.matchMedia(NARROW_QUERY)
+      query.addEventListener('change', onChange)
+      return () => query.removeEventListener('change', onChange)
+    },
+    () => window.matchMedia(NARROW_QUERY).matches,
+    () => false,
+  )
+}
+
 export const SIDEBAR_SHORTCUT = `${MOD}B`
 
 export function SidebarToggle() {
@@ -133,6 +156,7 @@ export function Sidebar({
   onMouseLeave?: (() => void) | undefined
 }) {
   const toggle = useSidebarHidden((s) => s.toggle)
+  const narrow = useNarrowViewport()
   const storedWidth = useSidebarHidden((s) => s.width)
   const setWidth = useSidebarHidden((s) => s.setWidth)
   const setHidden = useSidebarHidden((s) => s.setHidden)
@@ -191,9 +215,10 @@ export function Sidebar({
     window.addEventListener('pointercancel', finish)
   }
 
-  const effectiveCollapsed = dragWidth !== null ? dragWidth < 120 : collapsed
-  const effectiveWidth =
-    dragWidth !== null
+  const effectiveCollapsed = narrow || (dragWidth !== null ? dragWidth < 120 : collapsed)
+  const effectiveWidth = narrow
+    ? SIDEBAR_COLLAPSED_WIDTH
+    : dragWidth !== null
       ? dragWidth
       : collapsed
         ? SIDEBAR_COLLAPSED_WIDTH
@@ -226,16 +251,26 @@ export function Sidebar({
     >
       {effectiveCollapsed ? (
         <div className="flex h-12 shrink-0 items-center justify-center">
-          <Tooltip content="Expand sidebar">
-            <button
-              type="button"
-              aria-label="Expand sidebar"
-              onClick={toggle}
-              className="flex size-9 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-surface-2/80"
+          {narrow ? (
+            <Link
+              to="/dashboard"
+              aria-label="AlphaLAB home"
+              className="flex size-9 items-center justify-center rounded-lg transition-colors hover:bg-surface-2/80"
             >
               <AlphaLabMark className="h-[19px] w-[25px] text-ink" />
-            </button>
-          </Tooltip>
+            </Link>
+          ) : (
+            <Tooltip content="Expand sidebar">
+              <button
+                type="button"
+                aria-label="Expand sidebar"
+                onClick={toggle}
+                className="flex size-9 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-surface-2/80"
+              >
+                <AlphaLabMark className="h-[19px] w-[25px] text-ink" />
+              </button>
+            </Tooltip>
+          )}
         </div>
       ) : (
         <div
@@ -256,23 +291,27 @@ export function Sidebar({
             effectiveCollapsed ? 'items-center py-2.5' : 'py-2.5',
           )}
         >
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Drag to resize or collapse sidebar"
-            title="Drag right to open, drag left to close (double-click to toggle)"
-            onPointerDown={startDrag}
-            onDoubleClick={toggle}
-            className="group/drag absolute inset-y-3 -right-1.5 z-30 flex w-3 cursor-col-resize items-center justify-center touch-none select-none"
-          >
-            <span
-              aria-hidden
-              className={cn(
-                'h-full w-[2px] rounded-full transition-colors',
-                dragWidth !== null ? 'bg-primary' : 'bg-transparent group-hover/drag:bg-primary/65',
-              )}
-            />
-          </div>
+          {!narrow && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Drag to resize or collapse sidebar"
+              title="Drag right to open, drag left to close (double-click to toggle)"
+              onPointerDown={startDrag}
+              onDoubleClick={toggle}
+              className="group/drag absolute inset-y-3 -right-1.5 z-30 flex w-3 cursor-col-resize items-center justify-center touch-none select-none"
+            >
+              <span
+                aria-hidden
+                className={cn(
+                  'h-full w-[2px] rounded-full transition-colors',
+                  dragWidth !== null
+                    ? 'bg-primary'
+                    : 'bg-transparent group-hover/drag:bg-primary/65',
+                )}
+              />
+            </div>
+          )}
 
           <nav
             aria-label="Main"
@@ -388,7 +427,9 @@ export function AccountMenu({ you }: { you: Today['you'] }) {
             <span className="num flex size-6 shrink-0 items-center justify-center rounded-pill bg-primary text-[11px] font-semibold text-on-primary">
               {initials}
             </span>
-            <span className="max-w-36 truncate text-caption font-medium text-ink">{name}</span>
+            <span className="max-w-36 truncate text-caption font-medium text-ink max-sm:hidden">
+              {name}
+            </span>
             <ChevronsUpDownIcon className="size-3.5 shrink-0 text-ink-subtle" aria-hidden />
           </button>
         }

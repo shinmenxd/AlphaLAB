@@ -92,7 +92,7 @@ export function Header({ you }: { you: Today['you'] }) {
     <header
       data-tauri-drag-region={inDesktop ? 'deep' : undefined}
       className={cn(
-        'flex h-12 shrink-0 items-center justify-between gap-3 bg-canvas/90 px-4 backdrop-blur-sm',
+        'flex h-12 shrink-0 items-center justify-between gap-3 bg-canvas/90 px-3 backdrop-blur-sm sm:px-4',
         inDesktop && !onMac && 'pr-0',
       )}
     >

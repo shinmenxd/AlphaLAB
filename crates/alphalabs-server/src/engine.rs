@@ -1520,7 +1520,15 @@ pub fn apply_run_result(
     });
     if let Some(metrics) = metrics {
         for key in [
-            "sharpe", "fitness", "turnover", "returns", "drawdown", "margin",
+            "sharpe",
+            "fitness",
+            "turnover",
+            "returns",
+            "drawdown",
+            "margin",
+            "longCount",
+            "shortCount",
+            "checks",
         ] {
             result[key] = metrics[key].clone();
         }

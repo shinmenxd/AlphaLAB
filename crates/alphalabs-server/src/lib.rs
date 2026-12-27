@@ -1817,29 +1817,211 @@ async fn api_lab_task_delete(
     Json(json!({ "id": id, "removed": true }))
 }
 
+/// One row of the frontend's `RankedAlpha` / `TaskAlpha` contract.
+///
+/// Task results store their metrics flat on the result row (see
+/// `engine::apply_run_result`); a synced BRAIN alpha stores the same
+/// figures flat too. This reads both, preferring the result's own stored
+/// figures, and fills every field the frontend requires with an honest
+/// default (empty array / false / null) when nothing was stored — never
+/// an invented figure. `number` is the row's 1-based position in its
+/// task (or in the synced pool).
+fn ranked_alpha_row(number: usize, result: &Value, stored: Option<&Value>) -> Value {
+    let pick = |key: &str| -> Value {
+        for source in [Some(result), stored] {
+            let Some(source) = source else { continue };
+            if source[key].is_number() {
+                return source[key].clone();
+            }
+            // Legacy rows nested their metrics; current ones are flat.
+            if source["metrics"][key].is_number() {
+                return source["metrics"][key].clone();
+            }
+        }
+        Value::Null
+    };
+    let flag = |key: &str| -> Option<bool> {
+        result[key]
+            .as_bool()
+            .or_else(|| stored.and_then(|a| a[key].as_bool()))
+    };
+    let checks: Vec<Value> = [Some(result), stored]
+        .into_iter()
+        .flatten()
+        .find_map(|source| {
+            source["checks"]
+                .as_array()
+                .filter(|c| !c.is_empty())
+                .cloned()
+        })
+        .unwrap_or_default();
+    let check_names = |wanted: &[&str]| -> Vec<Value> {
+        checks
+            .iter()
+            .filter(|c| wanted.contains(&c["result"].as_str().unwrap_or("")))
+            .filter_map(|c| c["name"].as_str().map(|name| json!(name)))
+            .collect()
+    };
+    let stored_names = |key: &str| -> Option<Vec<Value>> {
+        [Some(result), stored]
+            .into_iter()
+            .flatten()
+            .find_map(|source| {
+                source[key].as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|name| json!(name)))
+                        .collect()
+                })
+            })
+    };
+    let failed_checks = if checks.is_empty() {
+        stored_names("failedChecks").unwrap_or_default()
+    } else {
+        check_names(&["FAIL", "ERROR"])
+    };
+    let refused_by = stored_names("refusedBy").unwrap_or_else(|| failed_checks.clone());
+    let pending = if checks.is_empty() {
+        flag("pending").unwrap_or(false)
+    } else {
+        checks
+            .iter()
+            .any(|c| c["result"].as_str() == Some("PENDING"))
+    };
+    let errored = result["error"].as_str().is_some_and(|e| !e.is_empty())
+        || flag("errored").unwrap_or(false)
+        || checks.iter().any(|c| c["result"].as_str() == Some("ERROR"));
+    let submitted = flag("submitted").unwrap_or_else(|| {
+        stored.is_some_and(|a| {
+            a["status"].as_str() == Some("ACTIVE")
+                || a["dateSubmitted"].as_str().is_some_and(|d| !d.is_empty())
+        })
+    });
+    // Same rule the BRAIN sync applies: checks came back and none failed.
+    let submittable =
+        flag("submittable").unwrap_or(!checks.is_empty() && failed_checks.is_empty() && !submitted);
+    let metrics = json!({
+        "sharpe": pick("sharpe"),
+        "fitness": pick("fitness"),
+        "turnover": pick("turnover"),
+        "returns": pick("returns"),
+        "drawdown": pick("drawdown"),
+        "margin": pick("margin"),
+    });
+    let value = ["objective", "value"]
+        .into_iter()
+        .find_map(|key| pick(key).as_f64())
+        .unwrap_or_else(|| {
+            if metrics
+                .as_object()
+                .is_some_and(|m| m.values().any(Value::is_number))
+            {
+                (crate::labs::objective(&metrics) * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            }
+        });
+    let settings = if result["settings"].is_object() {
+        result["settings"].clone()
+    } else if let Some(alpha) = stored {
+        let mut settings = serde_json::Map::new();
+        for key in [
+            "region",
+            "delay",
+            "universe",
+            "neutralization",
+            "decay",
+            "truncation",
+            "pasteurization",
+            "nanHandling",
+            "maxTrade",
+            "maxPosition",
+        ] {
+            if !alpha[key].is_null() {
+                settings.insert(key.to_string(), alpha[key].clone());
+            }
+        }
+        if settings.is_empty() {
+            Value::Null
+        } else {
+            Value::Object(settings)
+        }
+    } else {
+        Value::Null
+    };
+    let expression = [Some(result), stored]
+        .into_iter()
+        .flatten()
+        .find_map(|source| source["expression"].as_str().filter(|e| !e.is_empty()))
+        .map_or(Value::Null, |e| json!(e));
+    let alpha_id = [Some(result), stored]
+        .into_iter()
+        .flatten()
+        .find_map(|source| source["alphaId"].as_str().filter(|id| !id.is_empty()))
+        .map_or(Value::Null, |id| json!(id));
+    let limits = [Some(result), stored]
+        .into_iter()
+        .flatten()
+        .find_map(|source| source["limits"].as_object().cloned())
+        .map_or_else(|| json!({}), Value::Object);
+    json!({
+        "trialId": number,
+        "number": number,
+        "alphaId": alpha_id,
+        "expression": expression,
+        "sharpe": metrics["sharpe"],
+        "fitness": metrics["fitness"],
+        "turnover": metrics["turnover"],
+        "returns": metrics["returns"],
+        "drawdown": metrics["drawdown"],
+        "margin": metrics["margin"],
+        "afterCostSharpe": pick("afterCostSharpe"),
+        "testSharpe": pick("testSharpe"),
+        "testFitness": pick("testFitness"),
+        "trainSharpe": pick("trainSharpe"),
+        "longCount": pick("longCount"),
+        "shortCount": pick("shortCount"),
+        "prodCorrelation": pick("prodCorrelation"),
+        "powerPoolCorrelation": pick("powerPoolCorrelation"),
+        "value": value,
+        "objective": value,
+        "submittable": submittable,
+        "pending": pending,
+        "submitted": submitted,
+        "quick": flag("quick").unwrap_or(false),
+        "errored": errored,
+        "failedChecks": failed_checks,
+        "refusedBy": refused_by,
+        "limits": limits,
+        "settings": settings,
+    })
+}
+
 async fn api_lab_task_top(
     State(state): State<Arc<AppState>>,
     Path(id): Path<u64>,
     Query(query): Query<std::collections::HashMap<String, String>>,
 ) -> Json<Value> {
+    // The frontend asks for up to TOP_LIMIT (5000) rows.
     let limit = query
         .get("limit")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(25)
-        .clamp(1, 200);
+        .clamp(1, 5000);
     let tasks = state.lab_tasks.read().await;
     let Some(task) = tasks.iter().find(|t| t["id"].as_u64() == Some(id)) else {
         return Json(json!([]));
     };
     let alphas = state.brain_alphas.read().await;
-    let mut results: Vec<Value> = task["results"]
+    let mut results: Vec<(usize, Value)> = task["results"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| r["alphaId"].as_str().is_some())
+        .enumerate()
+        .filter(|(_, r)| r["alphaId"].as_str().is_some())
+        .map(|(index, r)| (index + 1, r))
         .collect();
-    results.sort_by(|a, b| {
+    results.sort_by(|(_, a), (_, b)| {
         b["objective"]
             .as_f64()
             .unwrap_or(f64::MIN)
@@ -1849,33 +2031,12 @@ async fn api_lab_task_top(
     let top: Vec<Value> = results
         .into_iter()
         .take(limit)
-        .map(|r| {
+        .map(|(number, r)| {
             let alpha_id = r["alphaId"].as_str().unwrap_or("");
             let stored = alphas
                 .iter()
                 .find(|a| a["alphaId"].as_str() == Some(alpha_id));
-            let metrics = &r["metrics"];
-            let pick = |key: &str| -> Value {
-                if metrics[key].is_number() {
-                    metrics[key].clone()
-                } else if let Some(a) = stored {
-                    a[key].clone()
-                } else {
-                    Value::Null
-                }
-            };
-            json!({
-                "alphaId": alpha_id,
-                "expression": r["expression"],
-                "sharpe": pick("sharpe"),
-                "fitness": pick("fitness"),
-                "turnover": pick("turnover"),
-                "returns": pick("returns"),
-                "drawdown": pick("drawdown"),
-                "margin": pick("margin"),
-                "objective": r["objective"],
-                "settings": r["settings"],
-            })
+            ranked_alpha_row(number, &r, stored)
         })
         .collect();
     Json(json!(top))
@@ -3019,56 +3180,24 @@ async fn validate_expr(
 
 async fn api_lab_tasks_submittable(State(state): State<Arc<AppState>>) -> Json<Value> {
     let real = state.brain_alphas.read().await;
-    let rows: Vec<Value> = real
+    let mut rows: Vec<Value> = real
         .iter()
         .filter(|a| a["submittable"].as_bool() == Some(true))
         .enumerate()
         .map(|(i, a)| {
             let tier = alpha_submittable_tier(a);
-            json!({
-                "trialId": i + 1,
-                "taskId": 0,
-                "taskName": if tier == "power-pool" { "Power Pool Pool" } else { "Synced Pool" },
-                "number": i + 1,
-                "alphaId": a["alphaId"],
-                "expression": a["expression"],
-                "sharpe": a["sharpe"],
-                "fitness": a["fitness"],
-                "turnover": a["turnover"],
-                "returns": a["returns"],
-                "drawdown": a["drawdown"],
-                "margin": a["margin"],
-                "testSharpe": a["testSharpe"],
-                "testFitness": a["testFitness"],
-                "trainSharpe": a["trainSharpe"],
-                "afterCostSharpe": a["afterCostSharpe"],
-                "longCount": a["longCount"],
-                "shortCount": a["shortCount"],
-                "prodCorrelation": a["prodCorrelation"],
-                "powerPoolCorrelation": a["powerPoolCorrelation"],
-                "submittable": true,
-                "pending": a["pending"].as_bool().unwrap_or(false),
-                "submitted": a["status"].as_str() == Some("ACTIVE"),
-                "quick": false,
-                "errored": false,
-                "failedChecks": a["failedChecks"],
-                "refusedBy": [],
-                "settings": {
-                    "region": a["region"],
-                    "delay": a["delay"],
-                    "universe": a["universe"],
-                    "neutralization": a["neutralization"],
-                    "decay": a["decay"],
-                    "truncation": a["truncation"],
-                    "maxTrade": a["maxTrade"],
-                    "maxPosition": a["maxPosition"],
-                }
-            })
+            let mut row = ranked_alpha_row(i + 1, a, Some(a));
+            row["taskId"] = json!(0);
+            row["taskName"] = json!(if tier == "power-pool" {
+                "Power Pool Pool"
+            } else {
+                "Synced Pool"
+            });
+            row
         })
         .collect();
     // Task-produced alphas that BRAIN marked submittable join the list
     // under their real task, unless already in the synced pool above.
-    let mut rows = rows;
     let seen: std::collections::HashSet<String> = rows
         .iter()
         .filter_map(|r| r["alphaId"].as_str().map(str::to_string))
@@ -3094,36 +3223,11 @@ async fn api_lab_tasks_submittable(State(state): State<Arc<AppState>>) -> Json<V
             if alpha["submittable"].as_bool() != Some(true) {
                 continue;
             }
-            rows.push(json!({
-                "trialId": rows.len() + 1,
-                "taskId": task["id"],
-                "taskName": task["name"],
-                "number": index + 1,
-                "alphaId": alpha_id,
-                "expression": result["expression"],
-                "sharpe": alpha["sharpe"],
-                "fitness": alpha["fitness"],
-                "turnover": alpha["turnover"],
-                "returns": alpha["returns"],
-                "drawdown": alpha["drawdown"],
-                "margin": alpha["margin"],
-                "testSharpe": alpha["testSharpe"],
-                "testFitness": alpha["testFitness"],
-                "trainSharpe": alpha["trainSharpe"],
-                "afterCostSharpe": alpha["afterCostSharpe"],
-                "longCount": alpha["longCount"],
-                "shortCount": alpha["shortCount"],
-                "prodCorrelation": alpha["prodCorrelation"],
-                "powerPoolCorrelation": alpha["powerPoolCorrelation"],
-                "submittable": true,
-                "pending": alpha["pending"].as_bool().unwrap_or(false),
-                "submitted": alpha["status"].as_str() == Some("ACTIVE"),
-                "quick": false,
-                "errored": false,
-                "failedChecks": alpha["failedChecks"],
-                "refusedBy": [],
-                "settings": result["settings"],
-            }));
+            let mut row = ranked_alpha_row(index + 1, result, Some(alpha));
+            row["trialId"] = json!(rows.len() + 1);
+            row["taskId"] = task["id"].clone();
+            row["taskName"] = task["name"].clone();
+            rows.push(row);
         }
     }
     Json(Value::Array(rows))
@@ -4148,7 +4252,10 @@ async fn api_vault_submittable(State(state): State<Arc<AppState>>) -> Json<Value
                 "brainUrl": format!("https://platform.worldquantbrain.com/alpha/{aid}"),
                 "expression": a["expression"],
                 "dateCreated": a["dateCreated"],
+                "lab": a["lab"],
                 "sharpe": a["sharpe"],
+                "trainSharpe": a["trainSharpe"],
+                "testSharpe": a["testSharpe"],
                 "fitness": a["fitness"],
                 "turnover": a["turnover"],
                 "returns": a["returns"],
@@ -10400,6 +10507,140 @@ mod tests {
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(dropped["dropped"], 1);
         assert_eq!(state.lab_tasks.read().await[0]["status"], "cancelled");
+    }
+
+    #[tokio::test]
+    async fn task_top_returns_full_ranked_alpha_contract_with_stored_metrics() {
+        // Regression: /top used to omit refusedBy/submittable/quick/etc.
+        // (crashing the task-results screen) and read metrics from a
+        // nested "metrics" object the engine never writes, so stored
+        // flat metrics came back null unless the alpha had also synced.
+        let state = test_state().await;
+        *state.lab_tasks.write().await = vec![json!({
+            "id": 7,
+            "lab": "template",
+            "name": "Done",
+            "status": "complete",
+            "results": [
+                {
+                    "alphaId": "weak1",
+                    "expression": "rank(close)",
+                    "settings": { "region": "USA", "delay": 1, "universe": "TOP3000" },
+                    "sharpe": 0.42, "fitness": 0.31, "turnover": 0.44,
+                    "returns": 0.03, "drawdown": 0.09, "margin": 0.0004,
+                    "objective": 0.265,
+                    "checks": [
+                        { "name": "LOW_SHARPE", "result": "FAIL" },
+                        { "name": "LOW_FITNESS", "result": "FAIL" }
+                    ],
+                    "error": null
+                },
+                {
+                    "alphaId": "strong1",
+                    "expression": "rank(ts_delta(close, 5))",
+                    "settings": { "region": "USA", "delay": 1, "universe": "TOP3000" },
+                    "sharpe": 1.87, "fitness": 1.24, "turnover": 0.21,
+                    "returns": 0.14, "drawdown": 0.05, "margin": 0.0012,
+                    "longCount": 812, "shortCount": 790,
+                    "objective": 2.0,
+                    "checks": [{ "name": "LOW_SHARPE", "result": "PASS" }],
+                    "error": null
+                },
+                {
+                    "alphaId": "synced1",
+                    "expression": "rank(volume)",
+                    "settings": null,
+                    "objective": 1.1,
+                    "error": null
+                }
+            ]
+        })];
+        // Only synced1 also exists in the synced pool; the other two must
+        // still report their own stored metrics and checks.
+        *state.brain_alphas.write().await = vec![json!({
+            "alphaId": "synced1",
+            "expression": "rank(volume)",
+            "status": "UNSUBMITTED",
+            "region": "USA", "delay": 1, "universe": "TOP3000",
+            "neutralization": "INDUSTRY",
+            "sharpe": 1.5, "fitness": 1.0, "turnover": 0.3,
+            "returns": 0.1, "drawdown": 0.04, "margin": 0.0009,
+            "submittable": true, "pending": false, "failedChecks": []
+        })];
+        let app = build_router(state);
+        let (status, top) = get_json(app.clone(), "/api/lab-tasks/7/top?limit=5000").await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = top.as_array().expect("top rows");
+        assert_eq!(rows.len(), 3);
+        // Every field the frontend's RankedAlpha type requires.
+        for row in rows {
+            for field in [
+                "alphaId",
+                "drawdown",
+                "errored",
+                "expression",
+                "failedChecks",
+                "fitness",
+                "margin",
+                "number",
+                "pending",
+                "quick",
+                "refusedBy",
+                "returns",
+                "settings",
+                "sharpe",
+                "submittable",
+                "submitted",
+                "trialId",
+                "turnover",
+                "value",
+            ] {
+                assert!(row.get(field).is_some(), "missing {field} in {row}");
+            }
+            assert!(row["refusedBy"].is_array(), "{row}");
+            assert!(row["failedChecks"].is_array(), "{row}");
+            for field in ["errored", "pending", "quick", "submittable", "submitted"] {
+                assert!(row[field].is_boolean(), "{field} in {row}");
+            }
+            assert!(row["value"].is_number(), "{row}");
+            assert!(
+                row["number"].is_number() && row["trialId"].is_number(),
+                "{row}"
+            );
+        }
+        // Best objective first; numbers keep their place in the task.
+        assert_eq!(rows[0]["alphaId"], "strong1");
+        assert_eq!(rows[0]["number"], 2);
+        assert_eq!(rows[0]["sharpe"], 1.87);
+        assert_eq!(rows[0]["fitness"], 1.24);
+        assert_eq!(rows[0]["turnover"], 0.21);
+        assert_eq!(rows[0]["value"], 2.0);
+        assert_eq!(rows[0]["submittable"], true);
+        assert_eq!(rows[0]["refusedBy"], json!([]));
+        assert_eq!(rows[0]["longCount"], 812);
+        assert_eq!(rows[1]["alphaId"], "synced1");
+        assert_eq!(rows[1]["sharpe"], 1.5);
+        assert_eq!(rows[1]["submittable"], true);
+        assert_eq!(rows[1]["settings"]["region"], "USA");
+        assert_eq!(rows[2]["alphaId"], "weak1");
+        assert_eq!(rows[2]["sharpe"], 0.42);
+        assert_eq!(rows[2]["submittable"], false);
+        assert_eq!(rows[2]["refusedBy"], json!(["LOW_SHARPE", "LOW_FITNESS"]));
+        assert_eq!(
+            rows[2]["failedChecks"],
+            json!(["LOW_SHARPE", "LOW_FITNESS"])
+        );
+
+        // The submittable list shares the contract (plus taskId/taskName).
+        let (status, subs) = get_json(app, "/api/lab-tasks/submittable").await;
+        assert_eq!(status, StatusCode::OK);
+        let subs = subs.as_array().expect("submittable rows");
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0]["alphaId"], "synced1");
+        assert!(subs[0]["value"].is_number(), "{}", subs[0]);
+        assert_eq!(subs[0]["refusedBy"], json!([]));
+        assert_eq!(subs[0]["failedChecks"], json!([]));
+        assert!(subs[0].get("taskId").is_some() && subs[0].get("taskName").is_some());
     }
 
     #[tokio::test]
