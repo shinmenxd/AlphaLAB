@@ -16,26 +16,26 @@
   --smooth-900: oklch(0.205 0 0);
   --smooth-950: oklch(0.145 0 0);
   --smooth-1000: oklch(0.115 0 0);
-  --spec-primary: #9280ff;
+  --spec-primary: #8b5cf6;
   --spec-on-primary: #ffffff;
-  --spec-primary-hover: #a696ff;
-  --spec-primary-focus: #7c66ff;
-  --spec-canvas: #0a0a0a;
-  --spec-surface-1: #171717;
-  --spec-surface-2: #1c1c20;
-  --spec-surface-3: #26262a;
-  --spec-surface-4: #3a3a40;
-  --spec-hairline: color-mix(in oklab, var(--white) 9%, transparent);
-  --spec-hairline-strong: color-mix(in oklab, var(--white) 16%, transparent);
-  --spec-hairline-subtle: color-mix(in oklab, var(--white) 5%, transparent);
-  --spec-ink: #fafafa;
-  --spec-ink-muted: #d4d4d8;
-  --spec-ink-subtle: #9e9e9e;
-  --spec-ink-tertiary: #63636a;
-  --spec-pnl-positive: #26bd6c;
-  --spec-pnl-negative: #e6483d;
-  --spec-pnl-positive-text: #9af4c3;
-  --spec-pnl-negative-text: #f7c3c0;
+  --spec-primary-hover: #a78bfa;
+  --spec-primary-focus: #7c3aed;
+  --spec-canvas: #09090d;
+  --spec-surface-1: #111117;
+  --spec-surface-2: #171720;
+  --spec-surface-3: #20202c;
+  --spec-surface-4: #2a2a39;
+  --spec-hairline: rgba(255, 255, 255, 0.075);
+  --spec-hairline-strong: rgba(255, 255, 255, 0.14);
+  --spec-hairline-subtle: rgba(255, 255, 255, 0.04);
+  --spec-ink: #f8fafc;
+  --spec-ink-muted: #cbd5e1;
+  --spec-ink-subtle: #94a3b8;
+  --spec-ink-tertiary: #64748b;
+  --spec-pnl-positive: #10b981;
+  --spec-pnl-negative: #ef4444;
+  --spec-pnl-positive-text: #6ee7b7;
+  --spec-pnl-negative-text: #fca5a5;
   --spec-tier-power-text: #4ade80;
   --spec-tier-power-bg: rgba(34, 197, 94, 0.14);
   --spec-tier-power-edge: rgba(34, 197, 94, 0.35);
@@ -62,10 +62,7 @@
   --field-shadow:
     0 1px 2px color-mix(in oklab, var(--black) 30%, transparent),
     inset 0 -1px 1px color-mix(in oklab, var(--black) 20%, transparent);
-  --shadow-custom:
-    0 0 0 1px color-mix(in oklab, var(--white) 8%, transparent),
-    0 1px 2px color-mix(in oklab, var(--black) 40%, transparent),
-    inset 0 1px 0 color-mix(in oklab, var(--white) 4%, transparent);
+  --shadow-custom: 0 0 0 1px rgba(255, 255, 255, 0.05), 0 4px 16px -4px rgba(0, 0, 0, 0.45);
 }
 
 :root[data-theme="quizvio-light"] {
@@ -655,7 +652,7 @@
 }
 
 @utility panel-highlight {
-  box-shadow: inset 0 1px 0 0 var(--color-hairline-strong);
+  box-shadow: 0 2px 10px -2px rgba(0, 0, 0, 0.25);
 }
 
 :root[data-theme="quizvio-light"] .panel-highlight,
@@ -814,11 +811,10 @@
   main > *,
   [data-slot="panel"],
   section {
-    animation: al-fade-up 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: al-fade-up 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
     transition:
-      border-color 200ms cubic-bezier(0.22, 1, 0.36, 1),
-      box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
-      background-color 200ms cubic-bezier(0.22, 1, 0.36, 1);
+      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   button,

@@ -301,7 +301,7 @@ export function Sidebar({
                       <Link
                         to={item.to}
                         aria-label={item.label}
-                        className="group relative flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
+                        className="group relative flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-primary/14 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--color-primary)_35%,transparent)]"
                       >
                         <item.icon
                           className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
@@ -319,7 +319,7 @@ export function Sidebar({
                     <Link
                       key={item.to}
                       to={item.to}
-                      className="group flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
+                      className="group flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-primary/14 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--color-primary)_35%,transparent)]"
                     >
                       <span className="flex min-w-0 items-center gap-2.5">
                         <item.icon

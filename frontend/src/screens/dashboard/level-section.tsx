@@ -116,7 +116,7 @@ export function LevelSection({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption text-ink-subtle tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] whitespace-nowrap text-ink-subtle tabular-nums">
                   <span>
                     <strong className="font-medium text-ink-muted">{tier.signals}</strong> Signals
                   </span>
