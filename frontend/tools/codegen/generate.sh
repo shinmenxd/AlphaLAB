@@ -10,7 +10,7 @@ platform=$(dirname "$target")/platform.ts
 
 (cd backend && uv run --quiet python -m alpha_labs.openapi) > "$work/openapi.json"
 (cd backend && uv run --quiet python -m alpha_labs.brain.platform) > "$work/platform.ts"
-pnpm --silent --dir frontend/tools/codegen exec openapi-typescript "$work/openapi.json" \
+npm --silent --prefix frontend/tools/codegen exec -- openapi-typescript "$work/openapi.json" \
   -o "$work/generated.ts" >/dev/null
 
 if [ "$mode" = check ]; then

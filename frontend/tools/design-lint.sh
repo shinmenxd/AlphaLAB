@@ -2,7 +2,7 @@
 set -eu
 target=$(cd "$(dirname "${1:?path to DESIGN.md}")" && pwd)/$(basename "$1")
 
-pnpm --silent --dir frontend exec design.md lint --format=json "$target" | node -e '
+npm --silent --prefix frontend exec -- design.md lint --format=json "$target" | node -e '
   let raw = ""
   process.stdin.on("data", (chunk) => (raw += chunk)).on("end", () => {
     const findings = (JSON.parse(raw).findings ?? []).filter((f) => f.severity !== "info")
@@ -17,7 +17,7 @@ pnpm --silent --dir frontend exec design.md lint --format=json "$target" | node 
 
     if (structural.length > 0) {
       console.error(
-        `\nDESIGN.md: ${structural.length} issue(s). See: pnpm --dir frontend exec design.md spec`,
+        `\nDESIGN.md: ${structural.length} issue(s). See: npm --prefix frontend exec -- design.md spec`,
       )
       process.exit(1)
     }

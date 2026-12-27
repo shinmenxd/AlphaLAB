@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. v1.0.0)
+        description: Release tag (e.g. v1.2.0)
         required: true
-        default: "v1.0.0"
+        default: "v1.2.0"
 
 permissions:
   contents: write
@@ -82,6 +82,9 @@ jobs:
       - name: Build Linux .deb and .tar.gz
         run: |
           cargo build --release -p alphalabs-desktop
+          DEB_VERSION="${{ inputs.tag || github.ref_name }}"
+          DEB_VERSION="${DEB_VERSION#v}"
+          export DEB_VERSION
           mkdir -p upload pkg/DEBIAN pkg/usr/bin pkg/usr/share/applications pkg/usr/share/icons/hicolor/128x128/apps
           cp target/release/alphalab pkg/usr/bin/alphalab
           chmod +x pkg/usr/bin/alphalab
@@ -89,9 +92,9 @@ jobs:
           if [ -f packaging/icons/128x128.png ]; then
             cp packaging/icons/128x128.png pkg/usr/share/icons/hicolor/128x128/apps/alphalab.png
           fi
-          cat > pkg/DEBIAN/control << 'EOF'
+          cat > pkg/DEBIAN/control << EOF
           Package: alphalab
-          Version: 1.0.0
+          Version: ${DEB_VERSION}
           Section: utils
           Priority: optional
           Architecture: amd64
