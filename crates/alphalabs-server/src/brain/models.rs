@@ -45,6 +45,34 @@ pub struct QuotaSnapshot {
     pub limit: Option<i64>,
     pub remaining: Option<i64>,
     pub reset_secs: Option<i64>,
+    /// When the headers were captured, so a stale "0 remaining" from
+    /// yesterday does not block dispatch forever.
+    #[serde(skip)]
+    pub captured_at: Option<std::time::Instant>,
+}
+
+impl QuotaSnapshot {
+    pub fn empty() -> Self {
+        Self {
+            limit: None,
+            remaining: None,
+            reset_secs: None,
+            captured_at: None,
+        }
+    }
+
+    /// Remaining quota, or `None` when unknown/stale. A snapshot older
+    /// than its own reset window (or an hour) is treated as unknown.
+    pub fn effective_remaining(&self) -> Option<i64> {
+        let remaining = self.remaining?;
+        if let Some(captured) = self.captured_at {
+            let max_age = self.reset_secs.unwrap_or(3600).clamp(60, 86400) as u64;
+            if captured.elapsed().as_secs() > max_age {
+                return None;
+            }
+        }
+        Some(remaining)
+    }
 }
 
 #[cfg(test)]

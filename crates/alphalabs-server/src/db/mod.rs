@@ -7,6 +7,7 @@ use sqlx::{
 };
 
 const INIT_SQL: &str = include_str!("migrations/001_init.sql");
+const SIMULATIONS_SQL: &str = include_str!("migrations/002_simulations.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -39,6 +40,11 @@ impl Database {
             .await
             .context("run 001_init.sql migration")?;
 
+        sqlx::raw_sql(SIMULATIONS_SQL)
+            .execute(&pool)
+            .await
+            .context("run 002_simulations.sql migration")?;
+
         Ok(Self { pool })
     }
 
@@ -65,6 +71,14 @@ mod tests {
         .expect("query tables");
 
         assert_eq!(count.0, 8);
+
+        let sim_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('simulations','simulation_results')",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("query simulation tables");
+        assert_eq!(sim_count.0, 2);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

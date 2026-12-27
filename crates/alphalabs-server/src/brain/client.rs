@@ -22,6 +22,18 @@ use crate::{
 const BRAIN_API_BASE: &str = "https://api.worldquantbrain.com";
 const MAX_RETRIES: u32 = 3;
 
+/// Raw BRAIN response for callers (the simulation engine) that need the
+/// status code, `Location` and `Retry-After` headers, not just the body.
+/// BRAIN answers `POST /simulations` with the simulation id only in
+/// `Location`, and polls carry their next-poll delay in `Retry-After`.
+#[derive(Debug, Clone)]
+pub struct BrainHttpResponse {
+    pub status: u16,
+    pub location: Option<String>,
+    pub retry_after_secs: Option<u64>,
+    pub body: Value,
+}
+
 #[derive(Debug)]
 pub struct PersistentCookieJar {
     path: PathBuf,
@@ -134,11 +146,7 @@ impl BrainClient {
             jar: None,
             credentials: Arc::new(RwLock::new(None)),
             reauth_lock: Arc::new(Mutex::new(())),
-            quota: Arc::new(RwLock::new(QuotaSnapshot {
-                limit: None,
-                remaining: None,
-                reset_secs: None,
-            })),
+            quota: Arc::new(RwLock::new(QuotaSnapshot::empty())),
             request_sem: Arc::new(Semaphore::new(2)),
             cooldown_until: Arc::new(RwLock::new(None)),
             biometrics_required: Arc::new(RwLock::new(false)),
@@ -151,11 +159,7 @@ impl BrainClient {
             jar: Some(jar),
             credentials: Arc::new(RwLock::new(None)),
             reauth_lock: Arc::new(Mutex::new(())),
-            quota: Arc::new(RwLock::new(QuotaSnapshot {
-                limit: None,
-                remaining: None,
-                reset_secs: None,
-            })),
+            quota: Arc::new(RwLock::new(QuotaSnapshot::empty())),
             request_sem: Arc::new(Semaphore::new(2)),
             cooldown_until: Arc::new(RwLock::new(None)),
             biometrics_required: Arc::new(RwLock::new(false)),
@@ -380,15 +384,90 @@ impl BrainClient {
         resp.json::<T>().await.map_err(AppError::Http)
     }
 
-    pub async fn post_json<T: DeserializeOwned>(
+    /// Submit a simulation. The caller reads the id from `Location`.
+    pub async fn submit_simulation(
         &self,
+        payload: &Value,
+    ) -> Result<BrainHttpResponse, AppError> {
+        self.raw_request(Method::POST, "/simulations", Some(payload))
+            .await
+    }
+
+    /// Poll one simulation's status on BRAIN.
+    pub async fn simulation_status(
+        &self,
+        platform_id: &str,
+    ) -> Result<BrainHttpResponse, AppError> {
+        self.raw_request(Method::GET, &format!("/simulations/{platform_id}"), None)
+            .await
+    }
+
+    /// Ask BRAIN to cancel a simulation.
+    pub async fn cancel_simulation(
+        &self,
+        platform_id: &str,
+    ) -> Result<BrainHttpResponse, AppError> {
+        self.raw_request(
+            Method::DELETE,
+            &format!("/simulations/{platform_id}"),
+            None,
+        )
+        .await
+    }
+
+    /// One attempt, no retry loop: the engine owns backoff so it can honour
+    /// `Retry-After` and surface quota pauses instead of hiding them.
+    /// A single silent re-auth is still attempted on 401.
+    async fn raw_request(
+        &self,
+        method: Method,
         path: &str,
-        body: &Value,
-    ) -> Result<T, AppError> {
-        let resp = self
-            .request_with_retry(Method::POST, path, Some(body))
-            .await?;
-        resp.json::<T>().await.map_err(AppError::Http)
+        body: Option<&Value>,
+    ) -> Result<BrainHttpResponse, AppError> {
+        let url = Self::resolve_brain_url(path);
+        for attempt in 0..=1 {
+            let _permit = self
+                .request_sem
+                .acquire()
+                .await
+                .map_err(|_| AppError::Upstream("BRAIN client semaphore closed".into()))?;
+            let mut req = self.http.request(method.clone(), &url);
+            if let Some(json_body) = body {
+                req = req.json(json_body);
+            }
+            let resp = req.send().await?;
+            drop(_permit);
+            self.capture_quota_headers(resp.headers()).await;
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED && attempt == 0 && self.try_refresh_session().await
+            {
+                continue;
+            }
+            let location = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let retry_after_secs = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .map(|v| v.ceil().max(0.0) as u64);
+            let text = resp.text().await.unwrap_or_default();
+            let body = if text.trim().is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text))
+            };
+            return Ok(BrainHttpResponse {
+                status: status.as_u16(),
+                location,
+                retry_after_secs,
+                body,
+            });
+        }
+        Err(AppError::Upstream(format!("{method} {path} exhausted retries")))
     }
 
     pub async fn cooldown_remaining_secs(&self) -> Option<u64> {
@@ -546,6 +625,7 @@ impl BrainClient {
             if reset_secs.is_some() {
                 q.reset_secs = reset_secs;
             }
+            q.captured_at = Some(std::time::Instant::now());
         }
     }
 }
