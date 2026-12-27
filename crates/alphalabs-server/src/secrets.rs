@@ -212,10 +212,7 @@ impl SecretStore {
 /// Resolve a stored secret value: decrypt `enc:v1:` values, pass legacy
 /// plaintext through (flagging it for migration), and drop values that
 /// cannot be decrypted. Returns `(value, was_plaintext)`.
-pub fn resolve_stored(
-    store: Option<&SecretStore>,
-    stored: &str,
-) -> (Option<String>, bool) {
+pub fn resolve_stored(store: Option<&SecretStore>, stored: &str) -> (Option<String>, bool) {
     if stored.is_empty() {
         return (Some(String::new()), false);
     }

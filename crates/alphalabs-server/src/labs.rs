@@ -126,7 +126,9 @@ pub fn scoped_fields<'a>(
     dataset_ids: &[String],
     search: Option<&str>,
 ) -> Vec<&'a Value> {
-    let needle = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let needle = search
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let mut seen = HashSet::new();
     fields
         .iter()
@@ -248,11 +250,8 @@ pub fn expression_fields(expression: &str) -> Vec<String> {
         .filter_map(|stmt| {
             let (lhs, _) = stmt.split_once('=')?;
             let lhs = lhs.trim();
-            (!lhs.is_empty()
-                && lhs
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            .then(|| lhs.to_string())
+            (!lhs.is_empty() && lhs.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .then(|| lhs.to_string())
         })
         .collect();
     names
@@ -303,7 +302,10 @@ pub fn scale_windows(expression: &str, factor: f64) -> String {
             }
             let token = &expression[start..i];
             match token.parse::<f64>() {
-                Ok(value) if token.chars().all(|c| c.is_ascii_digit()) && (5.0..=250.0).contains(&value) => {
+                Ok(value)
+                    if token.chars().all(|c| c.is_ascii_digit())
+                        && (5.0..=250.0).contains(&value) =>
+                {
                     let scaled = ((value * factor).round() as i64).clamp(2, 500);
                     out.push_str(&scaled.to_string());
                 }
@@ -506,7 +508,9 @@ pub fn search_generate(
         runs = finish(runs, target);
     }
     if runs.is_empty() {
-        return Err("Search Lab could not generate any valid expression from the synced fields".into());
+        return Err(
+            "Search Lab could not generate any valid expression from the synced fields".into(),
+        );
     }
     Ok(runs)
 }
@@ -627,13 +631,18 @@ pub fn substitute(template: &str, chosen: &BTreeMap<String, String>) -> Result<S
 /// Total combination count (variables × universes × neutralizations ×
 /// investability), saturating.
 pub fn template_combinations(body: &Value, fields: &[Value]) -> Result<u64, String> {
-    let template = body["template"].as_str().or_else(|| body["text"].as_str()).unwrap_or("");
+    let template = body["template"]
+        .as_str()
+        .or_else(|| body["text"].as_str())
+        .unwrap_or("");
     let region = body["region"].as_str().unwrap_or("USA");
     let delay = body["delay"].as_i64().unwrap_or(1);
     let mut total: u64 = 1;
     for name in template_variables(template) {
         let def = body["variables"].get(&name).ok_or_else(|| {
-            format!("Template variable ${name} has no definition, so the expression cannot be expanded")
+            format!(
+                "Template variable ${name} has no definition, so the expression cannot be expanded"
+            )
         })?;
         let count = variable_candidates(&name, def, fields, region, delay)?.len() as u64;
         total = total.saturating_mul(count.max(1));
@@ -668,11 +677,15 @@ pub fn template_generate(
     let mut candidate_lists: Vec<Vec<String>> = Vec::new();
     for name in &names {
         let def = body["variables"].get(name).ok_or_else(|| {
-            format!("Template variable ${name} has no definition, so the expression cannot be expanded")
+            format!(
+                "Template variable ${name} has no definition, so the expression cannot be expanded"
+            )
         })?;
         let candidates = variable_candidates(name, def, fields, region, delay)?;
         if candidates.is_empty() {
-            return Err(format!("Template variable ${name} has no candidate values to expand"));
+            return Err(format!(
+                "Template variable ${name} has no candidate values to expand"
+            ));
         }
         candidate_lists.push(candidates);
     }
@@ -715,7 +728,11 @@ pub fn template_generate(
     };
     let investability = {
         let list = string_list(body, "investability");
-        if list.is_empty() { vec!["none".to_string()] } else { list }
+        if list.is_empty() {
+            vec!["none".to_string()]
+        } else {
+            list
+        }
     };
     let mut rng = Rng::new(request_seed(body));
     let mut runs = Vec::new();
@@ -802,7 +819,10 @@ pub fn evolution_seeds(
         if !in_market && wanted_ids.is_empty() {
             continue;
         }
-        if alpha["expression"].as_str().is_none_or(|e| e.trim().is_empty()) {
+        if alpha["expression"]
+            .as_str()
+            .is_none_or(|e| e.trim().is_empty())
+        {
             skipped.push(json!({ "alphaId": id, "reason": "No stored expression" }));
             continue;
         }
@@ -867,9 +887,9 @@ pub fn mutate(expression: &str, fields: &[Value], rng: &mut Rng, rate: f64) -> S
                         .filter(|f| {
                             matches!(field_type(f), "MATRIX" | "VECTOR")
                                 && field_id(f).is_some_and(|id| id != victim)
-                                && victim_dataset.as_deref().is_none_or(|d| {
-                                    field_dataset(f) == Some(d)
-                                })
+                                && victim_dataset
+                                    .as_deref()
+                                    .is_none_or(|d| field_dataset(f) == Some(d))
                         })
                         .collect();
                     if candidates.is_empty() {
@@ -957,7 +977,10 @@ pub fn evolution_generate(
     let universe = body["universe"].as_str().unwrap_or("TOP3000");
     let wanted = string_list(body, "alpha_ids");
     let population = body["population"].as_u64().unwrap_or(20).clamp(2, 200) as usize;
-    let mutation_rate = body["mutation_rate"].as_f64().unwrap_or(0.2).clamp(0.0, 1.0);
+    let mutation_rate = body["mutation_rate"]
+        .as_f64()
+        .unwrap_or(0.2)
+        .clamp(0.0, 1.0);
     let (seeds, _) = evolution_seeds(alphas, region, delay, universe, &wanted, population);
     if seeds.is_empty() {
         return Err(format!(
@@ -974,7 +997,11 @@ pub fn evolution_generate(
         .collect();
     let neutralizations = {
         let list = string_list(body, "neutralizations");
-        if list.is_empty() { vec!["SUBINDUSTRY".to_string()] } else { list }
+        if list.is_empty() {
+            vec!["SUBINDUSTRY".to_string()]
+        } else {
+            list
+        }
     };
     let mut rng = Rng::new(request_seed(body));
     // Generation 0 is the seeds themselves (re-run at task settings when
@@ -1071,7 +1098,11 @@ pub fn power_pool_generate(
     let favour = string_list(body, "favour_operators");
     let neutralizations = {
         let list = string_list(body, "neutralizations");
-        if list.is_empty() { vec!["SUBINDUSTRY".to_string()] } else { list }
+        if list.is_empty() {
+            vec!["SUBINDUSTRY".to_string()]
+        } else {
+            list
+        }
     };
     let universes = {
         let list = string_list(body, "universes");
@@ -1138,7 +1169,9 @@ pub fn power_pool_generate(
         runs = finish(runs, target);
     }
     if runs.is_empty() {
-        return Err("Power Pool Lab could not generate valid expressions from the synced fields".into());
+        return Err(
+            "Power Pool Lab could not generate valid expressions from the synced fields".into(),
+        );
     }
     Ok(runs)
 }
@@ -1188,8 +1221,7 @@ pub fn remix_local_generate(
                 expr = mutate(&expr, &pool, &mut rng, 0.0);
             }
             "settings" => {
-                let neutralization =
-                    ["SUBINDUSTRY", "INDUSTRY", "SECTOR", "MARKET"][rng.below(4)];
+                let neutralization = ["SUBINDUSTRY", "INDUSTRY", "SECTOR", "MARKET"][rng.below(4)];
                 settings = with_setting(settings, "neutralization", json!(neutralization));
                 settings = with_setting(settings, "decay", json!([0, 2, 4, 6, 10][rng.below(5)]));
             }
@@ -1243,7 +1275,9 @@ pub fn super_recipes(selection_limit: i64, operators: &[Value]) -> (Vec<Value>, 
         json!({ "name": "Slow core", "code": format!("{budget} * (turnover < 0.25) / (turnover + 0.05)") }),
         json!({ "name": "Many sources", "code": format!("{budget} * (1 + datacategory_count) * (1 - prod_correlation)") }),
     ];
-    let has_ts_ir = operators.iter().any(|o| o["name"].as_str() == Some("ts_ir"));
+    let has_ts_ir = operators
+        .iter()
+        .any(|o| o["name"].as_str() == Some("ts_ir"));
     let rolling_ir = if has_ts_ir {
         "stats = generate_stats(alpha);\nmax(ts_ir(stats.returns, 250), 0)"
     } else {
@@ -1335,7 +1369,11 @@ pub fn settings_sampler_generate(
     }
     let neutralizations = {
         let list = string_list(body, "neutralizations");
-        if list.is_empty() { vec!["SUBINDUSTRY".to_string()] } else { list }
+        if list.is_empty() {
+            vec!["SUBINDUSTRY".to_string()]
+        } else {
+            list
+        }
     };
     let pairs = body["pairs"].as_array().cloned().unwrap_or_default();
     let pairs = if pairs.is_empty() {
@@ -1477,13 +1515,10 @@ pub fn swap_candidates(field: &str, fields: &[Value], limit: usize) -> Vec<Value
                 && matches!(field_type(f), "MATRIX" | "VECTOR")
         })
         .filter_map(|f| {
-            let tier = if origin_dataset.is_some()
-                && field_dataset(f) == origin_dataset.as_deref()
+            let tier = if origin_dataset.is_some() && field_dataset(f) == origin_dataset.as_deref()
             {
                 0
-            } else if origin_category.is_some()
-                && field_category(f) == origin_category.as_deref()
-            {
+            } else if origin_category.is_some() && field_category(f) == origin_category.as_deref() {
                 1
             } else {
                 return None;
@@ -1639,7 +1674,12 @@ pub fn correlation_breaker_generate(
     };
     if want("ts_rank_wrap") {
         for w in [10, 20, 60] {
-            push(format!("ts_rank({expr}, {w})"), parent_settings.clone(), "ts_rank_wrap", &mut runs);
+            push(
+                format!("ts_rank({expr}, {w})"),
+                parent_settings.clone(),
+                "ts_rank_wrap",
+                &mut runs,
+            );
         }
     }
     if want("group_neutralize") {
@@ -1705,7 +1745,9 @@ pub fn correlation_breaker_generate(
         }
     }
     if runs.is_empty() {
-        return Err("Correlation Breaker produced no valid reshape; pick at least one recipe".into());
+        return Err(
+            "Correlation Breaker produced no valid reshape; pick at least one recipe".into(),
+        );
     }
     Ok(finish(runs, usize::MAX))
 }
@@ -1734,9 +1776,9 @@ const SETTING_KEYS: [(&str, &str); 14] = [
 fn setting_key(raw: &str) -> Option<&'static str> {
     let normalised = raw.trim().to_lowercase().replace(['_', '-'], " ");
     let squashed = normalised.replace(' ', "");
-    SETTING_KEYS.iter().find_map(|(key, canonical)| {
-        (*key == normalised || *key == squashed).then_some(*canonical)
-    })
+    SETTING_KEYS
+        .iter()
+        .find_map(|(key, canonical)| (*key == normalised || *key == squashed).then_some(*canonical))
 }
 
 /// Parse pasted text into drafts: fenced code blocks, bare expression
@@ -1749,19 +1791,18 @@ pub fn parse_pasted(text: &str) -> Vec<Value> {
     let mut in_fence = false;
     let mut fence_lines: Vec<String> = Vec::new();
 
-    let push_draft = |expression: &str,
-                          given: &serde_json::Map<String, Value>,
-                          drafts: &mut Vec<Value>| {
-        let expression = expression.trim();
-        if expression.is_empty() {
-            return;
-        }
-        drafts.push(json!({
-            "expression": expression,
-            "given": Value::Object(given.clone()),
-            "verbatim": true,
-        }));
-    };
+    let push_draft =
+        |expression: &str, given: &serde_json::Map<String, Value>, drafts: &mut Vec<Value>| {
+            let expression = expression.trim();
+            if expression.is_empty() {
+                return;
+            }
+            drafts.push(json!({
+                "expression": expression,
+                "given": Value::Object(given.clone()),
+                "verbatim": true,
+            }));
+        };
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -1927,9 +1968,10 @@ pub fn paste_generate(
                                 .map(|s| s.split(',').next().unwrap_or(s).trim().to_string())
                         })
                         .or_else(|| {
-                            fill[fill_key].as_str().map(str::to_string).or_else(|| {
-                                fill[fill_key].as_i64().map(|n| n.to_string())
-                            })
+                            fill[fill_key]
+                                .as_str()
+                                .map(str::to_string)
+                                .or_else(|| fill[fill_key].as_i64().map(|n| n.to_string()))
                         })
                 };
                 let mut settings = json!({
@@ -1949,8 +1991,18 @@ pub fn paste_generate(
                     // markets; here it is recorded on the run.
                     settings["everywhere"] = json!(true);
                 }
-                for key in ["region", "delay", "universe", "neutralization", "decay", "truncation"] {
-                    if !given.contains_key(key) && fill[key].is_null() && !defaulted.iter().any(|d| d == key) {
+                for key in [
+                    "region",
+                    "delay",
+                    "universe",
+                    "neutralization",
+                    "decay",
+                    "truncation",
+                ] {
+                    if !given.contains_key(key)
+                        && fill[key].is_null()
+                        && !defaulted.iter().any(|d| d == key)
+                    {
                         defaulted.push(key.to_string());
                     }
                 }
@@ -1980,7 +2032,9 @@ pub fn paste_generate(
         runs.extend(draft_runs);
     }
     if runs.is_empty() {
-        return Err("No pasted alpha could be turned into a simulation; check the problems listed".into());
+        return Err(
+            "No pasted alpha could be turned into a simulation; check the problems listed".into(),
+        );
     }
     Ok((finish(runs, usize::MAX), planned))
 }
@@ -2058,13 +2112,12 @@ pub fn auto_tags(alpha: &Value, fields: &[Value]) -> Vec<String> {
     tags.insert(format!("{region}-D{delay}"));
     let sharpe = alpha["sharpe"].as_f64().unwrap_or(0.0);
     let tier = if alpha["submittable"].as_bool() == Some(true) {
-        if alpha["classifications"]
-            .as_array()
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|c| c.as_str().is_some_and(|c| c.contains("POWER_POOL")))
-            })
-            || alpha["powerPoolCorrelation"].as_f64().is_some_and(|c| c < 0.7)
+        if alpha["classifications"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|c| c.as_str().is_some_and(|c| c.contains("POWER_POOL")))
+        }) || alpha["powerPoolCorrelation"]
+            .as_f64()
+            .is_some_and(|c| c < 0.7)
         {
             "tier:power-pool"
         } else {
@@ -2160,9 +2213,21 @@ mod tests {
     pub fn fixture_fields() -> Vec<Value> {
         let mut fields = Vec::new();
         for (dataset, category, names) in [
-            ("pv1", "Price Volume", vec!["close", "open", "volume", "vwap", "returns"]),
-            ("fundamental6", "Fundamental", vec!["assets", "sales", "debt", "equity"]),
-            ("analyst4", "Analyst", vec!["eps_mean", "eps_std", "target_price"]),
+            (
+                "pv1",
+                "Price Volume",
+                vec!["close", "open", "volume", "vwap", "returns"],
+            ),
+            (
+                "fundamental6",
+                "Fundamental",
+                vec!["assets", "sales", "debt", "equity"],
+            ),
+            (
+                "analyst4",
+                "Analyst",
+                vec!["eps_mean", "eps_std", "target_price"],
+            ),
             ("news12", "News", vec!["news_sentiment", "news_volume"]),
         ] {
             for (i, name) in names.iter().enumerate() {
@@ -2184,8 +2249,18 @@ mod tests {
 
     fn fixture_operators() -> Vec<Value> {
         [
-            "rank", "zscore", "winsorize", "group_neutralize", "ts_rank", "ts_zscore",
-            "ts_mean", "ts_sum", "ts_delta", "ts_decay_linear", "ts_std_dev", "vec_avg",
+            "rank",
+            "zscore",
+            "winsorize",
+            "group_neutralize",
+            "ts_rank",
+            "ts_zscore",
+            "ts_mean",
+            "ts_sum",
+            "ts_delta",
+            "ts_decay_linear",
+            "ts_std_dev",
+            "vec_avg",
         ]
         .iter()
         .map(|name| json!({ "name": name }))
@@ -2230,12 +2305,18 @@ mod tests {
             "investability": ["none", "max_trade"],
         });
         let fields = fixture_fields();
-        assert_eq!(template_combinations(&body, &fields).unwrap(), 3 * 2 * 2 * 2);
+        assert_eq!(
+            template_combinations(&body, &fields).unwrap(),
+            3 * 2 * 2 * 2
+        );
         let runs = template_generate(&body, &fields, &fixture_operators(), 100).unwrap();
         assert_eq!(runs.len(), 24);
         let capped = template_generate(&body, &fields, &fixture_operators(), 5).unwrap();
         assert_eq!(capped.len(), 5);
-        assert!(runs.iter().all(|r| !r["expression"].as_str().unwrap().contains('$')));
+        assert!(
+            runs.iter()
+                .all(|r| !r["expression"].as_str().unwrap().contains('$'))
+        );
     }
 
     #[test]
@@ -2256,13 +2337,20 @@ mod tests {
         let (seeds, _) = evolution_seeds(&alphas, "USA", 1, "TOP3000", &[], 10);
         assert_eq!(seeds[0]["alphaId"], "a1");
         let body = json!({ "region": "USA", "delay": 1, "universe": "TOP3000", "population": 6, "mutation_rate": 0.3, "neutralizations": ["INDUSTRY"] });
-        let runs = evolution_generate(&body, &fixture_fields(), &fixture_operators(), &alphas, 18).unwrap();
+        let runs = evolution_generate(&body, &fixture_fields(), &fixture_operators(), &alphas, 18)
+            .unwrap();
         assert_eq!(runs.len(), 18);
         assert!(runs.iter().any(|r| r["generation"] == 0));
-        assert!(runs.iter().any(|r| r["generation"].as_u64().unwrap_or(0) > 0));
-        let again = evolution_generate(&body, &fixture_fields(), &fixture_operators(), &alphas, 18).unwrap();
+        assert!(
+            runs.iter()
+                .any(|r| r["generation"].as_u64().unwrap_or(0) > 0)
+        );
+        let again = evolution_generate(&body, &fixture_fields(), &fixture_operators(), &alphas, 18)
+            .unwrap();
         assert_eq!(runs, again);
-        assert!(evolution_generate(&body, &fixture_fields(), &fixture_operators(), &[], 5).is_err());
+        assert!(
+            evolution_generate(&body, &fixture_fields(), &fixture_operators(), &[], 5).is_err()
+        );
     }
 
     #[test]
@@ -2276,8 +2364,10 @@ mod tests {
             let crossed = crossover("rank(close)", "rank(volume)", &mut rng);
             validate_expression(&crossed, &ops).unwrap();
         }
-        assert!(objective(&json!({ "sharpe": 2.0, "fitness": 1.0, "turnover": 0.2 })) >
-                objective(&json!({ "sharpe": 0.5, "fitness": 0.2, "turnover": 0.8 })));
+        assert!(
+            objective(&json!({ "sharpe": 2.0, "fitness": 1.0, "turnover": 0.2 }))
+                > objective(&json!({ "sharpe": 0.5, "fitness": 0.2, "turnover": 0.8 }))
+        );
     }
 
     #[test]
@@ -2307,7 +2397,15 @@ mod tests {
         let parent = "group_neutralize(ts_rank(close, 20), industry)";
         let settings = base_settings(&json!({ "region": "USA", "delay": 1 }));
         let body = json!({ "alpha_id": "a1", "axes": ["windows", "operators", "fields", "settings"], "tiers": ["explore"] });
-        let runs = remix_local_generate(parent, &settings, &body, &fixture_fields(), &fixture_operators(), 12).unwrap();
+        let runs = remix_local_generate(
+            parent,
+            &settings,
+            &body,
+            &fixture_fields(),
+            &fixture_operators(),
+            12,
+        )
+        .unwrap();
         assert_eq!(runs.len(), 12);
         assert!(runs.iter().all(|r| r["source"] == "local-variation"));
     }
@@ -2318,7 +2416,10 @@ mod tests {
         let runs = super_generate(&body, &[]).unwrap();
         assert_eq!(runs.len(), 5 * 4 * 2 * 2);
         assert!(runs.iter().all(|r| r["simType"] == "SUPER"));
-        assert!(runs.iter().all(|r| r["settings"]["selectionHandling"] == "POSITIVE"));
+        assert!(
+            runs.iter()
+                .all(|r| r["settings"]["selectionHandling"] == "POSITIVE")
+        );
         let chosen = json!({
             "region": "USA", "delay": 1, "selectionLimit": 10, "activation": "IS",
             "selections": [{ "name": "Mine", "code": "1 - prod_correlation" }],
@@ -2346,22 +2447,44 @@ mod tests {
         let fields = fixture_fields();
         let settings = base_settings(&json!({ "region": "USA", "delay": 1 }));
         let body = json!({ "alphaId": "a1", "mode": "sweep", "k": 3, "budget": 6 });
-        let runs = fields_sampler_generate("rank(close / volume)", &settings, &body, &fields, &fixture_operators(), 6).unwrap();
+        let runs = fields_sampler_generate(
+            "rank(close / volume)",
+            &settings,
+            &body,
+            &fields,
+            &fixture_operators(),
+            6,
+        )
+        .unwrap();
         assert_eq!(runs.len(), 6);
-        assert!(runs.iter().all(|r| r["expression"] != "rank(close / volume)"));
+        assert!(
+            runs.iter()
+                .all(|r| r["expression"] != "rank(close / volume)")
+        );
         let buckets = field_buckets(&fields, &["close".to_string(), "assets".to_string()]);
         assert_eq!(buckets.len(), 2);
         assert!(buckets[0].contains(&"close".to_string()));
         assert!(buckets[1].contains(&"assets".to_string()));
         // Bucket members come only from the seed's dataset.
-        assert!(buckets[0].iter().all(|id| ["close", "open", "volume", "vwap", "returns"].contains(&id.as_str())));
+        assert!(
+            buckets[0]
+                .iter()
+                .all(|id| ["close", "open", "volume", "vwap", "returns"].contains(&id.as_str()))
+        );
     }
 
     #[test]
     fn correlation_breaker_reshapes() {
         let settings = base_settings(&json!({ "region": "USA", "delay": 1 }));
         let body = json!({ "alphaId": "a1", "recipes": ["ts_rank_wrap", "decay_sweep", "field_swap"], "custom": [{ "id": "c1", "name": "Mine", "code": "rank(alpha)" }] });
-        let runs = correlation_breaker_generate("rank(ts_delta(close, 5))", &settings, &body, &fixture_fields(), &fixture_operators()).unwrap();
+        let runs = correlation_breaker_generate(
+            "rank(ts_delta(close, 5))",
+            &settings,
+            &body,
+            &fixture_fields(),
+            &fixture_operators(),
+        )
+        .unwrap();
         assert!(runs.len() >= 3 + 4 + 1);
         assert!(runs.iter().any(|r| r["recipe"] == "c1"));
     }

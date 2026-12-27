@@ -46,10 +46,7 @@ pub struct PersistentCookieJar {
 /// `{"encrypted": "enc:v1:..."}` wrapping the JSON cookie map; the legacy
 /// format was the plaintext map itself. Returns the cookies plus whether
 /// the file held legacy plaintext (and so must be rewritten encrypted).
-fn parse_cookie_file(
-    raw: &str,
-    secrets: Option<&SecretStore>,
-) -> (HashMap<String, String>, bool) {
+fn parse_cookie_file(raw: &str, secrets: Option<&SecretStore>) -> (HashMap<String, String>, bool) {
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return (HashMap::new(), false);
     };
@@ -482,8 +479,7 @@ impl BrainClient {
     pub async fn poll_json(&self, path: &str) -> Result<Value, AppError> {
         for attempt in 0..15 {
             let resp = self.raw_request(Method::GET, path, None).await?;
-            let empty = resp.body.is_null()
-                || resp.body.as_object().is_some_and(|o| o.is_empty());
+            let empty = resp.body.is_null() || resp.body.as_object().is_some_and(|o| o.is_empty());
             if resp.status == 429 {
                 let wait = resp.retry_after_secs.unwrap_or(5).min(30);
                 tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -508,10 +504,7 @@ impl BrainClient {
     }
 
     /// Submit a simulation. The caller reads the id from `Location`.
-    pub async fn submit_simulation(
-        &self,
-        payload: &Value,
-    ) -> Result<BrainHttpResponse, AppError> {
+    pub async fn submit_simulation(&self, payload: &Value) -> Result<BrainHttpResponse, AppError> {
         self.raw_request(Method::POST, "/simulations", Some(payload))
             .await
     }
@@ -530,12 +523,8 @@ impl BrainClient {
         &self,
         platform_id: &str,
     ) -> Result<BrainHttpResponse, AppError> {
-        self.raw_request(
-            Method::DELETE,
-            &format!("/simulations/{platform_id}"),
-            None,
-        )
-        .await
+        self.raw_request(Method::DELETE, &format!("/simulations/{platform_id}"), None)
+            .await
     }
 
     /// One attempt, no retry loop: the engine owns backoff so it can honour
@@ -562,7 +551,9 @@ impl BrainClient {
             drop(_permit);
             self.capture_quota_headers(resp.headers()).await;
             let status = resp.status();
-            if status == StatusCode::UNAUTHORIZED && attempt == 0 && self.try_refresh_session().await
+            if status == StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && self.try_refresh_session().await
             {
                 continue;
             }
@@ -590,7 +581,9 @@ impl BrainClient {
                 body,
             });
         }
-        Err(AppError::Upstream(format!("{method} {path} exhausted retries")))
+        Err(AppError::Upstream(format!(
+            "{method} {path} exhausted retries"
+        )))
     }
 
     pub async fn cooldown_remaining_secs(&self) -> Option<u64> {
@@ -616,9 +609,11 @@ impl BrainClient {
         let mut refreshed = false;
 
         for attempt in 0..=MAX_RETRIES {
-            let _permit = self.request_sem.acquire().await.map_err(|_| {
-                AppError::Upstream("BRAIN client semaphore closed".into())
-            })?;
+            let _permit = self
+                .request_sem
+                .acquire()
+                .await
+                .map_err(|_| AppError::Upstream("BRAIN client semaphore closed".into()))?;
             let mut req = self.http.request(method.clone(), &url);
             if let Some(json_body) = body {
                 req = req.json(json_body);

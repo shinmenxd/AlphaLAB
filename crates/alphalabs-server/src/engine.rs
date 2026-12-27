@@ -140,7 +140,9 @@ impl Engine {
 
     /// Broadcast one `{topic, payload}` envelope to every WebSocket client.
     pub fn emit(&self, topic: &str, payload: Value) {
-        let _ = self.events.send(json!({ "topic": topic, "payload": payload }));
+        let _ = self
+            .events
+            .send(json!({ "topic": topic, "payload": payload }));
     }
 
     // ------------------------------------------------------------------
@@ -156,55 +158,55 @@ impl Engine {
         state: &'a Arc<AppState>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-        let _guard = self.dispatch_lock.lock().await;
-        let signed_in = *state.signed_in.read().await;
-        let quota = state.brain.quota().await;
-        let quota_remaining = quota.effective_remaining();
-        let paused = self.quota_pause_remaining().await;
+            let _guard = self.dispatch_lock.lock().await;
+            let signed_in = *state.signed_in.read().await;
+            let quota = state.brain.quota().await;
+            let quota_remaining = quota.effective_remaining();
+            let paused = self.quota_pause_remaining().await;
 
-        let free = self.slots.available_permits();
-        let (claim, waiting) = {
-            let tasks = state.lab_tasks.read().await;
-            plan_dispatch(&tasks, free, signed_in, quota_remaining, paused.is_some())
-        };
-
-        if !waiting.is_empty() {
-            let reason = if !signed_in {
-                "Waiting: sign in to BRAIN to dispatch simulations".to_string()
-            } else if let Some((secs, why)) = &paused {
-                format!("Waiting: {why} (retrying in about {secs}s)")
-            } else if quota_remaining == Some(0) {
-                "Waiting: BRAIN simulation quota exhausted for today".to_string()
-            } else {
-                "Waiting for a free simulation slot".to_string()
+            let free = self.slots.available_permits();
+            let (claim, waiting) = {
+                let tasks = state.lab_tasks.read().await;
+                plan_dispatch(&tasks, free, signed_in, quota_remaining, paused.is_some())
             };
-            self.mark_waiting(state, &waiting, &reason).await;
-            if signed_in && (paused.is_some() || quota_remaining == Some(0)) {
-                let delay = paused
-                    .as_ref()
-                    .map(|(secs, _)| *secs)
-                    .or_else(|| quota.reset_secs.map(|s| s.clamp(30, 3600) as u64))
-                    .unwrap_or(300);
-                self.schedule_redispatch(state, delay);
-            }
-        }
 
-        for task_id in claim {
-            let Ok(permit) = self.slots.clone().try_acquire_owned() else {
-                break;
-            };
-            if !self.claim_task(state, task_id).await {
-                drop(permit);
-                continue;
+            if !waiting.is_empty() {
+                let reason = if !signed_in {
+                    "Waiting: sign in to BRAIN to dispatch simulations".to_string()
+                } else if let Some((secs, why)) = &paused {
+                    format!("Waiting: {why} (retrying in about {secs}s)")
+                } else if quota_remaining == Some(0) {
+                    "Waiting: BRAIN simulation quota exhausted for today".to_string()
+                } else {
+                    "Waiting for a free simulation slot".to_string()
+                };
+                self.mark_waiting(state, &waiting, &reason).await;
+                if signed_in && (paused.is_some() || quota_remaining == Some(0)) {
+                    let delay = paused
+                        .as_ref()
+                        .map(|(secs, _)| *secs)
+                        .or_else(|| quota.reset_secs.map(|s| s.clamp(30, 3600) as u64))
+                        .unwrap_or(300);
+                    self.schedule_redispatch(state, delay);
+                }
             }
-            let engine = self.clone();
-            let st = state.clone();
-            tokio::spawn(async move {
-                engine.run_task(&st, task_id, None, permit).await;
-                engine.dispatch(&st).await;
-            });
-        }
-        self.emit_state(state).await;
+
+            for task_id in claim {
+                let Ok(permit) = self.slots.clone().try_acquire_owned() else {
+                    break;
+                };
+                if !self.claim_task(state, task_id).await {
+                    drop(permit);
+                    continue;
+                }
+                let engine = self.clone();
+                let st = state.clone();
+                tokio::spawn(async move {
+                    engine.run_task(&st, task_id, None, permit).await;
+                    engine.dispatch(&st).await;
+                });
+            }
+            self.emit_state(state).await;
         })
     }
 
@@ -420,13 +422,14 @@ impl Engine {
                 .and_then(|t| t["best"]["alphaId"].as_str().map(str::to_string));
             let note = format!(
                 "Complete: {simulated} simulated, {failed} failed{}",
-                best.map(|id| format!("; best alpha {id}")).unwrap_or_default()
+                best.map(|id| format!("; best alpha {id}"))
+                    .unwrap_or_default()
             );
             self.finish_task(state, task_id, "complete", &note, None, None)
                 .await;
         } else {
-            let note = last_error
-                .unwrap_or_else(|| "Every simulation in this task failed".to_string());
+            let note =
+                last_error.unwrap_or_else(|| "Every simulation in this task failed".to_string());
             self.finish_task(state, task_id, "failed", &note, None, None)
                 .await;
         }
@@ -498,7 +501,11 @@ impl Engine {
                 started_epoch: epoch_secs(),
                 progress: None,
                 platform_status: None,
-                message: Some(format!("Submitting simulation {}/{} to BRAIN", index + 1, target)),
+                message: Some(format!(
+                    "Submitting simulation {}/{} to BRAIN",
+                    index + 1,
+                    target
+                )),
                 cancel: cancel.clone(),
             },
         );
@@ -627,61 +634,52 @@ impl Engine {
             }
 
             match state.brain.simulation_status(platform_id).await {
-                Ok(resp) => {
-                    match parse_poll_response(&resp, self.config.poll_interval) {
-                        PollOutcome::Running {
+                Ok(resp) => match parse_poll_response(&resp, self.config.poll_interval) {
+                    PollOutcome::Running {
+                        progress,
+                        platform_status,
+                        message,
+                        delay: next,
+                    } => {
+                        delay = next;
+                        self.on_progress(
+                            state,
+                            task_id,
+                            record_id,
                             progress,
-                            platform_status,
-                            message,
-                            delay: next,
-                        } => {
-                            delay = next;
-                            self.on_progress(
-                                state,
-                                task_id,
-                                record_id,
-                                progress,
-                                platform_status.as_deref(),
-                                message.as_deref(),
-                            )
-                            .await;
-                        }
-                        PollOutcome::Complete { alpha_id, message } => {
-                            let metrics = self
-                                .on_complete(state, task_id, record_id, &alpha_id, message)
-                                .await;
-                            return RunOutcome::Complete { alpha_id, metrics };
-                        }
-                        PollOutcome::Failed { message } => {
-                            self.update_simulation(
-                                state,
-                                record_id,
-                                "failed",
-                                None,
-                                None,
-                                Some(&message),
-                                Some(&message),
-                            )
-                            .await;
-                            return RunOutcome::Failed { message };
-                        }
-                        PollOutcome::Retry {
-                            message,
-                            delay: next,
-                        } => {
-                            delay = next;
-                            self.on_progress(
-                                state,
-                                task_id,
-                                record_id,
-                                None,
-                                None,
-                                Some(&message),
-                            )
-                            .await;
-                        }
+                            platform_status.as_deref(),
+                            message.as_deref(),
+                        )
+                        .await;
                     }
-                }
+                    PollOutcome::Complete { alpha_id, message } => {
+                        let metrics = self
+                            .on_complete(state, task_id, record_id, &alpha_id, message)
+                            .await;
+                        return RunOutcome::Complete { alpha_id, metrics };
+                    }
+                    PollOutcome::Failed { message } => {
+                        self.update_simulation(
+                            state,
+                            record_id,
+                            "failed",
+                            None,
+                            None,
+                            Some(&message),
+                            Some(&message),
+                        )
+                        .await;
+                        return RunOutcome::Failed { message };
+                    }
+                    PollOutcome::Retry {
+                        message,
+                        delay: next,
+                    } => {
+                        delay = next;
+                        self.on_progress(state, task_id, record_id, None, None, Some(&message))
+                            .await;
+                    }
+                },
                 Err(err) => {
                     // Transient network trouble: back off and keep polling
                     // until the deadline rather than failing the task.
@@ -882,14 +880,13 @@ impl Engine {
         let Some(sim) = active else {
             // Not in flight here: settle the stored row/task if it claims
             // to be running, so nothing is stuck.
-            let row: Option<(i64, Option<i64>, String)> = sqlx::query_as(
-                "SELECT id, task_id, status FROM simulations WHERE id = ?",
-            )
-            .bind(record_id)
-            .fetch_optional(state.db.pool())
-            .await
-            .ok()
-            .flatten();
+            let row: Option<(i64, Option<i64>, String)> =
+                sqlx::query_as("SELECT id, task_id, status FROM simulations WHERE id = ?")
+                    .bind(record_id)
+                    .fetch_optional(state.db.pool())
+                    .await
+                    .ok()
+                    .flatten();
             return match row {
                 Some((id, task_id, status))
                     if matches!(status.as_str(), "queued" | "waiting" | "running") =>
@@ -953,7 +950,11 @@ impl Engine {
             }
         }
         self.emit_state(state).await;
-        let row = self.active_rows().await.into_iter().find(|r| r["id"].as_i64() == Some(record_id));
+        let row = self
+            .active_rows()
+            .await
+            .into_iter()
+            .find(|r| r["id"].as_i64() == Some(record_id));
         (
             acknowledged,
             row.or_else(|| Some(json!({ "id": record_id, "status": "CANCELLED" }))),
@@ -983,7 +984,10 @@ impl Engine {
                 task["lab"].as_str() == Some(f) || task["name"].as_str() == Some(f)
             });
             if matches_filter
-                && matches!(task["status"].as_str(), Some("queued" | "waiting" | "paused"))
+                && matches!(
+                    task["status"].as_str(),
+                    Some("queued" | "waiting" | "paused")
+                )
             {
                 task["status"] = json!("cancelled");
                 task["message"] = json!("Dropped from queue");
@@ -1032,7 +1036,12 @@ impl Engine {
                         None => {
                             let expr = task["expression"].as_str().unwrap_or_default();
                             match self
-                                .insert_simulation(state, task_id, expr, &simulation_settings(&task))
+                                .insert_simulation(
+                                    state,
+                                    task_id,
+                                    expr,
+                                    &simulation_settings(&task),
+                                )
                                 .await
                             {
                                 Ok(id) => id,
@@ -1051,8 +1060,7 @@ impl Engine {
                     resumed.push(record_id);
                     self.update_task(state, task_id, |t| {
                         t["simulationId"] = json!(record_id);
-                        t["message"] =
-                            json!(format!("Resumed polling simulation {platform_id}"));
+                        t["message"] = json!(format!("Resumed polling simulation {platform_id}"));
                     })
                     .await;
                     let Ok(permit) = self.slots.clone().try_acquire_owned() else {
@@ -1510,7 +1518,9 @@ pub fn apply_run_result(
         "at": now_iso_utc(),
     });
     if let Some(metrics) = metrics {
-        for key in ["sharpe", "fitness", "turnover", "returns", "drawdown", "margin"] {
+        for key in [
+            "sharpe", "fitness", "turnover", "returns", "drawdown", "margin",
+        ] {
             result[key] = metrics[key].clone();
         }
         let score = crate::labs::objective(metrics);
@@ -1735,7 +1745,9 @@ pub fn parse_poll_response(resp: &BrainHttpResponse, base_delay: Duration) -> Po
             None => match message {
                 Some(message) => PollOutcome::Failed { message },
                 None => PollOutcome::Retry {
-                    message: "BRAIN reports COMPLETE but has not named the alpha yet; polling again".into(),
+                    message:
+                        "BRAIN reports COMPLETE but has not named the alpha yet; polling again"
+                            .into(),
                     delay,
                 },
             },
@@ -1774,15 +1786,13 @@ fn brain_error_detail(body: &Value) -> String {
         let parts: Vec<String> = obj
             .iter()
             .filter_map(|(k, v)| {
-                v.as_str()
-                    .map(|s| format!("{k}: {s}"))
-                    .or_else(|| {
-                        v.as_array().and_then(|arr| {
-                            arr.first()
-                                .and_then(|x| x.as_str())
-                                .map(|s| format!("{k}: {s}"))
-                        })
+                v.as_str().map(|s| format!("{k}: {s}")).or_else(|| {
+                    v.as_array().and_then(|arr| {
+                        arr.first()
+                            .and_then(|x| x.as_str())
+                            .map(|s| format!("{k}: {s}"))
                     })
+                })
             })
             .collect();
         if !parts.is_empty() {
@@ -1818,7 +1828,11 @@ pub fn extract_metrics(alpha: &Value) -> Value {
 /// every `$variable` expanded from the task's variable definitions (and the
 /// synced catalog for field variables). Errors are task-failing and clear;
 /// a raw `$var` is never returned.
-pub fn resolve_run_expression(run: &Value, task: &Value, fields: &[Value]) -> Result<String, String> {
+pub fn resolve_run_expression(
+    run: &Value,
+    task: &Value,
+    fields: &[Value],
+) -> Result<String, String> {
     let raw = run["expression"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -1887,9 +1901,7 @@ pub fn expand_template(
             match chosen.get(name) {
                 Some(value) => out.push_str(value),
                 None => {
-                    return Err(format!(
-                        "Template variable ${name} could not be expanded"
-                    ));
+                    return Err(format!("Template variable ${name} could not be expanded"));
                 }
             }
             i = end;
@@ -1944,57 +1956,55 @@ fn variable_candidates(name: &str, def: &Value, fields: &[Value]) -> Result<Vec<
                 _ => None,
             })
             .collect()),
-        Value::Object(_) => {
-            match def["kind"].as_str() {
-                Some("fields") => {
-                    let dataset_ids: Vec<&str> = def["dataset_ids"]
-                        .as_array()
-                        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                        .unwrap_or_default();
-                    let mut out: Vec<String> = Vec::new();
-                    for field in fields {
-                        let field_id = field["field_id"]
-                            .as_str()
-                            .or_else(|| field["id"].as_str())
-                            .or_else(|| field["fieldId"].as_str());
-                        let dataset_id = field["dataset_id"]
-                            .as_str()
-                            .or_else(|| field["dataset"]["id"].as_str())
-                            .or_else(|| field["datasetId"].as_str());
-                        let in_scope = dataset_ids.is_empty()
-                            || dataset_id.is_some_and(|d| dataset_ids.contains(&d));
-                        if in_scope
-                            && let Some(field_id) = field_id
-                            && !out.iter().any(|x| x == field_id)
-                        {
-                            out.push(field_id.to_string());
-                        }
+        Value::Object(_) => match def["kind"].as_str() {
+            Some("fields") => {
+                let dataset_ids: Vec<&str> = def["dataset_ids"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let mut out: Vec<String> = Vec::new();
+                for field in fields {
+                    let field_id = field["field_id"]
+                        .as_str()
+                        .or_else(|| field["id"].as_str())
+                        .or_else(|| field["fieldId"].as_str());
+                    let dataset_id = field["dataset_id"]
+                        .as_str()
+                        .or_else(|| field["dataset"]["id"].as_str())
+                        .or_else(|| field["datasetId"].as_str());
+                    let in_scope = dataset_ids.is_empty()
+                        || dataset_id.is_some_and(|d| dataset_ids.contains(&d));
+                    if in_scope
+                        && let Some(field_id) = field_id
+                        && !out.iter().any(|x| x == field_id)
+                    {
+                        out.push(field_id.to_string());
                     }
-                    if out.is_empty() {
-                        return Err(format!(
-                            "Template variable ${name} needs fields from dataset(s) [{}], but none are synced locally; sync the catalog first",
-                            dataset_ids.join(", ")
-                        ));
-                    }
-                    Ok(out)
                 }
-                _ => {
-                    if let Some(text) = def["values"].as_str() {
-                        Ok(split_values(text))
-                    } else if def["values"].is_array() {
-                        variable_candidates(name, &def["values"], fields)
-                    } else if let Some(text) = def["value"].as_str() {
-                        Ok(vec![text.to_string()])
-                    } else if let Some(n) = def["value"].as_f64() {
-                        Ok(vec![n.to_string()])
-                    } else {
-                        Err(format!(
-                            "Template variable ${name} has a definition this engine cannot expand"
-                        ))
-                    }
+                if out.is_empty() {
+                    return Err(format!(
+                        "Template variable ${name} needs fields from dataset(s) [{}], but none are synced locally; sync the catalog first",
+                        dataset_ids.join(", ")
+                    ));
+                }
+                Ok(out)
+            }
+            _ => {
+                if let Some(text) = def["values"].as_str() {
+                    Ok(split_values(text))
+                } else if def["values"].is_array() {
+                    variable_candidates(name, &def["values"], fields)
+                } else if let Some(text) = def["value"].as_str() {
+                    Ok(vec![text.to_string()])
+                } else if let Some(n) = def["value"].as_f64() {
+                    Ok(vec![n.to_string()])
+                } else {
+                    Err(format!(
+                        "Template variable ${name} has a definition this engine cannot expand"
+                    ))
                 }
             }
-        }
+        },
         _ => Err(format!(
             "Template variable ${name} has a definition this engine cannot expand"
         )),
@@ -2013,7 +2023,12 @@ fn split_values(text: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn resp(status: u16, location: Option<&str>, retry: Option<u64>, body: Value) -> BrainHttpResponse {
+    fn resp(
+        status: u16,
+        location: Option<&str>,
+        retry: Option<u64>,
+        body: Value,
+    ) -> BrainHttpResponse {
         BrainHttpResponse {
             status,
             location: location.map(str::to_string),
@@ -2080,7 +2095,12 @@ mod tests {
         let base = Duration::from_secs(5);
         // Running with progress + Retry-After.
         match parse_poll_response(
-            &resp(200, None, Some(9), json!({ "status": "RUNNING", "progress": 0.4 })),
+            &resp(
+                200,
+                None,
+                Some(9),
+                json!({ "status": "RUNNING", "progress": 0.4 }),
+            ),
             base,
         ) {
             PollOutcome::Running {
@@ -2097,10 +2117,17 @@ mod tests {
         }
         // Percent-style progress is normalised.
         match parse_poll_response(
-            &resp(200, None, None, json!({ "status": "PENDING", "progress": 55 })),
+            &resp(
+                200,
+                None,
+                None,
+                json!({ "status": "PENDING", "progress": 55 }),
+            ),
             base,
         ) {
-            PollOutcome::Running { progress, delay, .. } => {
+            PollOutcome::Running {
+                progress, delay, ..
+            } => {
                 assert_eq!(progress, Some(0.55));
                 assert_eq!(delay, base);
             }
@@ -2109,7 +2136,12 @@ mod tests {
         // Complete with alpha id.
         assert_eq!(
             parse_poll_response(
-                &resp(200, None, None, json!({ "status": "COMPLETE", "alpha": "aBc123" })),
+                &resp(
+                    200,
+                    None,
+                    None,
+                    json!({ "status": "COMPLETE", "alpha": "aBc123" })
+                ),
                 base,
             ),
             PollOutcome::Complete {
@@ -2120,14 +2152,24 @@ mod tests {
         // Complete with only an error message is a failure, not a success.
         assert!(matches!(
             parse_poll_response(
-                &resp(200, None, None, json!({ "status": "COMPLETE", "alpha": null, "message": "Operator not found" })),
+                &resp(
+                    200,
+                    None,
+                    None,
+                    json!({ "status": "COMPLETE", "alpha": null, "message": "Operator not found" })
+                ),
                 base,
             ),
             PollOutcome::Failed { .. }
         ));
         // ERROR status surfaces BRAIN's message.
         match parse_poll_response(
-            &resp(200, None, None, json!({ "status": "ERROR", "message": "Division by zero" })),
+            &resp(
+                200,
+                None,
+                None,
+                json!({ "status": "ERROR", "message": "Division by zero" }),
+            ),
             base,
         ) {
             PollOutcome::Failed { message } => assert_eq!(message, "Division by zero"),
@@ -2159,12 +2201,8 @@ mod tests {
             json!({ "field_id": "close", "dataset_id": "pv1" }),
             json!({ "field_id": "earnings", "dataset_id": "fundamental6" }),
         ];
-        let expanded = expand_template(
-            "rank($op($field, $lookback))",
-            Some(&variables),
-            &fields,
-        )
-        .expect("expand");
+        let expanded = expand_template("rank($op($field, $lookback))", Some(&variables), &fields)
+            .expect("expand");
         assert_eq!(expanded, "rank(ts_rank(close, 21))");
         assert!(!expanded.contains('$'));
 
@@ -2174,8 +2212,8 @@ mod tests {
         assert_eq!(expanded, "21 + 21");
 
         // Missing definition fails clearly instead of sending a raw $var.
-        let err = expand_template("rank($missing)", Some(&variables), &fields)
-            .expect_err("missing var");
+        let err =
+            expand_template("rank($missing)", Some(&variables), &fields).expect_err("missing var");
         assert!(err.contains("$missing"), "{err}");
 
         // Field variable with nothing synced for its dataset fails clearly.
@@ -2257,15 +2295,25 @@ mod tests {
         });
         assert_eq!(task_runs(&task).len(), 3);
         let runs = task_runs(&task);
-        apply_run_result(&mut task, &runs[0], Some("a1"),
-            Some(&json!({ "alphaId": "a1", "sharpe": 1.0, "fitness": 0.8, "turnover": 0.2 })), None);
+        apply_run_result(
+            &mut task,
+            &runs[0],
+            Some("a1"),
+            Some(&json!({ "alphaId": "a1", "sharpe": 1.0, "fitness": 0.8, "turnover": 0.2 })),
+            None,
+        );
         assert_eq!(task["simulated"], 1);
         assert_eq!(task["queued"], 2);
         apply_run_result(&mut task, &runs[1], None, None, Some("BRAIN rejected"));
         assert_eq!(task["failed"], 1);
         assert_eq!(task["failures"].as_array().unwrap().len(), 1);
-        apply_run_result(&mut task, &runs[2], Some("a3"),
-            Some(&json!({ "alphaId": "a3", "sharpe": 2.5, "fitness": 1.8, "turnover": 0.15 })), None);
+        apply_run_result(
+            &mut task,
+            &runs[2],
+            Some("a3"),
+            Some(&json!({ "alphaId": "a3", "sharpe": 2.5, "fitness": 1.8, "turnover": 0.15 })),
+            None,
+        );
         assert_eq!(task["simulated"], 2);
         assert_eq!(task["queued"], 0);
         assert_eq!(task["best"]["alphaId"], "a3");
@@ -2282,7 +2330,8 @@ mod tests {
         assert_eq!(public_status("complete"), "COMPLETE");
         assert_eq!(public_status("failed"), "FAILED");
         assert_eq!(public_status("cancelled"), "FAILED");
-        let task = public_task(&json!({ "id": 1, "status": "waiting", "expression": "rank(close)" }));
+        let task =
+            public_task(&json!({ "id": 1, "status": "waiting", "expression": "rank(close)" }));
         assert_eq!(task["status"], "QUEUED");
         assert_eq!(task["fields"], 1);
     }

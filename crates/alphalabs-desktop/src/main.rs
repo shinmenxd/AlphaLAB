@@ -10,9 +10,7 @@ async fn open_brain(app: tauri::AppHandle, url: String) -> Result<(), String> {
     // Only ever open BRAIN itself in the signed-in window, and read the
     // session cookies in-process from encrypted storage — they are never
     // fetched over the local HTTP API or passed through the frontend.
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some("platform.worldquantbrain.com")
-    {
+    if parsed.scheme() != "https" || parsed.host_str() != Some("platform.worldquantbrain.com") {
         return Err("Only platform.worldquantbrain.com can open in the BRAIN window".into());
     }
     if let Some(win) = app.get_webview_window("brain-view") {

@@ -306,7 +306,8 @@ impl SyncEngine {
     }
 
     pub async fn cache_get_json(&self, key: &str) -> Option<Value> {
-        self.cache_get_json_ttl(key, Self::cache_ttl_secs(key)).await
+        self.cache_get_json_ttl(key, Self::cache_ttl_secs(key))
+            .await
     }
 
     pub async fn cache_get_json_ttl(&self, key: &str, ttl_secs: Option<i64>) -> Option<Value> {
