@@ -2,34 +2,33 @@
 
 use std::sync::mpsc;
 
-use serde::Deserialize;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
-#[derive(Deserialize)]
-struct BrainCookie {
-    name: String,
-    value: String,
-}
-
 #[tauri::command]
-async fn open_brain(
-    app: tauri::AppHandle,
-    url: String,
-    cookies: Vec<BrainCookie>,
-) -> Result<(), String> {
+async fn open_brain(app: tauri::AppHandle, url: String) -> Result<(), String> {
     let parsed: tauri::Url = url.parse().map_err(|e| format!("Invalid URL: {e}"))?;
+    // Only ever open BRAIN itself in the signed-in window, and read the
+    // session cookies in-process from encrypted storage — they are never
+    // fetched over the local HTTP API or passed through the frontend.
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("platform.worldquantbrain.com")
+    {
+        return Err("Only platform.worldquantbrain.com can open in the BRAIN window".into());
+    }
     if let Some(win) = app.get_webview_window("brain-view") {
         let _ = win.navigate(parsed);
         let _ = win.set_focus();
         return Ok(());
     }
 
-    let cookie_script = cookies
+    let cookie_script = alphalabs_server::brain_cookies_for_desktop()
         .into_iter()
-        .filter(|c| !c.name.is_empty())
-        .map(|c| {
-            let n = serde_json::to_string(&format!("{}={}; path=/; domain=.worldquantbrain.com", c.name, c.value))
-                .unwrap_or_else(|_| "\"\"".to_string());
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, value)| {
+            let n = serde_json::to_string(&format!(
+                "{name}={value}; path=/; domain=.worldquantbrain.com"
+            ))
+            .unwrap_or_else(|_| "\"\"".to_string());
             format!("document.cookie = {n};")
         })
         .collect::<Vec<_>>()

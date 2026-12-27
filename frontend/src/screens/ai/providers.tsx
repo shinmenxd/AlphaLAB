@@ -1,6 +1,6 @@
 import { useMutation } from '@tanstack/react-query'
 import { ExternalLinkIcon, PlugZapIcon, PlusIcon, ServerIcon } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { http } from '@/api/http'
 import { fmt } from '@/lib/format'
@@ -121,6 +121,10 @@ const PRESET_ENDPOINTS = [
 ] as const
 
 function LocalThirdPartyConnect() {
+  // Only non-secret connection details may live in localStorage. The API
+  // key itself is stored server-side, encrypted at rest; older versions
+  // kept it in localStorage, so a legacy value is migrated to the server
+  // once and then stripped from localStorage.
   const saved = (() => {
     try {
       return JSON.parse(localStorage.getItem('alpha-lab-custom-llm') ?? 'null') as {
@@ -135,17 +139,67 @@ function LocalThirdPartyConnect() {
     }
   })()
 
-  const [preset, setPreset] = useState(
-    saved?.preset && saved.preset !== 'freemodel' ? saved.preset : 'ollama',
-  )
-  const [baseUrl, setBaseUrl] = useState(
+  const initialPreset =
+    saved?.preset && saved.preset !== 'freemodel' ? saved.preset : 'ollama'
+  const initialBaseUrl =
     saved?.baseUrl && !saved.baseUrl.includes('freemodel.in')
       ? saved.baseUrl
-      : 'http://localhost:11434/v1',
-  )
-  const [model, setModel] = useState(saved?.model ?? 'qwen2.5-coder:14b')
-  const [apiKey, setApiKey] = useState(saved?.apiKey ?? '')
+      : 'http://localhost:11434/v1'
+  const initialModel = saved?.model ?? 'qwen2.5-coder:14b'
+  const legacyApiKey = saved?.apiKey ?? ''
+
+  const [preset, setPreset] = useState(initialPreset)
+  const [baseUrl, setBaseUrl] = useState(initialBaseUrl)
+  const [model, setModel] = useState(initialModel)
+  const [apiKey, setApiKey] = useState('')
+  const [hasSavedKey, setHasSavedKey] = useState(false)
   const [connected, setConnected] = useState(saved?.connected ?? false)
+
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        if (legacyApiKey) {
+          await http.post('/api/llm/custom-connect', {
+            preset: initialPreset,
+            baseUrl: initialBaseUrl,
+            model: initialModel,
+            apiKey: legacyApiKey,
+          })
+          localStorage.setItem(
+            'alpha-lab-custom-llm',
+            JSON.stringify({
+              preset: initialPreset,
+              baseUrl: initialBaseUrl,
+              model: initialModel,
+              connected: true,
+            }),
+          )
+        }
+        const status = await http.get<{
+          connected: boolean
+          preset?: string | null
+          baseUrl?: string | null
+          model?: string | null
+          hasApiKey: boolean
+        }>('/api/llm/custom-connect')
+        if (cancelled || !status.connected) return
+        if (status.preset) setPreset(status.preset)
+        if (status.baseUrl) setBaseUrl(status.baseUrl)
+        if (status.model) setModel(status.model)
+        setHasSavedKey(status.hasApiKey)
+        setConnected(true)
+      } catch {
+        // Server unreachable: keep the locally remembered non-secret
+        // details; the key field simply starts empty.
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // Runs once on mount with the initial (legacy) values.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const connect = useMutation({
     mutationFn: () =>
@@ -153,8 +207,10 @@ function LocalThirdPartyConnect() {
     onSuccess: () => {
       localStorage.setItem(
         'alpha-lab-custom-llm',
-        JSON.stringify({ preset, baseUrl, model, apiKey, connected: true }),
+        JSON.stringify({ preset, baseUrl, model, connected: true }),
       )
+      if (apiKey) setHasSavedKey(true)
+      setApiKey('')
       setConnected(true)
       toast.success('Connected to Local / 3rd-Party AI Provider', {
         description: `${baseUrl} (${model || 'default'})`,
@@ -221,7 +277,7 @@ function LocalThirdPartyConnect() {
         <Field label="API Key (optional for local)">
           <Input
             type="password"
-            placeholder="sk-..."
+            placeholder={hasSavedKey ? 'Saved on server — leave blank to keep' : 'sk-...'}
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
           />

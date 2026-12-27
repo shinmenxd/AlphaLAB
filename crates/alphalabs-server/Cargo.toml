@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 alphalabs-core = { path = "../alphalabs-core" }
 anyhow = "1"
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
 axum = { version = "0.8", features = ["ws"] }
 mime_guess = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls", "gzip", "brotli", "deflate"] }

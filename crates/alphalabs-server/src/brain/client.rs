@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, RwLock, Semaphore};
 use crate::{
     brain::models::{BrainAuthBody, BrainUser, LoginOutcome, QuotaSnapshot},
     error::AppError,
+    secrets::{SecretStore, resolve_stored, write_private_file},
 };
 
 const BRAIN_API_BASE: &str = "https://api.worldquantbrain.com";
@@ -37,19 +38,102 @@ pub struct BrainHttpResponse {
 #[derive(Debug)]
 pub struct PersistentCookieJar {
     path: PathBuf,
+    secrets: Option<Arc<SecretStore>>,
     cookies: StdRwLock<HashMap<String, String>>,
 }
 
-impl PersistentCookieJar {
-    pub fn load(path: PathBuf) -> Self {
-        let initial = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<HashMap<String, String>>(&raw).ok())
+/// Parse the on-disk cookie file. Current format is
+/// `{"encrypted": "enc:v1:..."}` wrapping the JSON cookie map; the legacy
+/// format was the plaintext map itself. Returns the cookies plus whether
+/// the file held legacy plaintext (and so must be rewritten encrypted).
+fn parse_cookie_file(
+    raw: &str,
+    secrets: Option<&SecretStore>,
+) -> (HashMap<String, String>, bool) {
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return (HashMap::new(), false);
+    };
+    if let Some(enc) = value.get("encrypted").and_then(|v| v.as_str()) {
+        let (plain, _) = resolve_stored(secrets, enc);
+        let map = plain
+            .and_then(|p| serde_json::from_str::<HashMap<String, String>>(&p).ok())
             .unwrap_or_default();
-        Self {
-            path,
-            cookies: StdRwLock::new(initial),
+        return (map, false);
+    }
+    match serde_json::from_value::<HashMap<String, String>>(value) {
+        Ok(map) => {
+            let plaintext = !map.is_empty();
+            (map, plaintext)
         }
+        Err(_) => (HashMap::new(), false),
+    }
+}
+
+fn write_cookie_file(
+    path: &PathBuf,
+    secrets: Option<&SecretStore>,
+    cookies: &HashMap<String, String>,
+) {
+    // Never write cookies in plaintext: without a usable key they stay
+    // in memory only and the user signs in again next launch.
+    let Some(store) = secrets else { return };
+    let Ok(json) = serde_json::to_string(cookies) else {
+        return;
+    };
+    let Some(enc) = store.encrypt(&json) else {
+        return;
+    };
+    let body = serde_json::json!({ "encrypted": enc }).to_string();
+    if let Err(e) = write_private_file(path, &body) {
+        tracing::warn!(error = %e, "failed to persist BRAIN session cookies");
+    }
+}
+
+/// Read the persisted BRAIN cookies for the desktop shell, which opens
+/// BRAIN in its own window. This is an in-process call from the desktop
+/// binary that embeds this server; cookies are never served over HTTP.
+pub fn load_persisted_cookies(data_dir: &std::path::Path) -> Vec<(String, String)> {
+    let secrets = SecretStore::load_existing(data_dir);
+    let path = data_dir.join("cookies.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let (map, was_plaintext) = parse_cookie_file(&raw, secrets.as_deref());
+    if was_plaintext {
+        // Migrate (or, with no usable key, scrub) the legacy plaintext file.
+        if secrets.is_some() {
+            write_cookie_file(&path, secrets.as_deref(), &map);
+        } else {
+            let _ = std::fs::remove_file(&path);
+            return Vec::new();
+        }
+    }
+    map.into_iter().collect()
+}
+
+impl PersistentCookieJar {
+    pub fn load(path: PathBuf, secrets: Option<Arc<SecretStore>>) -> Self {
+        let (initial, was_plaintext) = match std::fs::read_to_string(&path) {
+            Ok(raw) => parse_cookie_file(&raw, secrets.as_deref()),
+            Err(_) => (HashMap::new(), false),
+        };
+        let jar = Self {
+            path,
+            secrets,
+            cookies: StdRwLock::new(initial),
+        };
+        if was_plaintext {
+            if jar.secrets.is_some() {
+                jar.save();
+            } else {
+                // No usable key: do not leave plaintext cookies on disk.
+                let _ = std::fs::remove_file(&jar.path);
+                if let Ok(mut guard) = jar.cookies.write() {
+                    guard.clear();
+                }
+            }
+        }
+        jar
     }
 
     pub fn clear(&self) {
@@ -59,21 +143,13 @@ impl PersistentCookieJar {
         let _ = std::fs::remove_file(&self.path);
     }
 
-    pub fn snapshot(&self) -> Vec<(String, String)> {
-        self.cookies
-            .read()
-            .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-            .unwrap_or_default()
+    pub fn has_cookies(&self) -> bool {
+        self.cookies.read().map(|g| !g.is_empty()).unwrap_or(false)
     }
 
     fn save(&self) {
-        if let Ok(guard) = self.cookies.read()
-            && let Ok(json) = serde_json::to_string(&*guard)
-        {
-            if let Some(parent) = self.path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::write(&self.path, json);
+        if let Ok(guard) = self.cookies.read() {
+            write_cookie_file(&self.path, self.secrets.as_deref(), &guard);
         }
     }
 }
@@ -196,6 +272,7 @@ impl BrainClient {
 
     pub fn build_persistent_http(
         cookie_path: PathBuf,
+        secrets: Option<Arc<SecretStore>>,
     ) -> Result<(Client, Arc<PersistentCookieJar>), AppError> {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -213,7 +290,7 @@ impl BrainClient {
             "referer",
             HeaderValue::from_static("https://platform.worldquantbrain.com/"),
         );
-        let jar = Arc::new(PersistentCookieJar::load(cookie_path));
+        let jar = Arc::new(PersistentCookieJar::load(cookie_path, secrets));
         let client = Client::builder()
             .cookie_provider(jar.clone())
             .default_headers(headers)
@@ -229,11 +306,10 @@ impl BrainClient {
         &self.http
     }
 
-    pub fn cookie_snapshot(&self) -> Vec<(String, String)> {
-        self.jar
-            .as_ref()
-            .map(|j| j.snapshot())
-            .unwrap_or_default()
+    /// Whether a BRAIN session cookie is held. Status only — cookie
+    /// values never leave the process over HTTP.
+    pub fn has_session_cookies(&self) -> bool {
+        self.jar.as_ref().is_some_and(|j| j.has_cookies())
     }
 
     pub async fn set_credentials(&self, email: String, password: String) {
@@ -664,5 +740,35 @@ mod tests {
         assert_eq!(backoff_secs(1), 2);
         assert_eq!(backoff_secs(2), 4);
         assert_eq!(backoff_secs(5), 4);
+    }
+
+    #[test]
+    fn plaintext_cookie_file_migrates_to_encrypted() {
+        let dir = std::env::temp_dir().join(format!(
+            "alphalabs_cookies_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cookies.json");
+        std::fs::write(&path, r#"{"session":"dummy-cookie-value"}"#).unwrap();
+        let store = SecretStore::load_or_create(&dir).unwrap();
+
+        let jar = PersistentCookieJar::load(path.clone(), Some(store.clone()));
+        assert!(jar.has_cookies());
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("dummy-cookie-value"));
+        assert!(on_disk.contains("enc:v1:"));
+
+        // Reloading decrypts; a wrong key yields an empty jar, not a crash.
+        let jar = PersistentCookieJar::load(path.clone(), Some(store));
+        assert!(jar.has_cookies());
+        let other = SecretStore::load_or_create(&dir.join("other")).unwrap();
+        let jar = PersistentCookieJar::load(path, Some(other));
+        assert!(!jar.has_cookies());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

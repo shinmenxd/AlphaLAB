@@ -2,6 +2,7 @@
 
 mod brain;
 mod cache;
+mod secrets;
 mod engine;
 mod config;
 mod db;
@@ -39,13 +40,27 @@ use tokio::sync::RwLock;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::{brain::BrainClient, config::AppConfig, db::Database, sync::SyncEngine};
+use crate::{
+    brain::BrainClient,
+    config::AppConfig,
+    db::Database,
+    secrets::{SecretStore, resolve_stored, write_private_file},
+    sync::SyncEngine,
+};
+
+/// BRAIN session cookies for the desktop shell's own BRAIN window.
+/// In-process only: cookie values are never served over the local HTTP API.
+pub fn brain_cookies_for_desktop() -> Vec<(String, String)> {
+    brain::load_persisted_cookies(&config::default_data_dir())
+}
 
 #[derive(RustEmbed)]
 #[folder = "../../web"]
 struct EmbeddedWeb;
 
 struct AppState {
+    data_dir: PathBuf,
+    secrets: Option<Arc<SecretStore>>,
     db: Database,
     brain: BrainClient,
     sync: SyncEngine,
@@ -272,33 +287,109 @@ struct StoredLlmKey {
     used_today: i64,
     #[serde(default)]
     created_at: String,
+    /// Custom/local provider connection details (provider == "custom").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
 }
 
-fn llm_keys_file_path() -> PathBuf {
-    config::default_data_dir().join("llm_keys.json")
+fn masked_hint(raw: &str) -> String {
+    let tail: String = raw
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if raw.chars().count() > 4 {
+        format!("••••{tail}")
+    } else {
+        "••••".into()
+    }
 }
 
-fn load_llm_keys() -> Vec<StoredLlmKey> {
-    let raw = match std::fs::read_to_string(llm_keys_file_path()) {
+fn llm_keys_file_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("llm_keys.json")
+}
+
+fn load_llm_keys(
+    data_dir: &std::path::Path,
+    secrets: Option<&SecretStore>,
+) -> Vec<StoredLlmKey> {
+    let raw = match std::fs::read_to_string(llm_keys_file_path(data_dir)) {
         Ok(r) => r,
         Err(_) => return vec![],
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let stored: Vec<StoredLlmKey> = serde_json::from_str(&raw).unwrap_or_default();
+    let mut migrated = false;
+    let mut keys = Vec::new();
+    for mut k in stored {
+        let (resolved, was_plaintext) = resolve_stored(secrets, &k.key);
+        match resolved {
+            Some(key) if !(was_plaintext && secrets.is_none() && !key.is_empty()) => {
+                if was_plaintext {
+                    migrated = true;
+                }
+                // Recompute the hint so legacy hints (which showed the
+                // first characters too) are replaced with a masked one.
+                let hint = masked_hint(&key);
+                if hint != k.hint {
+                    k.hint = hint;
+                    migrated = true;
+                }
+                k.key = key;
+                keys.push(k);
+            }
+            _ => {
+                // Encrypted under a lost/wrong key (or legacy plaintext
+                // with no usable key store): drop the entry rather
+                // than crash; the user can add the key again.
+                migrated = true;
+                tracing::warn!(
+                    provider = %k.provider,
+                    "dropping an LLM key that could not be decrypted"
+                );
+            }
+        }
+    }
+    if migrated {
+        save_llm_keys(data_dir, secrets, &keys);
+    }
+    keys
 }
 
-fn save_llm_keys(keys: &[StoredLlmKey]) {
-    let path = llm_keys_file_path();
-    let Ok(json_str) = serde_json::to_string_pretty(keys) else {
+fn save_llm_keys(
+    data_dir: &std::path::Path,
+    secrets: Option<&SecretStore>,
+    keys: &[StoredLlmKey],
+) {
+    // Encrypt each key for disk; without a usable secret store, write the
+    // entries with blank keys rather than ever writing plaintext.
+    let on_disk: Vec<StoredLlmKey> = keys
+        .iter()
+        .map(|k| {
+            let mut k = k.clone();
+            k.key = if k.key.is_empty() {
+                String::new()
+            } else {
+                secrets
+                    .and_then(|s| s.encrypt(&k.key))
+                    .unwrap_or_default()
+            };
+            k
+        })
+        .collect();
+    let path = llm_keys_file_path(data_dir);
+    let Ok(json_str) = serde_json::to_string_pretty(&on_disk) else {
         return;
     };
-    tokio::spawn(async move {
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        if let Err(e) = tokio::fs::write(&path, json_str).await {
-            tracing::warn!(error = %e, path = %path.display(), "failed to save llm keys");
-        }
-    });
+    if let Err(e) = write_private_file(&path, &json_str) {
+        tracing::warn!(error = %e, path = %path.display(), "failed to save llm keys");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -310,28 +401,60 @@ struct SavedSession {
     permissions: Vec<String>,
 }
 
-fn session_file_path() -> PathBuf {
-    config::default_data_dir().join("session.json")
+fn session_file_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("session.json")
 }
 
-fn load_saved_session() -> Option<SavedSession> {
-    let raw = std::fs::read_to_string(session_file_path()).ok()?;
-    serde_json::from_str(&raw).ok()
+fn load_saved_session(
+    data_dir: &std::path::Path,
+    secrets: Option<&SecretStore>,
+) -> Option<SavedSession> {
+    let raw = std::fs::read_to_string(session_file_path(data_dir)).ok()?;
+    let mut session: SavedSession = serde_json::from_str(&raw).ok()?;
+    if let Some(stored) = session.password.clone() {
+        let (resolved, was_plaintext) = resolve_stored(secrets, &stored);
+        match resolved {
+            Some(pw) => {
+                // Legacy plaintext with no usable key store: scrub it and
+                // ask the user to sign in again instead of using it.
+                session.password = if was_plaintext && secrets.is_none() {
+                    None
+                } else {
+                    Some(pw)
+                };
+                if was_plaintext {
+                    // Transparent migration: rewrite encrypted at once.
+                    write_saved_session(data_dir, secrets, &session);
+                }
+            }
+            None => {
+                // Wrong/missing key: keep the email for the sign-in form,
+                // drop the password, and scrub the undecryptable value.
+                session.password = None;
+                write_saved_session(data_dir, secrets, &session);
+            }
+        }
+    }
+    Some(session)
 }
 
-fn write_saved_session(s: &SavedSession) {
-    let path = session_file_path();
-    let Ok(json_str) = serde_json::to_string_pretty(s) else {
+fn write_saved_session(
+    data_dir: &std::path::Path,
+    secrets: Option<&SecretStore>,
+    session: &SavedSession,
+) {
+    let mut on_disk = session.clone();
+    on_disk.password = match &session.password {
+        Some(pw) if !pw.is_empty() => secrets.and_then(|s| s.encrypt(pw)),
+        _ => None,
+    };
+    let path = session_file_path(data_dir);
+    let Ok(json_str) = serde_json::to_string_pretty(&on_disk) else {
         return;
     };
-    tokio::spawn(async move {
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        if let Err(e) = tokio::fs::write(&path, json_str).await {
-            tracing::warn!(error = %e, path = %path.display(), "failed to save session");
-        }
-    });
+    if let Err(e) = write_private_file(&path, &json_str) {
+        tracing::warn!(error = %e, path = %path.display(), "failed to save session");
+    }
 }
 
 #[derive(Deserialize)]
@@ -417,9 +540,16 @@ async fn prepare_server(
         .try_init();
 
     let config = AppConfig::from_env();
+    let secrets = SecretStore::load_or_create(&config.data_dir);
+    if secrets.is_none() {
+        tracing::warn!(
+            "secret store unavailable; saved password, cookies and LLM keys will not be persisted"
+        );
+    }
     let db = Database::connect(&config.db_path).await?;
     tracing::info!(db = %config.db_path.display(), "SQLite database initialized (WAL mode)");
-    let (http, jar) = BrainClient::build_persistent_http(config.data_dir.join("cookies.json"))?;
+    let (http, jar) =
+        BrainClient::build_persistent_http(config.data_dir.join("cookies.json"), secrets.clone())?;
     let brain = BrainClient::with_jar(http.clone(), jar);
     let sync = SyncEngine::new(brain.clone(), db.clone());
     let cached_alphas = sync.load_cached_alphas().await;
@@ -447,8 +577,8 @@ async fn prepare_server(
         );
     }
 
-    let saved = load_saved_session().unwrap_or_default();
-    let saved_keys = load_llm_keys();
+    let saved = load_saved_session(&config.data_dir, secrets.as_deref()).unwrap_or_default();
+    let saved_keys = load_llm_keys(&config.data_dir, secrets.as_deref());
     let initial_models = if saved_keys
         .iter()
         .any(|k| k.enabled && k.provider == "gemini")
@@ -485,6 +615,8 @@ async fn prepare_server(
         .max()
         .unwrap_or(0);
     let state = Arc::new(AppState {
+        data_dir: config.data_dir.clone(),
+        secrets,
         db,
         brain,
         sync,
@@ -1311,20 +1443,13 @@ async fn api_llm_keys_add(
     Json(req): Json<AddKeyPayload>,
 ) -> Json<Value> {
     let raw = req.key.trim().to_string();
-    let tail: String = raw
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    let head: String = raw.chars().take(4).collect();
-    let hint = if raw.len() > 8 {
-        format!("{head}…{tail}")
-    } else {
-        "••••".into()
-    };
+    if !raw.is_empty() && state.secrets.is_none() {
+        return Json(json!({
+            "ok": false,
+            "error": "Secure key storage is unavailable (secret key file unreadable); the key was not saved."
+        }));
+    }
+    let hint = masked_hint(&raw);
     let mut keys = state.llm_keys.write().await;
     let next_id = keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
     let item = StoredLlmKey {
@@ -1337,9 +1462,12 @@ async fn api_llm_keys_add(
         daily_limit: req.daily_limit,
         used_today: 0,
         created_at: now_iso_utc(),
+        base_url: None,
+        model: None,
+        preset: None,
     };
     keys.push(item.clone());
-    save_llm_keys(&keys);
+    save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
     Json(json!({
         "id": item.id,
         "provider": item.provider,
@@ -1382,7 +1510,7 @@ async fn api_llm_keys_update(
             "dailyLimit": k.daily_limit,
             "usedToday": k.used_today
         });
-        save_llm_keys(&keys);
+        save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
         return Json(out);
     }
     Json(json!({}))
@@ -1394,7 +1522,7 @@ async fn api_llm_keys_delete(
 ) -> StatusCode {
     let mut keys = state.llm_keys.write().await;
     keys.retain(|k| k.id != id);
-    save_llm_keys(&keys);
+    save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
     StatusCode::NO_CONTENT
 }
 
@@ -1453,6 +1581,79 @@ async fn api_llm_keys_check(
         }));
     }
     Json(json!({ "id": id, "ok": false, "error": "Key not found" }))
+}
+
+#[derive(Deserialize)]
+struct CustomConnectPayload {
+    preset: Option<String>,
+    #[serde(rename = "baseUrl")]
+    base_url: Option<String>,
+    model: Option<String>,
+    #[serde(rename = "apiKey")]
+    api_key: Option<String>,
+}
+
+/// The custom/local LLM provider connection is stored server-side with the
+/// API key encrypted at rest like every other LLM key; the frontend never
+/// keeps the raw key in localStorage. Responses report only whether a key
+/// is saved, never the key itself.
+async fn api_llm_custom_connect_get(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let keys = state.llm_keys.read().await;
+    match keys.iter().find(|k| k.provider == "custom") {
+        Some(k) => Json(json!({
+            "connected": true,
+            "preset": k.preset,
+            "baseUrl": k.base_url,
+            "model": k.model,
+            "hasApiKey": !k.key.is_empty(),
+            "hint": k.hint
+        })),
+        None => Json(json!({ "connected": false, "hasApiKey": false })),
+    }
+}
+
+async fn api_llm_custom_connect(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CustomConnectPayload>,
+) -> Json<Value> {
+    let api_key = req.api_key.unwrap_or_default().trim().to_string();
+    if !api_key.is_empty() && state.secrets.is_none() {
+        return Json(json!({
+            "ok": false,
+            "error": "Secure key storage is unavailable (secret key file unreadable); nothing was saved."
+        }));
+    }
+    let mut keys = state.llm_keys.write().await;
+    if let Some(existing) = keys.iter_mut().find(|k| k.provider == "custom") {
+        existing.preset = req.preset;
+        existing.base_url = req.base_url;
+        existing.model = req.model;
+        existing.enabled = true;
+        // An empty key field means "keep the saved key" (the frontend no
+        // longer holds it, so it cannot send it back).
+        if !api_key.is_empty() {
+            existing.hint = masked_hint(&api_key);
+            existing.key = api_key;
+        }
+    } else {
+        let next_id = keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+        keys.push(StoredLlmKey {
+            id: next_id,
+            provider: "custom".into(),
+            label: Some("Custom / local provider".into()),
+            hint: masked_hint(&api_key),
+            key: api_key,
+            enabled: true,
+            daily_limit: None,
+            used_today: 0,
+            created_at: now_iso_utc(),
+            base_url: req.base_url,
+            model: req.model,
+            preset: req.preset,
+        });
+    }
+    save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
+    Json(json!({ "ok": true }))
 }
 
 async fn api_llm_models(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -1550,13 +1751,81 @@ async fn api_llm_prompts() -> Json<Value> {
     }))
 }
 
-async fn no_store_api(req: Request<Body>, next: Next) -> Response {
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority)
+        .trim_matches(|c| c == '[' || c == ']');
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    // Same-origin app (loopback), the Tauri webview, and the Android
+    // WebView (loopback) are the only legitimate callers. Anything else is
+    // a website trying to reach the local API from the user's browser.
+    if matches!(origin, "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost") {
+        return true;
+    }
+    for scheme in ["http://", "https://"] {
+        if let Some(authority) = origin.strip_prefix(scheme) {
+            return is_loopback_authority(authority);
+        }
+    }
+    false
+}
+
+/// Local-API hardening: reject cross-origin browser requests and
+/// non-loopback Host headers (DNS-rebinding), and add security headers.
+/// There is deliberately no CORS layer, so browsers get no
+/// Access-Control-Allow-Origin for this API at all.
+async fn local_api_guard(req: Request<Body>, next: Next) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN)
+        && !origin.to_str().is_ok_and(is_allowed_origin)
+    {
+        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    }
+    if let Some(host) = req.headers().get(header::HOST)
+        && !host.to_str().is_ok_and(is_loopback_authority)
+    {
+        return (StatusCode::FORBIDDEN, "non-loopback host rejected").into_response();
+    }
     let is_api = req.uri().path().starts_with("/api/");
     let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     if is_api {
-        res.headers_mut().insert(
+        headers.insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+        );
+    } else if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("text/html"))
+    {
+        // Same policy as the Tauri shell (tauri.conf.json): the app may
+        // only run its own scripts and talk to the loopback server.
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(concat!(
+                "default-src 'self' http://127.0.0.1:* http://localhost:*; ",
+                "script-src 'self' http://127.0.0.1:* http://localhost:* 'wasm-unsafe-eval'; ",
+                "connect-src 'self' http://127.0.0.1:* http://localhost:* ",
+                "ws://127.0.0.1:* ws://localhost:* ipc: http://ipc.localhost; ",
+                "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; ",
+                "font-src 'self' data: https://fonts.gstatic.com; ",
+                "img-src 'self' data: blob: https:; worker-src 'self' blob:; ",
+                "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+            )),
         );
     }
     res
@@ -3699,7 +3968,7 @@ async fn fetch_and_store_brain_session(
     *state.permissions.write().await = perms.clone();
     *state.verification_url.write().await = None;
 
-    write_saved_session(&SavedSession {
+    write_saved_session(&state.data_dir, state.secrets.as_deref(), &SavedSession {
         email,
         password: final_pw,
         user_id,
@@ -4381,7 +4650,7 @@ async fn api_auth_login(
             *state.permissions.write().await = permissions.clone();
             *state.verification_url.write().await = None;
 
-            write_saved_session(&SavedSession {
+            write_saved_session(&state.data_dir, state.secrets.as_deref(), &SavedSession {
                 email: resolved_email.clone(),
                 password: Some(password),
                 user_id: user_id.clone(),
@@ -4534,7 +4803,7 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
         .emit("session", json!({ "signedIn": false }));
     let email = state.email.read().await.clone();
     let saved_pw = state.password.read().await.clone();
-    write_saved_session(&SavedSession {
+    write_saved_session(&state.data_dir, state.secrets.as_deref(), &SavedSession {
         email: email.clone(),
         password: saved_pw,
         user_id: None,
@@ -4551,21 +4820,13 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+/// Session status for the desktop BRAIN window. Cookie values are never
+/// returned over HTTP; the desktop shell reads them in-process.
 async fn api_auth_brain_window(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let cookies: Vec<Value> = state
-        .brain
-        .cookie_snapshot()
-        .into_iter()
-        .map(|(name, value)| {
-            json!({
-                "name": name,
-                "value": value,
-                "domain": ".worldquantbrain.com",
-                "path": "/"
-            })
-        })
-        .collect();
-    Json(json!({ "cookies": cookies }))
+    Json(json!({
+        "signedIn": *state.signed_in.read().await,
+        "hasSession": state.brain.has_session_cookies()
+    }))
 }
 
 async fn api_settings_options() -> Json<Value> {
@@ -6775,7 +7036,10 @@ fn build_router(state: Arc<AppState>) -> Router {
             axum::routing::put(api_llm_keys_update).delete(api_llm_keys_delete),
         )
         .route("/api/llm/keys/{id}/check", post(api_llm_keys_check))
-        .route("/api/llm/custom-connect", post(api_empty_ok))
+        .route(
+            "/api/llm/custom-connect",
+            get(api_llm_custom_connect_get).post(api_llm_custom_connect),
+        )
         .route(
             "/api/llm/models",
             get(api_llm_models)
@@ -6908,9 +7172,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/alphas", get(list_alphas))
         .route("/api/validate", post(validate_expr))
         .route("/api/{*rest}", any(api_not_found))
-        .layer(middleware::from_fn(no_store_api))
-        .layer(TraceLayer::new_for_http())
         .fallback(serve_web_fallback)
+        .layer(middleware::from_fn(local_api_guard))
+        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
@@ -6932,7 +7196,12 @@ mod tests {
         let http = reqwest::Client::builder().build().expect("reqwest client");
         let brain = brain::BrainClient::new(http.clone());
         let sync = sync::SyncEngine::new(brain.clone(), db.clone());
+        let data_dir = std::env::temp_dir()
+            .join(format!("alphalabs_test_data_{}_{}", std::process::id(), seq));
+        let secrets = SecretStore::load_or_create(&data_dir);
         Arc::new(AppState {
+            data_dir,
+            secrets,
             db,
             brain,
             sync,
@@ -7731,5 +8000,169 @@ mod tests {
         assert!(!quarters.is_empty());
         assert!(quarters[0]["name"].as_str().is_some());
         assert!(val["submittedAlphas"].is_array());
+    }
+
+    #[tokio::test]
+    async fn llm_keys_are_masked_in_api_and_encrypted_on_disk() {
+        let state = test_state().await;
+        let app = build_router(state.clone());
+        let dummy = "dummy-llm-key-1234567890";
+        let (status, added) = post_json(
+            app.clone(),
+            "/api/llm/keys",
+            &format!(r#"{{"key":"{dummy}","provider":"gemini"}}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!added.to_string().contains(dummy));
+        assert_eq!(added["hint"], "••••7890");
+
+        let (status, listed) = get_json(app, "/api/llm/keys").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !listed.to_string().contains(dummy),
+            "key list must never contain the raw key"
+        );
+
+        let on_disk =
+            std::fs::read_to_string(state.data_dir.join("llm_keys.json")).unwrap();
+        assert!(!on_disk.contains(dummy), "key must be encrypted at rest");
+        assert!(on_disk.contains("enc:v1:"));
+    }
+
+    #[tokio::test]
+    async fn custom_llm_connect_stores_key_server_side_encrypted() {
+        let state = test_state().await;
+        let app = build_router(state.clone());
+        let dummy = "dummy-custom-key-abcdef";
+        let (status, resp) = post_json(
+            app.clone(),
+            "/api/llm/custom-connect",
+            &format!(
+                r#"{{"preset":"custom","baseUrl":"http://localhost:9999/v1","model":"m1","apiKey":"{dummy}"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp["ok"], true);
+
+        let (status, status_body) = get_json(app, "/api/llm/custom-connect").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status_body["connected"], true);
+        assert_eq!(status_body["hasApiKey"], true);
+        assert_eq!(status_body["baseUrl"], "http://localhost:9999/v1");
+        assert!(!status_body.to_string().contains(dummy));
+
+        let on_disk =
+            std::fs::read_to_string(state.data_dir.join("llm_keys.json")).unwrap();
+        assert!(!on_disk.contains(dummy));
+        assert!(on_disk.contains("enc:v1:"));
+    }
+
+    #[tokio::test]
+    async fn brain_window_endpoint_returns_status_not_cookies() {
+        let app = build_router(test_state().await);
+        let (status, body) = post_json(app, "/api/auth/brain-window", "{}").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.get("cookies").is_none(), "raw cookies must not be served");
+        assert_eq!(body["hasSession"], false);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_and_rebinding_requests_are_rejected() {
+        let app = build_router(test_state().await);
+        let evil = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/llm/keys")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evil.status(), StatusCode::FORBIDDEN);
+
+        let rebound = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/llm/keys")
+                    .header("host", "evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebound.status(), StatusCode::FORBIDDEN);
+
+        let local = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header("origin", "http://127.0.0.1:8080")
+                    .header("host", "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local.status(), StatusCode::OK);
+        assert_eq!(
+            local.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert!(local.headers().get("access-control-allow-origin").is_none());
+    }
+
+    #[test]
+    fn plaintext_session_and_llm_keys_migrate_to_encrypted() {
+        let dir = std::env::temp_dir().join(format!(
+            "alphalabs_migrate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("session.json"),
+            r#"{"email":"dummy@example.com","password":"dummy-plain-password","user_id":null,"full_name":"Dummy","permissions":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("llm_keys.json"),
+            r#"[{"id":1,"provider":"gemini","label":null,"hint":"dumm…key1","key":"dummy-plain-key1","enabled":true,"dailyLimit":null,"usedToday":0,"createdAt":""}]"#,
+        )
+        .unwrap();
+        let store = SecretStore::load_or_create(&dir).unwrap();
+
+        let session = load_saved_session(&dir, Some(&store)).unwrap();
+        assert_eq!(session.password.as_deref(), Some("dummy-plain-password"));
+        let session_disk = std::fs::read_to_string(dir.join("session.json")).unwrap();
+        assert!(!session_disk.contains("dummy-plain-password"));
+        assert!(session_disk.contains("enc:v1:"));
+
+        let keys = load_llm_keys(&dir, Some(&store));
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key, "dummy-plain-key1");
+        assert_eq!(keys[0].hint, "••••key1");
+        let keys_disk = std::fs::read_to_string(dir.join("llm_keys.json")).unwrap();
+        assert!(!keys_disk.contains("dummy-plain-key1"));
+        assert!(keys_disk.contains("enc:v1:"));
+
+        // A different (wrong) key: values drop out gracefully, no crash,
+        // and nothing is rewritten in plaintext.
+        let other_dir = dir.join("other");
+        let wrong = SecretStore::load_or_create(&other_dir).unwrap();
+        let session = load_saved_session(&dir, Some(&wrong)).unwrap();
+        assert_eq!(session.email, "dummy@example.com");
+        assert_eq!(session.password, None);
+        assert!(load_llm_keys(&dir, Some(&wrong)).is_empty());
+        let session_disk = std::fs::read_to_string(dir.join("session.json")).unwrap();
+        assert!(!session_disk.contains("dummy-plain-password"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

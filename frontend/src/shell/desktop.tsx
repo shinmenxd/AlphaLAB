@@ -2,8 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import type { components } from '@/api/generated'
-import { errorMessage, http } from '@/api/http'
+import { errorMessage } from '@/api/http'
 import { cn } from '@/lib/cn'
 import { useRefetchOn } from '@/lib/ws'
 import { labTasks } from '@/screens/tasks/api'
@@ -27,10 +26,8 @@ if (inDesktop) {
   }
   const openBrain = async (url: string) => {
     try {
-      const { cookies } =
-        await http.post<components['schemas']['BrainWindow']>('/api/auth/brain-window')
       const { invoke } = await import('@tauri-apps/api/core')
-      await invoke('open_brain', { url, cookies })
+      await invoke('open_brain', { url })
     } catch (error) {
       const why = typeof error === 'string' ? error : errorMessage(error)
       browse(url)
