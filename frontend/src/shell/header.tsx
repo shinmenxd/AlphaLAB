@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
-import { Link, useRouterState } from '@tanstack/react-router'
-import { ClockIcon, PauseIcon, ZapIcon } from 'lucide-react'
+import { Link, useRouter, useRouterState } from '@tanstack/react-router'
+import { ArrowLeftIcon, ArrowRightIcon, ClockIcon, PauseIcon, ZapIcon } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useState } from 'react'
 import { simulations, today } from '@/api/core'
 import type { Today } from '@/api/types'
@@ -15,8 +15,74 @@ import { Tooltip } from '@/ui/overlay'
 import { inDesktop, onMac, WindowControls } from './desktop'
 import { NAV } from './nav'
 import { pausesOf } from './pause'
-import { AccountMenu, SidebarToggle } from './sidebar'
+import { AccountMenu } from './sidebar'
 import { ThemePicker } from './theme'
+
+function HistoryNav() {
+  const router = useRouter()
+  const navState = useRouterState({
+    select: (s) => ({
+      href: s.location.href,
+      index:
+        typeof (s.location.state as { __TSR_index?: number } | undefined)?.__TSR_index === 'number'
+          ? (s.location.state as { __TSR_index: number }).__TSR_index
+          : null,
+    }),
+  })
+  const [maxIndex, setMaxIndex] = useState(0)
+  const [pulse, setPulse] = useState<'back' | 'forward' | null>(null)
+  useEffect(() => {
+    if (navState.index !== null && navState.index > maxIndex) {
+      setMaxIndex(navState.index)
+    }
+  }, [navState.index, maxIndex])
+  useEffect(() => {
+    if (!pulse) return
+    const t = setTimeout(() => setPulse(null), 180)
+    return () => clearTimeout(t)
+  }, [pulse])
+  const canBack = navState.index !== null ? navState.index > 0 : window.history.length > 1
+  const canForward = navState.index !== null && navState.index < maxIndex
+
+  return (
+    <div className="flex items-center gap-2" role="group" aria-label="Page navigation">
+      <Tooltip content="Back">
+        <button
+          type="button"
+          aria-label="Go back"
+          disabled={!canBack}
+          onClick={() => {
+            setPulse('back')
+            router.history.back()
+          }}
+          className={cn(
+            'inline-flex cursor-pointer items-center justify-center border-0 bg-transparent p-1 text-ink-muted shadow-none transition-all duration-150 ease-out hover:-translate-x-0.5 hover:text-ink active:scale-75 disabled:cursor-default disabled:opacity-30 disabled:hover:translate-x-0',
+            pulse === 'back' && '-translate-x-1.5 scale-90 text-ink',
+          )}
+        >
+          <ArrowLeftIcon className="size-4" />
+        </button>
+      </Tooltip>
+      <Tooltip content="Forward">
+        <button
+          type="button"
+          aria-label="Go forward"
+          disabled={!canForward}
+          onClick={() => {
+            setPulse('forward')
+            router.history.forward()
+          }}
+          className={cn(
+            'inline-flex cursor-pointer items-center justify-center border-0 bg-transparent p-1 text-ink-muted shadow-none transition-all duration-150 ease-out hover:translate-x-0.5 hover:text-ink active:scale-75 disabled:cursor-default disabled:opacity-30 disabled:hover:translate-x-0',
+            pulse === 'forward' && 'translate-x-1.5 scale-90 text-ink',
+          )}
+        >
+          <ArrowRightIcon className="size-4" />
+        </button>
+      </Tooltip>
+    </div>
+  )
+}
 
 export function Header({ you }: { you: Today['you'] }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname })
@@ -31,10 +97,10 @@ export function Header({ you }: { you: Today['you'] }) {
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
-        <SidebarToggle />
         <div className="hidden shrink-0 xl:flex">
           <HeaderCores />
         </div>
+        <HistoryNav />
         {current && (
           <span className="hidden min-w-0 items-center gap-2 text-[13px] text-ink-subtle 2xl:inline-flex">
             <span className="shrink-0 text-ink-tertiary">/</span>
