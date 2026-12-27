@@ -94,6 +94,13 @@ struct ActiveSim {
     cancel: Arc<AtomicBool>,
 }
 
+enum RunOutcome {
+    Complete { alpha_id: String, metrics: Value },
+    Failed { message: String },
+    Quota { secs: u64 },
+    Cancelled,
+}
+
 pub struct Engine {
     config: EngineConfig,
     events: broadcast::Sender<Value>,
@@ -235,6 +242,9 @@ impl Engine {
         }
         task["status"] = json!("running");
         task["running"] = json!(1);
+        let total = task_runs(task).len() as u64;
+        let done = task["simulated"].as_u64().unwrap_or(0) + task["failed"].as_u64().unwrap_or(0);
+        task["queued"] = json!(total.saturating_sub(done).saturating_sub(1));
         task["startedAt"] = json!(now_iso_utc());
         task["finishedAt"] = Value::Null;
         task["error"] = Value::Null;
@@ -266,9 +276,13 @@ impl Engine {
     // Worker: submit -> poll -> fetch result -> persist
     // ------------------------------------------------------------------
 
-    /// Run one claimed task. `resume` carries a BRAIN platform id from a
-    /// previous process run: polling continues without resubmitting (and
-    /// without spending quota twice).
+    /// Run one claimed task: every generated run in its set, sequentially
+    /// in this slot, honouring the task target. Progress counts
+    /// (simulated/failed/queued, best-by-objective) update after each
+    /// simulation, so a 50-simulation lab task is 50 real BRAIN sims.
+    /// `resume` carries a BRAIN platform id from a previous process run:
+    /// polling that run continues without resubmitting (and without
+    /// spending quota twice); later runs submit normally.
     async fn run_task(
         self: &Arc<Self>,
         state: &Arc<AppState>,
@@ -279,13 +293,25 @@ impl Engine {
         let Some(task) = self.task_snapshot(state, task_id).await else {
             return;
         };
-        let settings = simulation_settings(&task);
-
-        // A task that already has a BRAIN simulation (resumed after a
-        // restart, or requeued while waiting for a slot) continues polling
-        // it instead of submitting — and paying for — a second one. Fresh
-        // runs clear these fields before dispatch.
-        let resume = resume.or_else(|| {
+        let runs = task_runs(&task);
+        if runs.is_empty() {
+            self.finish_task(
+                state,
+                task_id,
+                "failed",
+                "Task has no expression to simulate yet (this lab generated no runs)",
+                None,
+                None,
+            )
+            .await;
+            return;
+        }
+        let target = task["target"]
+            .as_u64()
+            .map(|t| (t as usize).clamp(1, runs.len()))
+            .unwrap_or(runs.len());
+        let start_index = (task["runIndex"].as_u64().unwrap_or(0) as usize).min(target);
+        let mut resume = resume.or_else(|| {
             match (
                 task["simulationId"].as_i64(),
                 task["platformSimulationId"].as_str(),
@@ -296,23 +322,140 @@ impl Engine {
                 _ => None,
             }
         });
+        let mut last_error: Option<String> = None;
+        for index in start_index..target {
+            // Stop/pause between runs: never submit another simulation
+            // for a task the user has settled.
+            if let Some(current) = self.task_snapshot(state, task_id).await {
+                match current["status"].as_str() {
+                    Some("cancelled") => return,
+                    Some("paused") => {
+                        self.update_task(state, task_id, |t| {
+                            t["running"] = json!(0);
+                            t["runIndex"] = json!(index);
+                        })
+                        .await;
+                        self.emit_state(state).await;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            let run = runs[index].clone();
+            let outcome = self
+                .run_one(state, task_id, &run, index, target, resume.take())
+                .await;
+            match outcome {
+                RunOutcome::Complete { alpha_id, metrics } => {
+                    let run_for_apply = run.clone();
+                    self.update_task(state, task_id, |t| {
+                        apply_run_result(t, &run_for_apply, Some(&alpha_id), Some(&metrics), None);
+                        t["runIndex"] = json!(index + 1);
+                        t["simulationId"] = Value::Null;
+                        t["platformSimulationId"] = Value::Null;
+                        t["message"] = json!(format!(
+                            "Simulated {}/{} (latest alpha {alpha_id})",
+                            t["simulated"].as_u64().unwrap_or(0)
+                                + t["failed"].as_u64().unwrap_or(0),
+                            target
+                        ));
+                    })
+                    .await;
+                }
+                RunOutcome::Failed { message } => {
+                    last_error = Some(message.clone());
+                    let run_for_apply = run.clone();
+                    self.update_task(state, task_id, |t| {
+                        apply_run_result(t, &run_for_apply, None, None, Some(&message));
+                        t["runIndex"] = json!(index + 1);
+                        t["simulationId"] = Value::Null;
+                        t["platformSimulationId"] = Value::Null;
+                        t["message"] = json!(format!(
+                            "Simulated {}/{} (last failure: {message})",
+                            t["simulated"].as_u64().unwrap_or(0)
+                                + t["failed"].as_u64().unwrap_or(0),
+                            target
+                        ));
+                    })
+                    .await;
+                }
+                RunOutcome::Quota { secs } => {
+                    // Progress so far is kept; dispatch resumes this run.
+                    self.update_task(state, task_id, |t| {
+                        t["runIndex"] = json!(index);
+                        t["simulationId"] = Value::Null;
+                        t["platformSimulationId"] = Value::Null;
+                    })
+                    .await;
+                    self.requeue_task(
+                        state,
+                        task_id,
+                        &format!("Waiting: BRAIN quota exhausted, retrying in about {secs}s"),
+                    )
+                    .await;
+                    self.schedule_redispatch(state, secs);
+                    self.emit_state(state).await;
+                    return;
+                }
+                RunOutcome::Cancelled => {
+                    self.finish_task(state, task_id, "cancelled", "Cancelled", None, None)
+                        .await;
+                    return;
+                }
+            }
+            self.emit_state(state).await;
+        }
+        let final_task = self.task_snapshot(state, task_id).await;
+        let simulated = final_task
+            .as_ref()
+            .and_then(|t| t["simulated"].as_u64())
+            .unwrap_or(0);
+        let failed = final_task
+            .as_ref()
+            .and_then(|t| t["failed"].as_u64())
+            .unwrap_or(0);
+        if simulated > 0 {
+            let best = final_task
+                .as_ref()
+                .and_then(|t| t["best"]["alphaId"].as_str().map(str::to_string));
+            let note = format!(
+                "Complete: {simulated} simulated, {failed} failed{}",
+                best.map(|id| format!("; best alpha {id}")).unwrap_or_default()
+            );
+            self.finish_task(state, task_id, "complete", &note, None, None)
+                .await;
+        } else {
+            let note = last_error
+                .unwrap_or_else(|| "Every simulation in this task failed".to_string());
+            self.finish_task(state, task_id, "failed", &note, None, None)
+                .await;
+        }
+    }
+
+    /// Submit + poll a single run of a task.
+    async fn run_one(
+        self: &Arc<Self>,
+        state: &Arc<AppState>,
+        task_id: u64,
+        run: &Value,
+        index: usize,
+        target: usize,
+        resume: Option<(i64, String)>,
+    ) -> RunOutcome {
+        let Some(task) = self.task_snapshot(state, task_id).await else {
+            return RunOutcome::Cancelled;
+        };
+        let settings = simulation_settings_for(&task, run);
         let (record_id, platform_id, expression) = match resume {
             Some((record_id, platform_id)) => {
-                let expr = task["expression"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
+                let expr = run["expression"].as_str().unwrap_or_default().to_string();
                 (record_id, Some(platform_id), expr)
             }
             None => {
                 let fields = state.brain_fields.read().await.clone();
-                let expression = match resolve_expression(&task, &fields) {
+                let expression = match resolve_run_expression(run, &task, &fields) {
                     Ok(expr) => expr,
-                    Err(err) => {
-                        self.finish_task(state, task_id, "failed", &err, None, None)
-                            .await;
-                        return;
-                    }
+                    Err(err) => return RunOutcome::Failed { message: err },
                 };
                 let record_id = match self
                     .insert_simulation(state, task_id, &expression, &settings)
@@ -320,21 +463,19 @@ impl Engine {
                 {
                     Ok(id) => id,
                     Err(err) => {
-                        self.finish_task(
-                            state,
-                            task_id,
-                            "failed",
-                            &format!("Could not record simulation locally: {err}"),
-                            None,
-                            None,
-                        )
-                        .await;
-                        return;
+                        return RunOutcome::Failed {
+                            message: format!("Could not record simulation locally: {err}"),
+                        };
                     }
                 };
                 self.update_task(state, task_id, |t| {
                     t["simulationId"] = json!(record_id);
                     t["expression"] = json!(expression);
+                    t["message"] = json!(format!(
+                        "Submitting simulation {}/{} to BRAIN",
+                        index + 1,
+                        target
+                    ));
                 })
                 .await;
                 (record_id, None, expression)
@@ -357,7 +498,7 @@ impl Engine {
                 started_epoch: epoch_secs(),
                 progress: None,
                 platform_status: None,
-                message: Some("Submitting simulation to BRAIN".into()),
+                message: Some(format!("Submitting simulation {}/{} to BRAIN", index + 1, target)),
                 cancel: cancel.clone(),
             },
         );
@@ -366,11 +507,7 @@ impl Engine {
         let platform_id = match platform_id {
             Some(id) => id,
             None => {
-                let payload = json!({
-                    "type": "REGULAR",
-                    "settings": settings,
-                    "regular": expression,
-                });
+                let payload = simulation_payload(run, &expression, &settings);
                 match state.brain.submit_simulation(&payload).await {
                     Ok(resp) => match parse_submit_response(&resp) {
                         SubmitOutcome::Accepted {
@@ -387,11 +524,8 @@ impl Engine {
                         }
                         SubmitOutcome::Quota { retry_after_secs } => {
                             let secs = retry_after_secs.unwrap_or(300);
-                            self.set_quota_pause(
-                                secs,
-                                "BRAIN rate limit / quota pause".into(),
-                            )
-                            .await;
+                            self.set_quota_pause(secs, "BRAIN rate limit / quota pause".into())
+                                .await;
                             self.update_simulation(
                                 state,
                                 record_id,
@@ -402,18 +536,9 @@ impl Engine {
                                 None,
                             )
                             .await;
-                            self.requeue_task(
-                                state,
-                                task_id,
-                                &format!(
-                                    "Waiting: BRAIN quota exhausted, retrying in about {secs}s"
-                                ),
-                            )
-                            .await;
                             self.active.lock().await.remove(&record_id);
-                            self.schedule_redispatch(state, secs);
                             self.emit_state(state).await;
-                            return;
+                            return RunOutcome::Quota { secs };
                         }
                         SubmitOutcome::Failed { message } => {
                             self.update_simulation(
@@ -427,9 +552,8 @@ impl Engine {
                             )
                             .await;
                             self.active.lock().await.remove(&record_id);
-                            self.finish_task(state, task_id, "failed", &message, None, None)
-                                .await;
-                            return;
+                            self.emit_state(state).await;
+                            return RunOutcome::Failed { message };
                         }
                     },
                     Err(err) => {
@@ -445,18 +569,19 @@ impl Engine {
                         )
                         .await;
                         self.active.lock().await.remove(&record_id);
-                        self.finish_task(state, task_id, "failed", &message, None, None)
-                            .await;
-                        return;
+                        self.emit_state(state).await;
+                        return RunOutcome::Failed { message };
                     }
                 }
             }
         };
 
-        self.poll_until_done(state, task_id, record_id, &platform_id, &cancel)
+        let outcome = self
+            .poll_until_done(state, task_id, record_id, &platform_id, &cancel)
             .await;
         self.active.lock().await.remove(&record_id);
         self.emit_state(state).await;
+        outcome
     }
 
     async fn poll_until_done(
@@ -466,13 +591,22 @@ impl Engine {
         record_id: i64,
         platform_id: &str,
         cancel: &Arc<AtomicBool>,
-    ) {
+    ) -> RunOutcome {
         let deadline = tokio::time::Instant::now() + self.config.timeout;
         let mut delay = self.config.poll_interval;
         loop {
             if cancel.load(Ordering::Relaxed) {
-                self.finish_cancelled(state, task_id, record_id).await;
-                return;
+                self.update_simulation(
+                    state,
+                    record_id,
+                    "cancelled",
+                    None,
+                    None,
+                    Some("Cancelled"),
+                    None,
+                )
+                .await;
+                return RunOutcome::Cancelled;
             }
             if tokio::time::Instant::now() >= deadline {
                 let message = format!(
@@ -489,9 +623,7 @@ impl Engine {
                     Some(&message),
                 )
                 .await;
-                self.finish_task(state, task_id, "failed", &message, None, None)
-                    .await;
-                return;
+                return RunOutcome::Failed { message };
             }
 
             match state.brain.simulation_status(platform_id).await {
@@ -515,9 +647,10 @@ impl Engine {
                             .await;
                         }
                         PollOutcome::Complete { alpha_id, message } => {
-                            self.on_complete(state, task_id, record_id, &alpha_id, message)
+                            let metrics = self
+                                .on_complete(state, task_id, record_id, &alpha_id, message)
                                 .await;
-                            return;
+                            return RunOutcome::Complete { alpha_id, metrics };
                         }
                         PollOutcome::Failed { message } => {
                             self.update_simulation(
@@ -530,9 +663,7 @@ impl Engine {
                                 Some(&message),
                             )
                             .await;
-                            self.finish_task(state, task_id, "failed", &message, None, None)
-                                .await;
-                            return;
+                            return RunOutcome::Failed { message };
                         }
                         PollOutcome::Retry {
                             message,
@@ -655,11 +786,11 @@ impl Engine {
     async fn on_complete(
         &self,
         state: &Arc<AppState>,
-        task_id: u64,
+        _task_id: u64,
         record_id: i64,
         alpha_id: &str,
         message: Option<String>,
-    ) {
+    ) -> Value {
         // Fetch the alpha for real metrics; completion stands even if this
         // fetch fails, but then no metrics are invented to fill the gap.
         let alpha = state
@@ -714,20 +845,8 @@ impl Engine {
                 alphas.insert(0, mapped);
             }
         }
-        let note = match (message, metrics["sharpe"].as_f64()) {
-            (Some(m), _) if !m.is_empty() => m,
-            (_, Some(sharpe)) => format!("Complete: alpha {alpha_id} (Sharpe {sharpe:.2})"),
-            _ => format!("Complete: alpha {alpha_id}"),
-        };
-        self.finish_task(
-            state,
-            task_id,
-            "complete",
-            &note,
-            Some(alpha_id),
-            Some(metrics),
-        )
-        .await;
+        let _ = message;
+        metrics
     }
 
     async fn finish_cancelled(&self, state: &Arc<AppState>, task_id: u64, record_id: i64) {
@@ -1100,11 +1219,7 @@ impl Engine {
             .iter()
             .filter(|t| t["status"].as_str() == Some("failed"))
             .count();
-        self.emit(
-            "tasks",
-            json!({ "busy": running > 0, "running": running, "failed": failed,
-                    "progress": null, "tasks": tasks }),
-        );
+        self.emit("tasks", crate::jobs_summary(state).await);
         self.emit("studies", json!({ "running": running, "failed": failed }));
     }
 
@@ -1160,8 +1275,7 @@ impl Engine {
             t["finishedAt"] = json!(now_iso_utc());
             t["stopping"] = json!(status == "cancelled");
             if status == "complete" {
-                t["simulated"] = json!(t["simulated"].as_u64().unwrap_or(0) + 1);
-                t["fullRuns"] = json!(t["fullRuns"].as_u64().unwrap_or(0) + 1);
+                t["fullRuns"] = json!(t["simulated"].as_u64().unwrap_or(0));
                 t["error"] = Value::Null;
                 if let Some(alpha_id) = &alpha_id {
                     t["alphaId"] = json!(alpha_id);
@@ -1169,9 +1283,13 @@ impl Engine {
                 if let Some(metrics) = &metrics {
                     t["best"] = metrics.clone();
                     t["result"] = metrics.clone();
+                } else if t["best"].is_object() {
+                    t["result"] = t["best"].clone();
+                    if t["alphaId"].is_null() {
+                        t["alphaId"] = t["best"]["alphaId"].clone();
+                    }
                 }
             } else if status == "failed" {
-                t["failed"] = json!(t["failed"].as_u64().unwrap_or(0) + 1);
                 t["error"] = json!(message);
                 if let Some(failures) = t["failures"].as_array_mut() {
                     failures.push(json!({ "message": message, "at": now_iso_utc() }));
@@ -1276,20 +1394,186 @@ fn sim_row(sim: &ActiveSim) -> Value {
 
 /// BRAIN simulation settings from the task's stored choices.
 pub fn simulation_settings(task: &Value) -> Value {
-    json!({
+    simulation_settings_for(task, &json!({}))
+}
+
+/// Settings for one run: the run's generated settings override the
+/// task-level choices, BRAIN defaults fill the rest.
+pub fn simulation_settings_for(task: &Value, run: &Value) -> Value {
+    let run_settings = &run["settings"];
+    let pick_str = |key: &str, fallback: &str| -> String {
+        run_settings[key]
+            .as_str()
+            .or_else(|| task[key].as_str())
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    let mut settings = json!({
         "instrumentType": "EQUITY",
-        "region": task["region"].as_str().unwrap_or("USA"),
-        "universe": task["universe"].as_str().unwrap_or("TOP3000"),
-        "delay": task["delay"].as_i64().unwrap_or(1),
-        "decay": task["decay"].as_i64().unwrap_or(6),
-        "neutralization": task["neutralization"].as_str().unwrap_or("SUBINDUSTRY"),
-        "truncation": task["truncation"].as_f64().unwrap_or(0.08),
-        "pasteurization": task["pasteurization"].as_str().unwrap_or("ON"),
+        "region": pick_str("region", "USA"),
+        "universe": pick_str("universe", "TOP3000"),
+        "delay": run_settings["delay"].as_i64().or_else(|| task["delay"].as_i64()).unwrap_or(1),
+        "decay": run_settings["decay"].as_i64().or_else(|| task["decay"].as_i64()).unwrap_or(6),
+        "neutralization": pick_str("neutralization", "SUBINDUSTRY"),
+        "truncation": run_settings["truncation"].as_f64().or_else(|| task["truncation"].as_f64()).unwrap_or(0.08),
+        "pasteurization": pick_str("pasteurization", "ON"),
         "unitHandling": "VERIFY",
-        "nanHandling": task["nanHandling"].as_str().unwrap_or("OFF"),
+        "nanHandling": pick_str("nanHandling", "OFF"),
         "language": "FASTEXPR",
-        "visualization": false,
-    })
+        "visualization": task["visualization"].as_bool().unwrap_or(false),
+    });
+    for key in [
+        "maxTrade",
+        "maxPosition",
+        "testPeriod",
+        "selectionHandling",
+        "componentActivation",
+        "simulationMode",
+    ] {
+        if let Some(value) = run_settings[key].as_str().or_else(|| task[key].as_str()) {
+            settings[key] = json!(value);
+        }
+    }
+    if let Some(limit) = run_settings["selectionLimit"].as_i64() {
+        settings["selectionLimit"] = json!(limit);
+    }
+    settings
+}
+
+/// The generated run set a task will execute. Legacy tasks without a
+/// stored set run their single stored expression/template once.
+pub fn task_runs(task: &Value) -> Vec<Value> {
+    if let Some(runs) = task["runs"].as_array().filter(|r| !r.is_empty()) {
+        return runs.clone();
+    }
+    let expression = task["expression"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| task["template"].as_str().filter(|s| !s.trim().is_empty()));
+    match expression {
+        Some(expression) => vec![json!({
+            "expression": expression,
+            "simType": "REGULAR",
+            "settings": {},
+        })],
+        None => vec![],
+    }
+}
+
+/// BRAIN `POST /simulations` payload for one run (REGULAR or SUPER).
+pub fn simulation_payload(run: &Value, expression: &str, settings: &Value) -> Value {
+    if run["simType"].as_str() == Some("SUPER") {
+        json!({
+            "type": "SUPER",
+            "settings": settings,
+            "selection": run["selection"].as_str().unwrap_or(""),
+            "combo": run["combo"].as_str().unwrap_or(""),
+        })
+    } else {
+        json!({
+            "type": "REGULAR",
+            "settings": settings,
+            "regular": expression,
+        })
+    }
+}
+
+/// Record one finished run on its task: counts, result row, and the
+/// best-by-objective alpha so far. Pure, so multi-sim progress is
+/// unit-testable with mock engine results.
+pub fn apply_run_result(
+    task: &mut Value,
+    run: &Value,
+    alpha_id: Option<&str>,
+    metrics: Option<&Value>,
+    error: Option<&str>,
+) {
+    let target = task["target"].as_u64().unwrap_or(1).max(1);
+    if error.is_none() {
+        task["simulated"] = json!(task["simulated"].as_u64().unwrap_or(0) + 1);
+    } else {
+        task["failed"] = json!(task["failed"].as_u64().unwrap_or(0) + 1);
+        if let Some(failures) = task["failures"].as_array_mut() {
+            failures.push(json!({ "message": error, "at": now_iso_utc() }));
+        } else {
+            task["failures"] = json!([{ "message": error, "at": now_iso_utc() }]);
+        }
+    }
+    let done = task["simulated"].as_u64().unwrap_or(0) + task["failed"].as_u64().unwrap_or(0);
+    task["queued"] = json!(target.saturating_sub(done));
+    task["progress"] = json!(done as f64 / target as f64);
+    let mut result = json!({
+        "expression": run["expression"],
+        "settings": run["settings"],
+        "alphaId": alpha_id,
+        "error": error,
+        "at": now_iso_utc(),
+    });
+    if let Some(metrics) = metrics {
+        for key in ["sharpe", "fitness", "turnover", "returns", "drawdown", "margin"] {
+            result[key] = metrics[key].clone();
+        }
+        let score = crate::labs::objective(metrics);
+        result["objective"] = json!((score * 1000.0).round() / 1000.0);
+        let best_score = task["best"]["objective"].as_f64().unwrap_or(f64::MIN);
+        if score >= best_score {
+            let mut best = metrics.clone();
+            best["objective"] = result["objective"].clone();
+            best["expression"] = run["expression"].clone();
+            task["best"] = best;
+            task["alphaId"] = json!(alpha_id);
+        }
+    }
+    if !task["results"].is_array() {
+        task["results"] = json!([]);
+    }
+    if let Some(results) = task["results"].as_array_mut() {
+        results.push(result);
+    }
+}
+
+/// Task status as the frontend's `StudyStatus` enum spells it. Internal
+/// storage stays lowercase; every API/WebSocket surface goes through here
+/// so the two never drift apart again.
+pub fn public_status(status: &str) -> &'static str {
+    match status {
+        "queued" | "waiting" => "QUEUED",
+        "running" => "RUNNING",
+        "paused" => "PAUSED",
+        "complete" => "COMPLETE",
+        "failed" | "cancelled" => "FAILED",
+        _ => "IDLE",
+    }
+}
+
+pub fn public_task(task: &Value) -> Value {
+    let mut out = task.clone();
+    out["status"] = json!(public_status(task["status"].as_str().unwrap_or("idle")));
+    if out["fields"].is_null() {
+        let count = task["expression"]
+            .as_str()
+            .map(|e| crate::labs::expression_fields(e).len())
+            .unwrap_or(0);
+        out["fields"] = json!(count);
+    }
+    for (key, fallback) in [
+        ("cached", json!(0)),
+        ("fullRuns", json!(0)),
+        ("seeds", json!(0)),
+        ("stopping", json!(false)),
+        ("truncationAgent", json!(false)),
+        ("visualization", json!(false)),
+        ("failures", json!([])),
+    ] {
+        if out[key].is_null() {
+            out[key] = fallback;
+        }
+    }
+    out
+}
+
+pub fn public_tasks(tasks: &[Value]) -> Vec<Value> {
+    tasks.iter().map(public_task).collect()
 }
 
 /// Decide which queued/waiting tasks may start now. Pure, so the queue and
@@ -1534,6 +1818,18 @@ pub fn extract_metrics(alpha: &Value) -> Value {
 /// every `$variable` expanded from the task's variable definitions (and the
 /// synced catalog for field variables). Errors are task-failing and clear;
 /// a raw `$var` is never returned.
+pub fn resolve_run_expression(run: &Value, task: &Value, fields: &[Value]) -> Result<String, String> {
+    let raw = run["expression"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "Generated run has no expression".to_string())?;
+    if raw.contains('$') {
+        expand_template(raw, task.get("variables"), fields)
+    } else {
+        Ok(raw.trim().to_string())
+    }
+}
+
 pub fn resolve_expression(task: &Value, fields: &[Value]) -> Result<String, String> {
     let raw = task["expression"]
         .as_str()
@@ -1946,6 +2242,60 @@ mod tests {
         assert_eq!(metrics["sharpe"], 1.9);
         let empty = extract_metrics(&json!({ "id": "x" }));
         assert!(empty["sharpe"].is_null());
+    }
+
+    #[test]
+    fn multi_sim_task_progress_counts_and_best() {
+        let mut task = json!({
+            "id": 1, "status": "running", "target": 3,
+            "simulated": 0, "failed": 0, "queued": 3, "failures": [],
+            "runs": [
+                { "expression": "rank(close)", "settings": {} },
+                { "expression": "rank(open)", "settings": {} },
+                { "expression": "rank(volume)", "settings": {} },
+            ],
+        });
+        assert_eq!(task_runs(&task).len(), 3);
+        let runs = task_runs(&task);
+        apply_run_result(&mut task, &runs[0], Some("a1"),
+            Some(&json!({ "alphaId": "a1", "sharpe": 1.0, "fitness": 0.8, "turnover": 0.2 })), None);
+        assert_eq!(task["simulated"], 1);
+        assert_eq!(task["queued"], 2);
+        apply_run_result(&mut task, &runs[1], None, None, Some("BRAIN rejected"));
+        assert_eq!(task["failed"], 1);
+        assert_eq!(task["failures"].as_array().unwrap().len(), 1);
+        apply_run_result(&mut task, &runs[2], Some("a3"),
+            Some(&json!({ "alphaId": "a3", "sharpe": 2.5, "fitness": 1.8, "turnover": 0.15 })), None);
+        assert_eq!(task["simulated"], 2);
+        assert_eq!(task["queued"], 0);
+        assert_eq!(task["best"]["alphaId"], "a3");
+        assert_eq!(task["results"].as_array().unwrap().len(), 3);
+        assert_eq!(task["progress"], 1.0);
+    }
+
+    #[test]
+    fn public_status_matches_frontend_enum() {
+        assert_eq!(public_status("queued"), "QUEUED");
+        assert_eq!(public_status("waiting"), "QUEUED");
+        assert_eq!(public_status("running"), "RUNNING");
+        assert_eq!(public_status("paused"), "PAUSED");
+        assert_eq!(public_status("complete"), "COMPLETE");
+        assert_eq!(public_status("failed"), "FAILED");
+        assert_eq!(public_status("cancelled"), "FAILED");
+        let task = public_task(&json!({ "id": 1, "status": "waiting", "expression": "rank(close)" }));
+        assert_eq!(task["status"], "QUEUED");
+        assert_eq!(task["fields"], 1);
+    }
+
+    #[test]
+    fn super_payload_carries_selection_and_combo() {
+        let run = json!({ "simType": "SUPER", "selection": "1 - prod_correlation", "combo": "1", "settings": {} });
+        let payload = simulation_payload(&run, "label", &json!({ "region": "USA" }));
+        assert_eq!(payload["type"], "SUPER");
+        assert_eq!(payload["selection"], "1 - prod_correlation");
+        assert!(payload.get("regular").is_none());
+        let regular = simulation_payload(&json!({ "settings": {} }), "rank(close)", &json!({}));
+        assert_eq!(regular["regular"], "rank(close)");
     }
 
     #[test]
