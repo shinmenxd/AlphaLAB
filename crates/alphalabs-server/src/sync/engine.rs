@@ -230,7 +230,7 @@ impl SyncEngine {
 
     pub async fn load_cached_fields(&self) -> Vec<Value> {
         let rows: Result<Vec<(String,)>, _> =
-            sqlx::query_as("SELECT raw_json FROM fields ORDER BY updated_at DESC LIMIT 2500")
+            sqlx::query_as("SELECT raw_json FROM fields ORDER BY updated_at DESC LIMIT 100000")
                 .fetch_all(self.db.pool())
                 .await;
         rows.unwrap_or_default()
@@ -285,14 +285,45 @@ impl SyncEngine {
         &self.brain
     }
 
+    /// Per-key-family freshness: catalog hydration never expires (it is
+    /// the offline copy), measured series last a week, account figures
+    /// an hour, update checks six hours. Expired rows read as absent so
+    /// callers refetch instead of showing stale numbers as current.
+    pub fn cache_ttl_secs(key: &str) -> Option<i64> {
+        if key.starts_with("catalog_") {
+            None
+        } else if key.starts_with("pnl:")
+            || key.starts_with("recordset:")
+            || key.starts_with("correlation:")
+            || key.starts_with("performance:")
+        {
+            Some(7 * 24 * 3600)
+        } else if key == "update_status" || key.starts_with("competitions") {
+            Some(6 * 3600)
+        } else {
+            Some(3600)
+        }
+    }
+
     pub async fn cache_get_json(&self, key: &str) -> Option<Value> {
-        let row: Result<Option<(String,)>, _> =
-            sqlx::query_as("SELECT value FROM api_cache WHERE key = ?1")
+        self.cache_get_json_ttl(key, Self::cache_ttl_secs(key)).await
+    }
+
+    pub async fn cache_get_json_ttl(&self, key: &str, ttl_secs: Option<i64>) -> Option<Value> {
+        let row: Result<Option<(String, i64)>, _> =
+            sqlx::query_as("SELECT value, updated_at FROM api_cache WHERE key = ?1")
                 .bind(key)
                 .fetch_optional(self.db.pool())
                 .await;
         match row {
-            Ok(Some((raw,))) => serde_json::from_str::<Value>(&raw).ok(),
+            Ok(Some((raw, updated_at))) => {
+                if let Some(ttl) = ttl_secs
+                    && unix_now() - updated_at > ttl
+                {
+                    return None;
+                }
+                serde_json::from_str::<Value>(&raw).ok()
+            }
             _ => None,
         }
     }
