@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock as StdRwLock},
     time::Duration,
 };
@@ -67,7 +67,7 @@ fn parse_cookie_file(raw: &str, secrets: Option<&SecretStore>) -> (HashMap<Strin
 }
 
 fn write_cookie_file(
-    path: &PathBuf,
+    path: &Path,
     secrets: Option<&SecretStore>,
     cookies: &HashMap<String, String>,
 ) {
@@ -213,6 +213,8 @@ pub struct BrainClient {
 }
 
 impl BrainClient {
+    /// Jar-less client for tests; production uses `with_jar`.
+    #[cfg(test)]
     pub fn new(http: Client) -> Self {
         Self {
             http,
@@ -237,34 +239,6 @@ impl BrainClient {
             cooldown_until: Arc::new(RwLock::new(None)),
             biometrics_required: Arc::new(RwLock::new(false)),
         }
-    }
-
-    pub fn build_default_http() -> Result<Client, AppError> {
-        let mut headers = HeaderMap::new();
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        headers.insert(
-            USER_AGENT,
-            HeaderValue::from_static(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            ),
-        );
-        headers.insert(
-            "origin",
-            HeaderValue::from_static("https://platform.worldquantbrain.com"),
-        );
-        headers.insert(
-            "referer",
-            HeaderValue::from_static("https://platform.worldquantbrain.com/"),
-        );
-
-        Client::builder()
-            .cookie_store(true)
-            .default_headers(headers)
-            .pool_max_idle_per_host(16)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(AppError::Http)
     }
 
     pub fn build_persistent_http(
@@ -297,10 +271,6 @@ impl BrainClient {
             .build()
             .map_err(AppError::Http)?;
         Ok((client, jar))
-    }
-
-    pub fn raw_http(&self) -> &Client {
-        &self.http
     }
 
     /// Whether a BRAIN session cookie is held. Status only — cookie
@@ -572,7 +542,7 @@ impl BrainClient {
             let body = if text.trim().is_empty() {
                 Value::Null
             } else {
-                serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text))
+                serde_json::from_str(&text).unwrap_or(Value::String(text))
             };
             return Ok(BrainHttpResponse {
                 status: status.as_u16(),

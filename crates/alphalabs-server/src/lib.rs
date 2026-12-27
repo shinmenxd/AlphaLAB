@@ -18,7 +18,7 @@ use std::{
     },
 };
 
-use alphalabs_core::{AlphaRecord, GoalMode, ResearchGoal, classify_alpha, validate_fastexpr};
+use alphalabs_core::{AlphaRecord, GoalMode, ResearchGoal, classify_alpha};
 use anyhow::Context;
 use axum::{
     Json, Router,
@@ -85,7 +85,6 @@ struct AppState {
     sync_progress: RwLock<Option<Value>>,
     sims_used_today: RwLock<i64>,
     sims_limit: RwLock<i64>,
-    chat_history: RwLock<Vec<Value>>,
     lab_tasks: RwLock<Vec<Value>>,
     next_task_id: AtomicU64,
     templates: RwLock<Vec<Value>>,
@@ -120,33 +119,6 @@ fn save_json_vec(filename: &str, items: &[Value]) {
         }
         if let Err(e) = tokio::fs::write(&path, json_str).await {
             tracing::warn!(error = %e, file = %path.display(), "failed to persist json store");
-        }
-    });
-}
-
-fn chat_history_file_path() -> PathBuf {
-    json_store_path("chat_history.json")
-}
-
-fn load_chat_history() -> Vec<Value> {
-    let raw = match std::fs::read_to_string(chat_history_file_path()) {
-        Ok(r) => r,
-        Err(_) => return vec![],
-    };
-    serde_json::from_str(&raw).unwrap_or_default()
-}
-
-fn save_chat_history(history: &[Value]) {
-    let path = chat_history_file_path();
-    let Ok(json_str) = serde_json::to_string_pretty(history) else {
-        return;
-    };
-    tokio::spawn(async move {
-        if let Some(parent) = path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        if let Err(e) = tokio::fs::write(&path, json_str).await {
-            tracing::warn!(error = %e, path = %path.display(), "failed to save chat history");
         }
     });
 }
@@ -546,7 +518,7 @@ async fn prepare_server(
     let (http, jar) =
         BrainClient::build_persistent_http(config.data_dir.join("cookies.json"), secrets.clone())?;
     let brain = BrainClient::with_jar(http.clone(), jar);
-    let sync = SyncEngine::new(brain.clone(), db.clone());
+    let sync = SyncEngine::new(db.clone());
     let cached_alphas = sync.load_cached_alphas().await;
     let cached_datasets = sync.load_cached_datasets().await;
     let cached_fields = sync.load_cached_fields().await;
@@ -647,7 +619,6 @@ async fn prepare_server(
         sync_progress: RwLock::new(None),
         sims_used_today: RwLock::new(0),
         sims_limit: RwLock::new(initial_limit),
-        chat_history: RwLock::new(load_chat_history()),
         lab_tasks: RwLock::new(initial_tasks),
         next_task_id: AtomicU64::new(max_task_id + 1),
         templates: RwLock::new(initial_templates),
@@ -775,10 +746,10 @@ async fn compute_simulation_quota(state: &AppState) -> (i64, i64, i64, bool, i64
     let base_limit = *state.sims_limit.read().await;
     let base_used = *state.sims_used_today.read().await;
     let snap = state.brain.quota().await;
-    let reset_secs = snap.reset_secs.map(|r| r as i64).unwrap_or(default_reset);
+    let reset_secs = snap.reset_secs.unwrap_or(default_reset);
     if let Some(rem) = snap.effective_remaining() {
         let lim = snap.limit.unwrap_or(base_limit);
-        let rem_i = rem as i64;
+        let rem_i = rem;
         let used_i = (lim - rem_i).max(0);
         (lim, used_i, rem_i, true, reset_secs)
     } else {
@@ -1317,7 +1288,7 @@ fn expressions_from_llm_text(text: &str, operators: &[Value]) -> Vec<String> {
             return;
         }
         if labs::validate_expression(candidate, operators).is_ok()
-            && labs::identifiers(candidate).0.len() >= 1
+            && !labs::identifiers(candidate).0.is_empty()
             && !out.iter().any(|e| e == candidate)
         {
             out.push(candidate.to_string());
@@ -1436,6 +1407,8 @@ fn now_iso_utc() -> String {
     )
 }
 
+// Internal enqueue helper; callers pass lab metadata positionally.
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_lab_task(
     state: &Arc<AppState>,
     lab: &str,
@@ -2431,7 +2404,7 @@ async fn chat_thread_scope(state: &Arc<AppState>, thread_id: &str) -> Value {
 async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) -> Json<Value> {
     let reasoning = req.reasoning.clone().unwrap_or_else(|| "medium".into());
     let scope = req.scope.clone().unwrap_or_else(default_chat_scope);
-    let now = epoch_secs() as i64;
+    let now = epoch_secs();
     // Resolve or create the thread row (persisted in SQLite).
     let thread_id: i64 = {
         let existing = match req.thread_id {
@@ -2643,11 +2616,11 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
     .bind(thread_id.to_string())
     .bind(&final_reply)
     .bind(&used_model)
-    .bind(epoch_secs() as i64)
+    .bind(epoch_secs())
     .execute(state.db.pool())
     .await;
     let _ = sqlx::query("UPDATE chat_threads SET updated_at = ?1 WHERE id = ?2")
-        .bind(epoch_secs() as i64)
+        .bind(epoch_secs())
         .bind(thread_id.to_string())
         .execute(state.db.pool())
         .await;
@@ -5286,7 +5259,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                         "fieldsTotal": total_fields_sum + market_total,
                         "elapsedSeconds": sync_started.elapsed().as_secs(),
                         "etaSeconds": null,
-                        "percent": if total_markets > 0 { (market_rows.len() * 100) / total_markets } else { 100 }
+                        "percent": (market_rows.len() * 100).checked_div(total_markets).unwrap_or(100)
                     }));
                     if got == 0 || (market_total > 0 && offset >= market_total) || offset >= 20000 {
                         break;
@@ -5437,26 +5410,6 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
         *state.sims_used_today.write().await = used_today;
     }
-}
-
-fn chrono_today_utc() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs / 86400;
-    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let yr = y + if m <= 2 { 1 } else { 0 };
-    format!("{yr:04}-{m:02}-{d:02}")
 }
 
 async fn api_auth_login(
@@ -6827,23 +6780,23 @@ async fn api_power_pool_lab_tasks(
             Err(message) => bad_request(message),
         };
     }
-    if has_llm_key(&state).await && body["model"].is_string() {
-        if let Ok(runs) =
+    if has_llm_key(&state).await
+        && body["model"].is_string()
+        && let Ok(runs) =
             llm_lab_runs(&state, &body, &fields, &operators, target, "power-pool").await
-            && !runs.is_empty()
-        {
-            return add_generated_task(
-                &state,
-                "power-pool",
-                "Power Pool Lab",
-                "Power Pool Run".to_string(),
-                "Sharpe",
-                &body,
-                Ok(runs),
-                json!({ "source": "llm", "request": body }),
-            )
-            .await;
-        }
+        && !runs.is_empty()
+    {
+        return add_generated_task(
+            &state,
+            "power-pool",
+            "Power Pool Lab",
+            "Power Pool Run".to_string(),
+            "Sharpe",
+            &body,
+            Ok(runs),
+            json!({ "source": "llm", "request": body }),
+        )
+        .await;
     }
     let runs = labs::power_pool_generate(&body, &fields, &operators, target);
     add_generated_task(
@@ -6985,7 +6938,7 @@ async fn api_remix_lab_preview(
                 "category": meta.and_then(labs::field_category),
                 "subcategory": meta.and_then(|f| f["subcategory_name"].as_str()),
                 "description": meta.and_then(|f| f["description"].as_str()),
-                "type": meta.map(|f| labs::field_type(f)),
+                "type": meta.map(labs::field_type),
             })
         })
         .collect();
@@ -8433,7 +8386,10 @@ async fn api_alpha_patch(
         }
         alpha.clone()
     };
-    let _ = state.sync.persist_alphas(&[updated.clone()]).await;
+    let _ = state
+        .sync
+        .persist_alphas(std::slice::from_ref(&updated))
+        .await;
     let name = state.full_name.read().await.clone();
     (StatusCode::OK, Json(alpha_info_value(&name, &updated)))
 }
@@ -9390,25 +9346,25 @@ async fn run_correlation_workflow(
         )
         .await;
         let mut value: Option<f64> = None;
-        if kind == "prod-correlation" && *state.signed_in.read().await {
-            if let Ok(body) = state
+        if kind == "prod-correlation"
+            && *state.signed_in.read().await
+            && let Ok(body) = state
                 .brain
                 .poll_json(&format!("/alphas/{alpha_id}/correlations/prod"))
                 .await
-            {
-                value = body["max"].as_f64().or_else(|| {
-                    body["records"].as_array().and_then(|records| {
-                        records
-                            .iter()
-                            .filter_map(|row| row[1].as_f64())
-                            .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))))
-                    })
-                });
-                state
-                    .sync
-                    .cache_set_json(&format!("correlation:prod:{alpha_id}"), &body)
-                    .await;
-            }
+        {
+            value = body["max"].as_f64().or_else(|| {
+                body["records"].as_array().and_then(|records| {
+                    records
+                        .iter()
+                        .filter_map(|row| row[1].as_f64())
+                        .fold(None::<f64>, |acc, v| Some(acc.map_or(v, |a| a.max(v))))
+                })
+            });
+            state
+                .sync
+                .cache_set_json(&format!("correlation:prod:{alpha_id}"), &body)
+                .await;
         }
         if value.is_none() {
             // Measured from stored PnL against submitted alphas.
@@ -9742,7 +9698,7 @@ async fn api_today_run(
     let mut remaining = simulations;
     // Half evolution from the best stored alphas, half search.
     if !alphas.is_empty() {
-        let share = (simulations / 2).max(1).min(500);
+        let share = (simulations / 2).clamp(1, 500);
         let body_evo = json!({
             "region": "USA", "delay": 1, "universe": "TOP3000",
             "alpha_ids": [], "neutralizations": ["SUBINDUSTRY", "INDUSTRY"],
@@ -10144,7 +10100,7 @@ mod tests {
         let db = db::Database::connect(&db_path).await.expect("test sqlite");
         let http = reqwest::Client::builder().build().expect("reqwest client");
         let brain = brain::BrainClient::new(http.clone());
-        let sync = sync::SyncEngine::new(brain.clone(), db.clone());
+        let sync = sync::SyncEngine::new(db.clone());
         let data_dir = std::env::temp_dir().join(format!(
             "alphalabs_test_data_{}_{}",
             std::process::id(),
@@ -10185,7 +10141,6 @@ mod tests {
             sync_progress: RwLock::new(None),
             sims_used_today: RwLock::new(0),
             sims_limit: RwLock::new(400),
-            chat_history: RwLock::new(vec![]),
             lab_tasks: RwLock::new(vec![]),
             next_task_id: AtomicU64::new(1),
             templates: RwLock::new(vec![]),

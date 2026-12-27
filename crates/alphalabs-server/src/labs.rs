@@ -395,7 +395,7 @@ fn finish(mut runs: Vec<Value>, target: usize) -> Vec<Value> {
             run["expression"].as_str().unwrap_or(""),
             run["selection"].as_str().unwrap_or(""),
             run["combo"].as_str().unwrap_or(""),
-            run["settings"].to_string()
+            run["settings"]
         );
         seen.insert(key)
     });
@@ -1465,7 +1465,7 @@ pub fn field_buckets(fields: &[Value], seeds: &[String]) -> Vec<Vec<String>> {
         .collect();
     let seed_tokens: Vec<BTreeSet<String>> = seed_fields
         .iter()
-        .map(|f| f.map(|f| tokens(f)).unwrap_or_default())
+        .map(|f| f.map(tokens).unwrap_or_default())
         .collect();
     let mut buckets: Vec<Vec<String>> = seeds.iter().map(|s| vec![s.clone()]).collect();
     if seeds.is_empty() {
@@ -1613,15 +1613,15 @@ pub fn fields_sampler_generate(
                     .iter()
                     .filter(|c| mode != "similar" || c["tier"].as_str() == Some("same-dataset"))
                     .collect();
-                if let Some(candidate) = usable.get(round) {
-                    if let Some(replacement) = candidate["field"].as_str() {
-                        let expr = replace_identifier(parent_expression, slot, replacement);
-                        if validate_expression(&expr, operators).is_ok() {
-                            let mut run = make_run(&expr, parent_settings.clone());
-                            run["slot"] = json!(slot);
-                            run["swap"] = json!(replacement);
-                            runs.push(run);
-                        }
+                if let Some(candidate) = usable.get(round)
+                    && let Some(replacement) = candidate["field"].as_str()
+                {
+                    let expr = replace_identifier(parent_expression, slot, replacement);
+                    if validate_expression(&expr, operators).is_ok() {
+                        let mut run = make_run(&expr, parent_settings.clone());
+                        run["slot"] = json!(slot);
+                        run["swap"] = json!(replacement);
+                        runs.push(run);
                     }
                 }
             }
@@ -2485,7 +2485,7 @@ mod tests {
             &fixture_operators(),
         )
         .unwrap();
-        assert!(runs.len() >= 3 + 4 + 1);
+        assert!(runs.len() > 3 + 4);
         assert!(runs.iter().any(|r| r["recipe"] == "c1"));
     }
 
@@ -2535,7 +2535,7 @@ mod tests {
         let b: Vec<f64> = (0..20).map(|i| i as f64 * 2.0).collect();
         assert!(pearson(&a, &b).unwrap() > 0.99);
         assert!(pearson(&a[..5], &b[..5]).is_none());
-        assert!(pearson(&vec![1.0; 20], &b).is_none());
+        assert!(pearson(&[1.0; 20], &b).is_none());
     }
 
     #[test]

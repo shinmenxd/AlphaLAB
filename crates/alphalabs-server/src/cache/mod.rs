@@ -6,16 +6,22 @@ use std::{
 
 use tokio::sync::RwLock;
 
+// In-memory TTL cache. Only invalidation is wired into the sync path
+// today (reads go through the SQLite api_cache); get/insert are kept
+// and covered by the tests below for future in-memory use.
+#[allow(dead_code)]
 struct CacheEntry<V> {
     value: V,
     expires_at: Instant,
 }
 
+#[allow(dead_code)]
 pub struct TtlCache<K, V> {
     ttl: Duration,
     entries: RwLock<HashMap<K, CacheEntry<V>>>,
 }
 
+#[allow(dead_code)]
 impl<K, V> TtlCache<K, V>
 where
     K: Eq + Hash + Clone,

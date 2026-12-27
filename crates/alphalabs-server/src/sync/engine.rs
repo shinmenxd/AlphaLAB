@@ -5,26 +5,20 @@ use std::{
 
 use serde_json::Value;
 
-use crate::{brain::BrainClient, cache::TtlCache, db::Database};
+use crate::{cache::TtlCache, db::Database};
 
 #[derive(Clone)]
 pub struct SyncEngine {
-    brain: BrainClient,
     db: Database,
     cache: Arc<TtlCache<String, Value>>,
 }
 
 impl SyncEngine {
-    pub fn new(brain: BrainClient, db: Database) -> Self {
+    pub fn new(db: Database) -> Self {
         Self {
-            brain,
             db,
             cache: Arc::new(TtlCache::new(Duration::from_secs(120))),
         }
-    }
-
-    pub fn cache(&self) -> &TtlCache<String, Value> {
-        &self.cache
     }
 
     pub async fn persist_alphas(&self, alphas: &[Value]) -> Result<(), sqlx::Error> {
@@ -279,10 +273,6 @@ impl SyncEngine {
             .into_iter()
             .filter_map(|(r,)| serde_json::from_str::<Value>(&r).ok())
             .collect()
-    }
-
-    pub fn brain(&self) -> &BrainClient {
-        &self.brain
     }
 
     /// Per-key-family freshness: catalog hydration never expires (it is

@@ -325,7 +325,8 @@ impl Engine {
             }
         });
         let mut last_error: Option<String> = None;
-        for index in start_index..target {
+        for (offset, run) in runs[start_index..target].iter().enumerate() {
+            let index = start_index + offset;
             // Stop/pause between runs: never submit another simulation
             // for a task the user has settled.
             if let Some(current) = self.task_snapshot(state, task_id).await {
@@ -343,7 +344,7 @@ impl Engine {
                     _ => {}
                 }
             }
-            let run = runs[index].clone();
+            let run = run.clone();
             let outcome = self
                 .run_one(state, task_id, &run, index, target, resume.take())
                 .await;
@@ -1844,6 +1845,8 @@ pub fn resolve_run_expression(
     }
 }
 
+/// Test-only guard: generated runs must never carry raw $variables.
+#[cfg(test)]
 pub fn resolve_expression(task: &Value, fields: &[Value]) -> Result<String, String> {
     let raw = task["expression"]
         .as_str()
