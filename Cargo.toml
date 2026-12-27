@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/alphalabs-core",
     "crates/alphalabs-server",
+    "crates/alphalabs-desktop",
 ]
 
 [workspace.package]

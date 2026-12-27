@@ -33,12 +33,17 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         webView = WebView(this)
+        webView.setBackgroundColor(0xFF09090D.toInt())
         setContentView(webView)
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.allowFileAccess = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.setSupportZoom(false)
+        settings.builtInZoomControls = false
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(

@@ -6,3 +6,4 @@ session.json
 llm_keys.json
 .DS_Store
 Thumbs.db
+crates/alphalabs-desktop/gen/

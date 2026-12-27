@@ -47,6 +47,13 @@ impl PersistentCookieJar {
         let _ = std::fs::remove_file(&self.path);
     }
 
+    pub fn snapshot(&self) -> Vec<(String, String)> {
+        self.cookies
+            .read()
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    }
+
     fn save(&self) {
         if let Ok(guard) = self.cookies.read()
             && let Ok(json) = serde_json::to_string(&*guard)
@@ -216,6 +223,13 @@ impl BrainClient {
 
     pub fn raw_http(&self) -> &Client {
         &self.http
+    }
+
+    pub fn cookie_snapshot(&self) -> Vec<(String, String)> {
+        self.jar
+            .as_ref()
+            .map(|j| j.snapshot())
+            .unwrap_or_default()
     }
 
     pub async fn set_credentials(&self, email: String, password: String) {

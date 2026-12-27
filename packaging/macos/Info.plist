@@ -15,7 +15,7 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>
-  <string>alphalabs-server</string>
+  <string>alphalab</string>
   <key>CFBundleIconFile</key>
   <string>icon.icns</string>
   <key>LSMinimumSystemVersion</key>

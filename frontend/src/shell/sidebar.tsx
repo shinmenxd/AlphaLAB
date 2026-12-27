@@ -23,7 +23,7 @@ import type { Today } from '@/api/types'
 import { cn } from '@/lib/cn'
 import { Button, Empty, Kbd } from '@/ui/kit'
 import { Confirm, Dialog, Menu, Tooltip } from '@/ui/overlay'
-import { MOD } from './desktop'
+import { inDesktop, MOD } from './desktop'
 import { AlphaLabLogo, AlphaLabMark } from './logo'
 import { NAV } from './nav'
 import { SETTINGS_SHORTCUT, useSettings } from './settings'
@@ -238,14 +238,17 @@ export function Sidebar({
           </Tooltip>
         </div>
       ) : (
-        <div className="flex h-12 shrink-0 items-center overflow-hidden px-4">
+        <div
+          data-tauri-drag-region={inDesktop ? 'deep' : undefined}
+          className="flex h-12 shrink-0 items-center overflow-hidden px-4"
+        >
           <Link to="/dashboard" className="flex items-center transition-opacity hover:opacity-90">
             <AlphaLabLogo />
           </Link>
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 flex-col pt-2 pb-5">
+      <div className="flex min-h-0 flex-1 flex-col justify-center py-4">
         <div
           data-slot="sidebar-dock"
           className={cn(
