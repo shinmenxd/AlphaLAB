@@ -22,11 +22,13 @@ Installers and standalone binaries for every supported platform are published un
 - **Local Sync & SQLite Cache**: Syncs and stores BRAIN session cookies, markets, datasets, data fields, operators, pyramids, competitions, alphas, and PnL series locally in SQLite for fast filtering, sorting, and offline inspection.
 - **Dashboard & Genius Metrics**: Tracks tier progression (`Gold`, `Expert`, `Master`, `Grandmaster`), live quarter submissions, daily simulation quota, Genius tie-breakers, simulation/submission activity charts, and the quarterly Pyramid Multiplier Map.
 - **Alphas & Portfolio Analysis**: Separates `Submitted` and `Unsubmitted` alphas with `Regular` and `Power Pool` pass highlights, submission-tier filters, and a `Category -> Dataset -> Field` tree filter. Computes combined portfolio after-cost Sharpe, drawdown, and correlation checks.
-- **Data Explorer**: Browse and filter 26,000+ synced BRAIN data fields and datasets across regions, delays, universes, and availability tags.
-- **Research Labs & Task Queue**: Includes Search Lab, Template Lab, Evolution Lab, Power Pool Lab, Remix Lab, Super Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas backed by a local task queue.
-- **Alpha Chatbox**: Draft and refine FastExpr expressions with Gemini models or the local FastExpr fallback, keep chat threads stored locally, attach images or research PDFs, and send generated expressions straight to Template Lab.
+- **Data Explorer**: Browse and filter the BRAIN data-field catalog across regions, delays, universes, and availability tags. Catalog sync paginates every dataset and field for a market into the local SQLite cache (BRAIN's catalog runs to tens of thousands of fields across markets), so exploration works from the local copy.
+- **Research Labs, Task Queue & Simulation Engine**: Search Lab, Template Lab, Evolution Lab, Power Pool Lab, Remix Lab, Super Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas generate FastExpr expressions and queue them as tasks. The local simulation engine submits single and multi-simulations to BRAIN, polls for completion, and records real task states and results.
+- **Alpha Chatbox**: Draft and refine FastExpr expressions with Gemini models, a custom/local OpenAI-compatible provider, or the local FastExpr fallback; keep chat threads stored locally, attach images or research PDFs, and send generated expressions straight to Template Lab.
 
 ## Screenshots
+
+Screenshots are from the v1.1.0-era build and may lag the current UI in small details.
 
 ### Dashboard (Dark & Light Themes)
 ![Dashboard Dark](docs/screenshots/dashboard.png)
@@ -64,11 +66,14 @@ web/                  Prebuilt static frontend assets embedded into alphalabs-se
 android/              Kotlin WebView wrapper packaging libalphalabs_server.so for arm64 Android
 packaging/            macOS Info.plist, Linux .desktop launcher, and application icons
 docs/screenshots/     Application screenshots
+docs/fastexpr-wasm.md  Provenance and fallback behaviour of the prebuilt FastExpr parser
 ```
 
 ## Building from Source
 
-Requires Rust (stable) and Node.js 20+ (only when modifying the frontend).
+Requires Rust stable with edition 2024 support (1.85+) and, only when
+modifying the frontend, Node.js `^20.19.0 || >=22.12.0` with npm (the
+frontend's single lockfile is `frontend/package-lock.json`).
 
 ```bash
 # Run the native desktop GUI application
@@ -77,17 +82,29 @@ cargo run --release -p alphalabs-desktop
 # Or run the standalone HTTP/WS server directly
 cargo run --release -p alphalabs-server -- --no-browser
 
-# Run all workspace unit and integration tests
-cargo test --workspace
+# Run the core + server tests (the desktop crate additionally needs the
+# platform WebView libraries: WebKitGTK on Linux, WebView2 on Windows)
+cargo test -p alphalabs-core -p alphalabs-server
+cargo clippy -p alphalabs-core -p alphalabs-server --all-targets -- -D warnings
 ```
 
 To rebuild the frontend assets embedded in the Rust binary:
 
 ```bash
 cd frontend
-npm install
-npm run build
+npm ci
+npm run check   # biome lint/format + TypeScript typecheck
+npm run build   # writes the prebuilt assets into ../web
 ```
+
+`web/` is committed because the Rust binary embeds it; CI rebuilds the
+frontend and fails if the committed copy is stale, so commit the
+rebuilt `web/` together with any frontend change.
+
+The template editor's FastExpr parser ships as a prebuilt
+`frontend/src/lib/fastexpr.wasm` binary whose source is not in this
+repository; see [docs/fastexpr-wasm.md](docs/fastexpr-wasm.md) for its
+provenance, interface, and load-failure fallback.
 
 ## Security
 
@@ -97,7 +114,7 @@ npm run build
 
 ## Configuration & Data Directory
 
-State files (`alphalabs.db`, `secret.key`, `cookies.json`, `session.json`, `llm_keys.json`, `chat_history.json`, templates, and lab tasks) are stored per user by default:
+State files (`alphalabs.db`, `secret.key`, `cookies.json`, `session.json`, `llm_keys.json`, templates, and lab tasks) are stored per user by default:
 
 - **Windows**: `%LOCALAPPDATA%\AlphaLAB`
 - **macOS**: `~/Library/Application Support/AlphaLAB`
@@ -111,3 +128,7 @@ Runtime flags and environment variables (for `alphalabs-server` / headless usage
 | `ALPHALAB_BIND` | `127.0.0.1:8080` | TCP bind address for the HTTP/WebSocket server (loopback only; a non-loopback address is coerced to `127.0.0.1` on the same port) |
 | `ALPHALAB_DATA_DIR` | OS default | Override local SQLite database and state directory |
 | `ALPHALAB_WEB_DIR` | `web` | Serve static assets from disk when present instead of the embedded bundle |
+
+## License
+
+AlphaLAB is released under the [MIT License](LICENSE). Release history is in [CHANGELOG.md](CHANGELOG.md).

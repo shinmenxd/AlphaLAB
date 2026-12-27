@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (core + server)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # The desktop crate needs platform WebView libraries
+      # (WebKitGTK/WebView2/WKWebView), so CI checks core + server;
+      # the desktop shell is built by release.yml on each platform.
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy -p alphalabs-core -p alphalabs-server --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test -p alphalabs-core -p alphalabs-server
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install (single npm lockfile)
+        run: npm ci
+      - name: Lint, format and typecheck
+        run: npm run check
+      - name: FastExpr WASM present, referenced and unmodified
+        working-directory: .
+        run: |
+          test -f frontend/src/lib/fastexpr.wasm
+          grep -q "fastexpr.wasm?url" frontend/src/lib/fastexpr.ts
+          echo "9bb8294067ea0bd52ebfe804096cc6d4fb1b6239b0bd3c74fd2a2482e19cbde2  frontend/src/lib/fastexpr.wasm" | sha256sum -c -
+      - name: Build
+        run: npm run build
+      - name: Committed web/ matches a fresh build
+        working-directory: .
+        run: |
+          if [ -n "$(git status --porcelain -- web)" ]; then
+            echo "web/ is stale: rebuild the frontend (cd frontend && npm ci && npm run build) and commit web/ with your change."
+            git status --short -- web
+            exit 1
+          fi

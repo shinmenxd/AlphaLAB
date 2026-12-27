@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to AlphaLAB are documented here. Versions follow
+[Semantic Versioning](https://semver.org); the version is kept in sync
+across the Cargo workspace, the frontend `package.json`, the Tauri
+config, the Android `versionName`, and the macOS `Info.plist`.
+
+## [1.2.0] - 2026-12-28
+
+Unreleased (not yet tagged). This release unifies the version number:
+previous releases shipped as v1.0.0/v1.1.0 while the workspace reported
+0.1.0, the desktop/Android packages 1.0.0, and the frontend 0.0.0.
+
+### Added
+- Simulation engine: queued lab tasks submit single and multi
+  simulations to BRAIN, poll for completion, and record real task
+  states and results instead of staying "running" forever.
+- Research labs generate expressions (Search, Template, Evolution,
+  Power Pool, Remix, Super, Settings Sampler, Fields Sampler,
+  Correlation Breaker, Paste Alphas) and queue them for simulation.
+- Route parity for alpha detail, catalog, chat threads, diagnostics,
+  update check, and task workflows.
+- Full catalog pagination: every dataset and data field for a market
+  is paginated into the local SQLite cache, with per-key TTLs on the
+  API cache.
+- CI workflow (tests, clippy, frontend typecheck/lint/build, and a
+  stale-`web/` check) on every push and pull request.
+- `LICENSE` (MIT) and this changelog.
+- Graceful degradation if `fastexpr.wasm` fails to load (see
+  `docs/fastexpr-wasm.md`).
+
+### Changed
+- Single frontend lockfile: npm (`package-lock.json`); the pnpm
+  lockfile and workspace file were removed.
+- Rust workspace formatted with `cargo fmt`; clippy and compiler
+  warnings fixed in the core and server crates.
+
+### Security
+- BRAIN password, session cookies, and LLM API keys are encrypted at
+  rest (XChaCha20-Poly1305, key in a separate owner-only `secret.key`
+  file); legacy plaintext state is migrated automatically.
+- The local API no longer returns session cookies, rejects
+  cross-origin and non-loopback requests, and the desktop shell sets
+  a Content Security Policy. Android backup is disabled and cleartext
+  traffic is blocked except to the on-device backend.
+
+## [1.1.0] - 2026-12-27
+
+- Desktop (Windows/macOS/Linux) and Android release builds, README
+  screenshots.
+
+## [1.0.0] - 2026-12-26
+
+- Initial release: native desktop app and Android APK with BRAIN
+  sign-in/sync, dashboard, alphas, portfolio, Data Explorer, research
+  lab screens, and Alpha Chatbox.
