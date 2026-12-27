@@ -1,35 +1,37 @@
 # AlphaLAB
 
-A local desktop and mobile client for WorldQuant BRAIN, written in Rust (Axum + SQLite) with a React/TypeScript frontend.
+A local desktop and mobile workspace for WorldQuant BRAIN, built with Rust (`Axum`, `SQLite`, `Tauri v2`) and a `React` + `TypeScript` frontend.
 
-The server embeds the compiled web UI directly into a single standalone binary. Launching the app starts a local HTTP/WebSocket backend on `127.0.0.1:8080` and opens your default browser (or the bundled WebView on Android), while caching synced BRAIN data and session state locally.
+On Windows, macOS, and Linux, AlphaLAB runs inside its own native desktop window backed by an embedded local backend on `127.0.0.1` — no terminal window or external browser tab required. On Android, the APK packages the compiled Rust backend alongside an in-app `WebView` and stores your synced catalog, alphas, cookies, and chat history on-device.
 
 ## Installation
 
-Prebuilt binaries and installers are published under [GitHub Releases](https://github.com/shinmenxd/AlphaLAB/releases).
+Installers and standalone binaries for every supported platform are published under [GitHub Releases](https://github.com/shinmenxd/AlphaLAB/releases).
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Windows (x64) | `AlphaLAB-windows-x64.exe` / `.zip` | Standalone executable; double-click to launch |
-| macOS (Apple Silicon) | `AlphaLAB-macos-arm64.dmg` | Drag `AlphaLAB.app` into `/Applications` |
-| macOS (Intel x64) | `AlphaLAB-macos-x64.dmg` | Drag `AlphaLAB.app` into `/Applications` |
+| Windows (x64) | `AlphaLAB-windows-x64.exe` / `.zip` | Standalone native WebView2 desktop app; double-click to open |
+| macOS (Apple Silicon) | `AlphaLAB-macos-arm64.dmg` | Open and drag `AlphaLAB.app` into `/Applications` |
+| macOS (Intel x64) | `AlphaLAB-macos-x64.dmg` | Open and drag `AlphaLAB.app` into `/Applications` |
 | Linux (amd64) | `AlphaLAB-linux-amd64.deb` / `.tar.gz` | `sudo apt install ./AlphaLAB-linux-amd64.deb` |
-| Android (arm64-v8a) | `AlphaLAB-android-arm64.apk` | Runs the native binary inside an Android WebView |
+| Android (arm64-v8a) | `AlphaLAB-android-arm64.apk` | Runs the native Rust backend inside an in-app Android WebView |
 
-On desktop, launching a second instance while port `8080` is already bound opens the existing session in your browser rather than starting a duplicate server.
+## Features
 
-## Capabilities
-
-- **Local Sync & Storage**: Persists BRAIN session cookies, datasets, data fields, operators, pyramids, alphas, and PnL history in SQLite so filtering, sorting, and chart inspection stay responsive without re-querying BRAIN on every navigation.
-- **Account & Simulation Tracking**: Displays daily simulation quota, 5-year after-cost submission PnL curves, Genius/Consultant metrics, competitions, and research goals backed by account sync.
-- **Alphas & Portfolio Analysis**: Color-codes passing alphas (`Regular` and `Power Pool`) with submission-tier filters and a `Category -> Dataset -> Field` tree filter across Stored Alphas and Portfolio. Computes combined after-cost Sharpe, cumulative PnL, and pairwise correlation checks.
-- **Research Labs & Task Queue**: Includes Search Lab, Template Lab, Evolution Lab, Power Pool Lab, Remix Lab, Super Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas, backed by a persistent local task queue.
-- **Alpha Chatbox**: Supports generating and iterating on FastExpr expressions via Gemini models (or local fallback), persisting chat threads on disk, attaching images or research PDFs, and sending generated templates directly into Template Lab.
+- **Native App & Draggable Navigation**: Frameless desktop window on Windows and Linux (native frame on macOS), Light and Dark themes, and a centered left-edge floating dock you can drag open or collapse down to an icon rail.
+- **Local Sync & SQLite Cache**: Syncs and stores BRAIN session cookies, markets, datasets, data fields, operators, pyramids, competitions, alphas, and PnL series locally in SQLite for fast filtering, sorting, and offline inspection.
+- **Dashboard & Genius Metrics**: Tracks tier progression (`Gold`, `Expert`, `Master`, `Grandmaster`), live quarter submissions, daily simulation quota, Genius tie-breakers, simulation/submission activity charts, and the quarterly Pyramid Multiplier Map.
+- **Alphas & Portfolio Analysis**: Separates `Submitted` and `Unsubmitted` alphas with `Regular` and `Power Pool` pass highlights, submission-tier filters, and a `Category -> Dataset -> Field` tree filter. Computes combined portfolio after-cost Sharpe, drawdown, and correlation checks.
+- **Data Explorer**: Browse and filter 26,000+ synced BRAIN data fields and datasets across regions, delays, universes, and availability tags.
+- **Research Labs & Task Queue**: Includes Search Lab, Template Lab, Evolution Lab, Power Pool Lab, Remix Lab, Super Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas backed by a local task queue.
+- **Alpha Chatbox**: Draft and refine FastExpr expressions with Gemini models or the local FastExpr fallback, keep chat threads stored locally, attach images or research PDFs, and send generated expressions straight to Template Lab.
 
 ## Screenshots
 
-### Dashboard & 5-Year After-Cost PnL
-![Dashboard](docs/screenshots/dashboard.png)
+### Dashboard (Dark & Light Themes)
+![Dashboard Dark](docs/screenshots/dashboard.png)
+
+![Dashboard Light](docs/screenshots/dashboard-light.png)
 
 ### Stored & Submittable Alphas
 ![Stored Alphas](docs/screenshots/stored-alphas.png)
@@ -55,49 +57,51 @@ On desktop, launching a second instance while port `8080` is already bound opens
 ```text
 crates/
   alphalabs-core/     FastExpr validation, submission tier rules, shared domain types
-  alphalabs-server/   Axum HTTP/WS server, BRAIN API client, SQLite persistence, LLM proxy
+  alphalabs-server/   Axum HTTP/WS server library + CLI, BRAIN API client, SQLite cache, LLM proxy
+  alphalabs-desktop/  Native Tauri v2 desktop shell (WebView2 / WKWebView / WebKitGTK)
 frontend/             React + TypeScript + Vite source
 web/                  Prebuilt static frontend assets embedded into alphalabs-server
-android/              Kotlin WebView shell packaging libalphalabs_server.so for arm64 Android
+android/              Kotlin WebView wrapper packaging libalphalabs_server.so for arm64 Android
 packaging/            macOS Info.plist, Linux .desktop launcher, and application icons
 docs/screenshots/     Application screenshots
 ```
 
 ## Building from Source
 
-Requires Rust (stable toolchain) and Node.js 20+ (only if modifying the frontend).
+Requires Rust (stable) and Node.js 20+ (only when modifying the frontend).
 
 ```bash
-# Run the standalone backend + embedded UI
-cargo run --release -p alphalabs-server
+# Run the native desktop GUI application
+cargo run --release -p alphalabs-desktop
 
-# Run workspace unit and integration tests
+# Or run the standalone HTTP/WS server directly
+cargo run --release -p alphalabs-server -- --no-browser
+
+# Run all workspace unit and integration tests
 cargo test --workspace
 ```
 
-Then open `http://127.0.0.1:8080`.
-
-To rebuild the frontend bundle served by `alphalabs-server`:
+To rebuild the frontend assets embedded in the Rust binary:
 
 ```bash
 cd frontend
 npm install
-npx tsc --noEmit && npm run build
+npm run build
 ```
 
 ## Configuration & Data Directory
 
-State files (`alphalabs.db`, `session.json`, `llm_keys.json`, `chat_history.json`, saved templates, and lab tasks) are stored per user by default:
+State files (`alphalabs.db`, `cookies.json`, `session.json`, `llm_keys.json`, `chat_history.json`, templates, and lab tasks) are stored per user by default:
 
 - **Windows**: `%LOCALAPPDATA%\AlphaLAB`
 - **macOS**: `~/Library/Application Support/AlphaLAB`
 - **Linux**: `$XDG_DATA_HOME/AlphaLAB` (or `~/.local/share/AlphaLAB`)
 
-Available runtime flags and environment variables:
+Runtime flags and environment variables (for `alphalabs-server` / headless usage):
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--no-browser` / `ALPHALAB_NO_BROWSER=1` | unset | Start the server without auto-opening the browser |
+| `--no-browser` / `ALPHALAB_NO_BROWSER=1` | unset | Start `alphalabs-server` without auto-opening a browser tab |
 | `ALPHALAB_BIND` | `127.0.0.1:8080` | TCP bind address for the HTTP/WebSocket server |
-| `ALPHALAB_DATA_DIR` | OS default | Override local database and state directory |
-| `ALPHALAB_WEB_DIR` | `web` | Serve assets from disk instead of the embedded bundle when present |
+| `ALPHALAB_DATA_DIR` | OS default | Override local SQLite database and state directory |
+| `ALPHALAB_WEB_DIR` | `web` | Serve static assets from disk when present instead of the embedded bundle |
