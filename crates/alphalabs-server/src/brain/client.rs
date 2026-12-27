@@ -12,7 +12,7 @@ use reqwest::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use crate::{
     brain::models::{BrainAuthBody, BrainUser, LoginOutcome, QuotaSnapshot},
@@ -115,6 +115,9 @@ pub struct BrainClient {
     credentials: Arc<RwLock<Option<(String, String)>>>,
     reauth_lock: Arc<Mutex<()>>,
     quota: Arc<RwLock<QuotaSnapshot>>,
+    request_sem: Arc<Semaphore>,
+    cooldown_until: Arc<RwLock<Option<tokio::time::Instant>>>,
+    biometrics_required: Arc<RwLock<bool>>,
 }
 
 impl BrainClient {
@@ -129,6 +132,9 @@ impl BrainClient {
                 remaining: None,
                 reset_secs: None,
             })),
+            request_sem: Arc::new(Semaphore::new(2)),
+            cooldown_until: Arc::new(RwLock::new(None)),
+            biometrics_required: Arc::new(RwLock::new(false)),
         }
     }
 
@@ -143,6 +149,9 @@ impl BrainClient {
                 remaining: None,
                 reset_secs: None,
             })),
+            request_sem: Arc::new(Semaphore::new(2)),
+            cooldown_until: Arc::new(RwLock::new(None)),
+            biometrics_required: Arc::new(RwLock::new(false)),
         }
     }
 
@@ -151,7 +160,17 @@ impl BrainClient {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(
             USER_AGENT,
-            HeaderValue::from_static("AlphaLAB/0.1 (Windows; Pure-Rust)"),
+            HeaderValue::from_static(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+        );
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("https://platform.worldquantbrain.com"),
+        );
+        headers.insert(
+            "referer",
+            HeaderValue::from_static("https://platform.worldquantbrain.com/"),
         );
 
         Client::builder()
@@ -171,7 +190,17 @@ impl BrainClient {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         headers.insert(
             USER_AGENT,
-            HeaderValue::from_static("AlphaLAB/0.1 (Windows; Pure-Rust)"),
+            HeaderValue::from_static(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+        );
+        headers.insert(
+            "origin",
+            HeaderValue::from_static("https://platform.worldquantbrain.com"),
+        );
+        headers.insert(
+            "referer",
+            HeaderValue::from_static("https://platform.worldquantbrain.com/"),
         );
         let jar = Arc::new(PersistentCookieJar::load(cookie_path));
         let client = Client::builder()
@@ -191,6 +220,10 @@ impl BrainClient {
 
     pub async fn set_credentials(&self, email: String, password: String) {
         *self.credentials.write().await = Some((email, password));
+    }
+
+    pub async fn set_biometrics_required(&self, required: bool) {
+        *self.biometrics_required.write().await = required;
     }
 
     pub async fn clear_credentials(&self) {
@@ -219,6 +252,9 @@ impl BrainClient {
         email: &str,
         password: &str,
     ) -> Result<LoginOutcome, AppError> {
+        if let Some(ref jar) = self.jar {
+            jar.clear();
+        }
         let url = Self::resolve_brain_url("/authentication");
         let resp = self
             .http
@@ -305,11 +341,17 @@ impl BrainClient {
         }
 
         let err_body = resp.json::<Value>().await.ok();
-        let detail = err_body
+        let raw_detail = err_body
             .as_ref()
             .and_then(|v| v.get("detail").and_then(|d| d.as_str()))
-            .unwrap_or("That email and password were not accepted by WorldQuant BRAIN.")
-            .to_string();
+            .unwrap_or("That email and password were not accepted by WorldQuant BRAIN.");
+        let detail = if raw_detail.contains("BIOMETRICS_THROTTLED") {
+            "BIOMETRICS_THROTTLED: WorldQuant BRAIN temporarily throttled biometric verification attempts on this account. Wait a few minutes before clicking Sign in again."
+                .to_string()
+        } else {
+            raw_detail.to_string()
+        };
+        tracing::warn!(%status, detail = %detail, "BRAIN authentication rejected");
 
         Ok(LoginOutcome::Rejected { detail })
     }
@@ -335,22 +377,39 @@ impl BrainClient {
         resp.json::<T>().await.map_err(AppError::Http)
     }
 
+    pub async fn cooldown_remaining_secs(&self) -> Option<u64> {
+        let guard = self.cooldown_until.read().await;
+        guard.and_then(|until| {
+            let now = tokio::time::Instant::now();
+            (until > now).then(|| (until - now).as_secs().max(1))
+        })
+    }
+
     pub async fn request_with_retry(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response, AppError> {
+        if let Some(rem) = self.cooldown_remaining_secs().await {
+            return Err(AppError::RateLimited {
+                retry_after_secs: rem,
+            });
+        }
         let url = Self::resolve_brain_url(path);
         let mut refreshed = false;
 
         for attempt in 0..=MAX_RETRIES {
+            let _permit = self.request_sem.acquire().await.map_err(|_| {
+                AppError::Upstream("BRAIN client semaphore closed".into())
+            })?;
             let mut req = self.http.request(method.clone(), &url);
             if let Some(json_body) = body {
                 req = req.json(json_body);
             }
 
             let resp = req.send().await?;
+            drop(_permit);
             self.capture_quota_headers(resp.headers()).await;
             let status = resp.status();
 
@@ -374,6 +433,22 @@ impl BrainClient {
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or_else(|| backoff_secs(attempt));
+
+                // Long BRAIN cooldowns should trip a shared short circuit so interactive pages
+                // immediately serve SQLite cache instead of hanging or hammering BRAIN.
+                if retry_after > 15 {
+                    let cap = retry_after.min(300);
+                    *self.cooldown_until.write().await =
+                        Some(tokio::time::Instant::now() + Duration::from_secs(cap));
+                    tracing::warn!(
+                        path,
+                        retry_after,
+                        "BRAIN long rate-limit; caching cooldown and falling back"
+                    );
+                    return Err(AppError::RateLimited {
+                        retry_after_secs: retry_after,
+                    });
+                }
 
                 if attempt < MAX_RETRIES {
                     tracing::warn!(
@@ -410,6 +485,9 @@ impl BrainClient {
     }
 
     async fn try_refresh_session(&self) -> bool {
+        if *self.biometrics_required.read().await {
+            return false;
+        }
         let _guard = self.reauth_lock.lock().await;
         let creds = self.credentials.read().await.clone();
         let Some((email, password)) = creds else {

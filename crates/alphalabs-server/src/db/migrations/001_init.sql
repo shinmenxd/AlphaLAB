@@ -112,3 +112,9 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     started_at INTEGER NOT NULL,
     finished_at INTEGER
 );
+
+CREATE TABLE IF NOT EXISTS api_cache (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);

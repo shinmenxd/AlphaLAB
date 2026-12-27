@@ -1,14 +1,17 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { RotateCcwIcon, ShieldCheckIcon } from 'lucide-react'
-import { type FormEvent, useEffect, useRef, useState } from 'react'
+import { Link } from '@tanstack/react-router'
+import { ArrowLeftIcon, EyeIcon, EyeOffIcon, RotateCcwIcon, ShieldCheckIcon } from 'lucide-react'
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { catalog } from '@/api/catalog'
 import { auth } from '@/api/core'
 import { ApiError, errorMessage } from '@/api/http'
-import { Button, ErrorNotice, Field, Input, Notice } from '@/ui/kit'
+import { cn } from '@/lib/cn'
+import { AlphaLabLogo, AlphaLabMark } from '@/shell/logo'
+import { ThemePicker } from '@/shell/theme'
+import AILoader from '@/ui/ai-loader'
+import { Button, Checkbox, ErrorNotice, Notice } from '@/ui/kit'
 
 const VERIFY_EVERY_MS = 2_500
-
-const FIELD = '[&>span:first-child]:text-body'
-const INPUT = 'h-11 px-4 text-title'
 
 class FieldError extends Error {
   field: 'email' | 'password'
@@ -18,18 +21,38 @@ class FieldError extends Error {
   }
 }
 
-export function SignIn({ storedEmail }: { storedEmail: string | null }) {
+export function SignIn({
+  storedEmail,
+  signedIn = false,
+}: {
+  storedEmail: string | null
+  signedIn?: boolean | undefined
+}) {
   const queryClient = useQueryClient()
+  const emailTouchedRef = useRef(false)
   const [email, setEmail] = useState(storedEmail ?? '')
   const [password, setPassword] = useState('')
   const [shown, setShown] = useState(false)
+  const [syncOnSignIn, setSyncOnSignIn] = useState(true)
+  const syncing = false
+
+  useEffect(() => {
+    if (!emailTouchedRef.current && storedEmail && !email) setEmail(storedEmail)
+  }, [storedEmail, email])
+
+  const matchesStored =
+    Boolean(storedEmail) && email.trim().toLowerCase() === (storedEmail ?? '').toLowerCase()
+
+  const triggerInitialSync = useCallback(() => {
+    void catalog.syncAll().catch(() => {})
+  }, [])
 
   const signIn = useMutation({
     meta: { inline: true },
     mutationFn: async () => {
       const trimmed = email.trim()
-      const reuseStored = !password && storedEmail && (!trimmed || trimmed === storedEmail)
-      if (!trimmed && !storedEmail) throw new FieldError('email', 'Enter your BRAIN account email.')
+      const reuseStored = Boolean(!password && storedEmail && trimmed && matchesStored)
+      if (!trimmed) throw new FieldError('email', 'Enter your BRAIN account email.')
       if (!password && !reuseStored) throw new FieldError('password', 'Enter your password.')
       const session = reuseStored ? await auth.login() : await auth.login(trimmed, password)
       if (!session.authenticated) {
@@ -39,6 +62,9 @@ export function SignIn({ storedEmail }: { storedEmail: string | null }) {
           ...(session.verificationUrl ? { verificationUrl: session.verificationUrl } : {}),
           ...(session.inquiry ? { inquiry: session.inquiry } : {}),
         })
+      }
+      if (syncOnSignIn) {
+        triggerInitialSync()
       }
       return session
     },
@@ -54,139 +80,235 @@ export function SignIn({ storedEmail }: { storedEmail: string | null }) {
   const inquiry = typeof failed?.body['inquiry'] === 'string' ? failed.body['inquiry'] : null
   const missing = signIn.error instanceof FieldError ? signIn.error : null
 
-  const done = () => {
+  const done = useCallback(() => {
     setPassword('')
+    if (syncOnSignIn) {
+      triggerInitialSync()
+    }
     signIn.reset()
     void queryClient.invalidateQueries()
-  }
+  }, [queryClient, signIn, syncOnSignIn, triggerInitialSync])
 
   return (
-    <div className="relative flex min-h-svh flex-col items-center justify-center overflow-hidden bg-canvas p-6">
-      <div
-        aria-hidden
-        className="pointer-events-none fixed inset-0 opacity-60"
-        style={{
-          backgroundImage:
-            'radial-gradient(circle at 50% 20%, color-mix(in oklab, var(--color-primary) 12%, transparent), transparent 55%), radial-gradient(rgba(255,255,255,0.06) 1px, transparent 1px)',
-          backgroundSize: '100% 100%, 24px 24px',
-        }}
-      />
-
-      <div className="relative z-10 flex w-full max-w-120 flex-col gap-6">
-        <div className="flex flex-col items-center gap-2.5 self-center">
-          <div className="flex items-center gap-3">
-            <div className="flex size-11 items-center justify-center rounded-2xl border border-hairline-strong bg-surface-2 shadow-sm">
-              <img src="/mark.svg" alt="" className="size-7" />
-            </div>
-            <div className="flex flex-col">
-              <span className="text-headline font-semibold tracking-tight text-ink">AlphaLAB</span>
-              <span className="text-[10px] font-medium tracking-widest text-ink-subtle uppercase">
-                Quant Studio · Pure Rust
-              </span>
-            </div>
-          </div>
+    <div
+      className={cn(
+        'relative flex flex-col items-center justify-center bg-background px-4 py-12 text-foreground',
+        signedIn ? 'min-h-[calc(100svh-8rem)]' : 'min-h-svh',
+      )}
+    >
+      {!signedIn && (
+        <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+          <ThemePicker />
         </div>
+      )}
 
-        <form
-          autoComplete="off"
-          className="panel-highlight flex flex-col gap-5 rounded-3xl border border-hairline-strong bg-surface-1/90 p-8 backdrop-blur-md sm:p-10"
-          onSubmit={(event: FormEvent) => {
-            event.preventDefault()
-            signIn.mutate()
-          }}
-        >
-          <div className="mb-2 flex flex-col gap-1.5 text-center">
-            <h1 className="text-headline font-semibold tracking-tight text-ink">
-              Sign in to BRAIN
-            </h1>
-            <p className="text-body text-ink-subtle">Use your WorldQuant BRAIN account.</p>
+      {signedIn && (
+        <div className="absolute top-4 left-4 z-10">
+          <Link
+            to="/dashboard"
+            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border bg-card px-3 text-body-compact font-medium text-muted-foreground shadow-custom transition-colors hover:text-foreground"
+          >
+            <ArrowLeftIcon className="size-3.5" aria-hidden />
+            Back to Dashboard
+          </Link>
+        </div>
+      )}
+
+      <div className="flex w-full max-w-sm flex-col gap-5">
+        <div className="flex flex-col gap-6 rounded-2xl bg-card px-6 py-8 text-card-foreground shadow-custom ring-1 ring-foreground/8">
+          <div className="flex flex-col items-center gap-3 text-center">
+            <div className="flex size-12 items-center justify-center rounded-2xl bg-secondary text-foreground shadow-custom ring-1 ring-border">
+              <AlphaLabMark className="h-6 w-8" />
+            </div>
+            <div className="flex flex-col items-center gap-1">
+              <AlphaLabLogo markClassName="hidden" textClassName="text-xl" />
+              <h1 className="text-base font-medium tracking-tight text-foreground">
+                Sign in to BRAIN
+              </h1>
+              <p className="text-body text-muted-foreground">
+                Use your WorldQuant BRAIN account credentials.
+              </p>
+            </div>
           </div>
 
-          <Field
-            label="Email"
-            className={FIELD}
-            error={missing?.field === 'email' && missing.message}
+          <form
+            autoComplete="off"
+            className="flex flex-col gap-4"
+            onSubmit={(event: FormEvent) => {
+              event.preventDefault()
+              signIn.mutate()
+            }}
           >
-            <Input
-              type="email"
-              autoComplete="email"
-              placeholder="you@example.com"
-              required={!storedEmail}
-              value={email}
-              disabled={signIn.isPending}
-              aria-invalid={missing?.field === 'email'}
-              className={INPUT}
-              onChange={(event) => {
-                signIn.reset()
-                setEmail(event.target.value)
-              }}
-            />
-          </Field>
-          <Field
-            label={<span id="brain-password-name">Password</span>}
-            className={FIELD}
-            error={missing?.field === 'password' && missing.message}
-          >
-            <div className="relative">
-              <Input
-                id="brain-password"
-                aria-labelledby="brain-password-name"
-                type={shown ? 'text' : 'password'}
-                autoComplete="current-password"
-                placeholder={
-                  storedEmail ? 'Leave blank to use the saved password' : 'Your BRAIN password'
-                }
-                value={password}
-                disabled={signIn.isPending}
-                aria-invalid={missing?.field === 'password'}
-                className={`${INPUT} pr-18`}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="brain-email" className="text-caption font-medium text-foreground">
+                  Email
+                </label>
+                {storedEmail && (email || password) && (
+                  <button
+                    type="button"
+                    disabled={signIn.isPending || syncing}
+                    onClick={() => {
+                      emailTouchedRef.current = true
+                      signIn.reset()
+                      setEmail('')
+                      setPassword('')
+                    }}
+                    className="cursor-pointer text-caption text-muted-foreground transition-colors hover:text-foreground hover:underline disabled:opacity-40"
+                  >
+                    Use another account
+                  </button>
+                )}
+              </div>
+              <input
+                id="brain-email"
+                type="email"
+                autoComplete="email"
+                placeholder="you@example.com"
+                required
+                value={email}
+                disabled={signIn.isPending || syncing}
+                aria-invalid={missing?.field === 'email'}
+                className={cn(
+                  'h-10 w-full min-w-0 rounded-full border border-border bg-(--input-field) px-4 text-body text-foreground shadow-(--field-shadow) transition-colors placeholder:text-muted-foreground hover:border-hairline-strong focus-visible:border-ring focus-visible:outline-none disabled:opacity-60 aria-invalid:border-pnl-negative',
+                )}
                 onChange={(event) => {
+                  emailTouchedRef.current = true
                   signIn.reset()
-                  setPassword(event.target.value)
+                  setEmail(event.target.value)
                 }}
               />
-              <button
-                type="button"
-                aria-pressed={shown}
-                aria-controls="brain-password"
-                disabled={signIn.isPending}
-                onClick={() => setShown((s) => !s)}
-                className="absolute inset-y-0 right-3 my-auto h-8 rounded-sm px-2 text-body text-ink-subtle transition-colors hover:bg-surface-2 hover:text-ink disabled:text-ink-disabled"
-              >
-                {shown ? 'Hide' : 'Show'}
-              </button>
+              {missing?.field === 'email' && (
+                <span role="alert" className="px-1 text-caption text-pnl-negative-text">
+                  {missing.message}
+                </span>
+              )}
             </div>
-          </Field>
 
-          {verificationUrl && inquiry ? (
-            <Verification url={verificationUrl} inquiry={inquiry} onVerified={done} />
-          ) : (
-            signIn.isError &&
-            !missing && <ErrorNotice error={signIn.error} title="Sign-in failed" />
-          )}
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="brain-password"
+                  className="text-caption font-medium text-foreground"
+                >
+                  Password
+                </label>
+                <a
+                  href="https://platform.worldquantbrain.com/forgot-password"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-caption text-muted-foreground transition-colors hover:text-foreground hover:underline"
+                >
+                  Forgot password?
+                </a>
+              </div>
+              <div className="relative">
+                <input
+                  id="brain-password"
+                  type={shown ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  placeholder={
+                    matchesStored ? 'Leave blank for saved password' : 'Your BRAIN password'
+                  }
+                  value={password}
+                  disabled={signIn.isPending || syncing}
+                  aria-invalid={missing?.field === 'password'}
+                  className="h-10 w-full min-w-0 rounded-full border border-border bg-(--input-field) pr-10 pl-4 text-body text-foreground shadow-(--field-shadow) transition-colors placeholder:text-muted-foreground hover:border-hairline-strong focus-visible:border-ring focus-visible:outline-none disabled:opacity-60 aria-invalid:border-pnl-negative"
+                  onChange={(event) => {
+                    signIn.reset()
+                    setPassword(event.target.value)
+                  }}
+                />
+                <button
+                  type="button"
+                  aria-label={shown ? 'Hide password' : 'Show password'}
+                  aria-pressed={shown}
+                  aria-controls="brain-password"
+                  disabled={signIn.isPending || syncing}
+                  onClick={() => setShown((s) => !s)}
+                  className="absolute inset-y-0 right-1.5 my-auto inline-flex size-7 cursor-pointer items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-40"
+                >
+                  {shown ? (
+                    <EyeOffIcon className="size-3.5" aria-hidden />
+                  ) : (
+                    <EyeIcon className="size-3.5" aria-hidden />
+                  )}
+                </button>
+              </div>
+              {missing?.field === 'password' && (
+                <span role="alert" className="px-1 text-caption text-pnl-negative-text">
+                  {missing.message}
+                </span>
+              )}
+            </div>
 
-          <Button
-            type="submit"
-            variant="primary"
-            loading={signIn.isPending}
-            className="mt-1 h-11 rounded-xl text-title font-medium"
-          >
-            {signIn.isPending ? 'Signing in…' : 'Sign in'}
-          </Button>
-        </form>
+            <Checkbox
+              label="Sync datasets, fields & alphas on sign-in"
+              checked={syncOnSignIn}
+              disabled={signIn.isPending || syncing}
+              onChange={setSyncOnSignIn}
+              className="px-0.5"
+            />
 
-        <p className="text-center text-caption text-ink-subtle">
-          Built by{' '}
-          <a
-            href="https://github.com/shinmenxd"
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1 font-medium text-ink transition-colors hover:text-primary hover:underline"
-          >
-            Shinmen
-            <span aria-hidden>↗</span>
-          </a>
-        </p>
+            {verificationUrl && inquiry ? (
+              <Verification url={verificationUrl} inquiry={inquiry} onVerified={done} />
+            ) : (
+              signIn.isError &&
+              !missing && (
+                <ErrorNotice
+                  error={signIn.error}
+                  title={
+                    failed?.message.includes('BIOMETRICS_THROTTLED')
+                      ? 'WorldQuant BRAIN cooldown active'
+                      : 'Sign-in failed'
+                  }
+                />
+              )
+            )}
+
+            <button
+              type="submit"
+              disabled={signIn.isPending || syncing}
+              className="mt-1 inline-flex h-10 w-full cursor-pointer items-center justify-center gap-2 rounded-full bg-primary px-4 text-body font-medium text-primary-foreground transition-colors hover:bg-primary-hover active:bg-primary-focus disabled:pointer-events-none disabled:opacity-60"
+            >
+              {signIn.isPending || syncing ? (
+                <AILoader
+                  variant="dots"
+                  label={syncing ? 'Syncing data…' : 'Signing in…'}
+                  className="text-current [&_span]:text-current"
+                />
+              ) : (
+                'Sign in'
+              )}
+            </button>
+          </form>
+        </div>
+
+        <div className="flex flex-col items-center gap-1.5 text-center text-caption text-muted-foreground">
+          <p>
+            New to WorldQuant BRAIN?{' '}
+            <a
+              href="https://platform.worldquantbrain.com/sign-up"
+              target="_blank"
+              rel="noreferrer"
+              className="font-medium text-foreground underline-offset-2 transition-colors hover:underline"
+            >
+              Create an account
+            </a>
+          </p>
+          <p>
+            Built by{' '}
+            <a
+              href="https://github.com/shinmenxd"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-0.5 font-medium text-foreground transition-colors hover:underline"
+            >
+              Shinmen
+              <span aria-hidden>↗</span>
+            </a>
+          </p>
+        </div>
       </div>
     </div>
   )
@@ -199,7 +321,7 @@ export function Verification({
 }: {
   url: string | null
   inquiry: string | null
-  onVerified: () => void
+  onVerified: () => void | Promise<void>
 }) {
   const [check, setCheck] = useState(url && inquiry ? { url, inquiry } : null)
   const [waiting, setWaiting] = useState(false)
@@ -227,7 +349,7 @@ export function Verification({
         if (session.authenticated) {
           stop()
           popup.current?.close()
-          onVerified()
+          void onVerified()
         } else if (session.verificationExpired) {
           stop()
           setWaiting(false)
@@ -245,7 +367,7 @@ export function Verification({
   const newCheck = useMutation({
     mutationFn: auth.newCheck,
     onSuccess: (session) => {
-      if (session.authenticated) onVerified()
+      if (session.authenticated) void onVerified()
       else if (session.verificationUrl && session.inquiry)
         setCheck({ url: session.verificationUrl, inquiry: session.inquiry })
       else setProblem(session.detail || 'BRAIN did not start a new check. Sign in again.')

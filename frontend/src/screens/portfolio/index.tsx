@@ -11,16 +11,12 @@ import { fingerprint } from '@/lib/fingerprint'
 import { CORE_ORDER, DASH, fmt } from '@/lib/format'
 import { useLive } from '@/lib/live'
 import { useDebounced } from '@/lib/use-debounced'
-import {
-  AlphaTable,
-  fromMember,
-  useCostBps,
-  useNetBps,
-} from '@/screens/alpha-table'
+import { AlphaTable, fromMember, useCostBps, useNetBps } from '@/screens/alpha-table'
 import { INVESTABILITY, submittableTier } from '@/screens/alpha-table/columns'
-import { alphaIds, useDetailSheet } from '@/screens/pool/detail'
 import { pool } from '@/screens/pool/api'
+import { alphaIds, useDetailSheet } from '@/screens/pool/detail'
 import { extractExpressionFields, FieldFilter } from '@/screens/pool/field-filter'
+import AILoader from '@/ui/ai-loader'
 import {
   Button,
   Chips,
@@ -106,7 +102,7 @@ function SyncProgress() {
     return task.detail ? <p className="text-body-compact text-ink-muted">{task.detail}</p> : null
   return (
     <div className="flex flex-col gap-1.5">
-      <span className="text-body-compact text-ink-muted">{task.detail ?? task.label}</span>
+      <AILoader variant="bar" label={task.detail ?? task.label} showElapsed />
       <Progress value={task.progress ?? null} label="Sync progress" />
     </div>
   )
@@ -166,9 +162,7 @@ export function PortfolioScreen() {
     queryFn: pool.overview,
   })
   const fieldOptions = useMemo(() => {
-    const metaByName = new Map(
-      (overview.data?.fields ?? []).map((f) => [f.name.toLowerCase(), f]),
-    )
+    const metaByName = new Map((overview.data?.fields ?? []).map((f) => [f.name.toLowerCase(), f]))
     const counts = new Map<string, number>()
     for (const m of all) {
       const expr = (m as { expression?: string }).expression ?? ''
@@ -336,10 +330,7 @@ export function PortfolioScreen() {
               onChange={(v) => choose('pyramid', v)}
             />
           </div>
-          <Fieldset
-            legend="Fields"
-            className="rounded-md border border-hairline bg-surface-2 p-3"
-          >
+          <Fieldset legend="Fields" className="rounded-md border border-hairline bg-surface-2 p-3">
             <FieldFilter
               options={fieldOptions}
               selected={selectedFields}
@@ -386,6 +377,10 @@ export function PortfolioScreen() {
             </div>
           </Disclosure>
         </div>
+        {copy.isPending && <AILoader variant="dots" label="Copying Alphas" showElapsed />}
+        {members.isPending && (
+          <AILoader variant="dots" label="Loading submitted Alphas" showElapsed />
+        )}
         <div className={cn('transition-opacity', membersStale && 'opacity-50')}>
           <MembersTable
             rows={rows}
@@ -403,7 +398,10 @@ export function PortfolioScreen() {
 
       {ids.length > 0 && !result ? (
         computed.error ? null : (
-          <Skeleton className="h-96" label="Combining Alphas" />
+          <div className="flex flex-col gap-3">
+            <AILoader variant="grid" label="Computing portfolio metrics" showElapsed />
+            <Skeleton className="h-80" label="Combining Alphas" />
+          </div>
         )
       ) : !result || result.alphas === 0 ? (
         <Panel>
@@ -416,7 +414,17 @@ export function PortfolioScreen() {
           </p>
         </Panel>
       ) : (
-        <PortfolioResults result={result} stale={combinedStale} view={VIEW} onOpen={detail.open} />
+        <>
+          {computed.isFetching && (
+            <AILoader variant="bar" label="Recomputing portfolio" showElapsed />
+          )}
+          <PortfolioResults
+            result={result}
+            stale={combinedStale}
+            view={VIEW}
+            onOpen={detail.open}
+          />
+        </>
       )}
     </Page>
   )
@@ -451,9 +459,9 @@ function FacetBlock({
         : {}),
       label:
         size === 'lg' ? (
-          <span className="flex w-full items-center justify-between gap-3">
-            {v}
-            <span className="num text-ink-muted">{n}</span>
+          <span className="flex w-full min-w-0 items-center justify-between gap-3">
+            <span className="truncate">{v}</span>
+            <span className="num shrink-0 text-ink-muted">{n}</span>
           </span>
         ) : (
           `${v} · ${n}`
@@ -539,9 +547,7 @@ function MembersTable({
 }) {
   const shaped = useMemo(() => {
     const rank = { 'power-pool': 0, regular: 1, unsubmittable: 2 } as const
-    return rows
-      .map(fromMember)
-      .sort((a, b) => rank[submittableTier(a)] - rank[submittableTier(b)])
+    return rows.map(fromMember).sort((a, b) => rank[submittableTier(a)] - rank[submittableTier(b)])
   }, [rows])
   return (
     <AlphaTable

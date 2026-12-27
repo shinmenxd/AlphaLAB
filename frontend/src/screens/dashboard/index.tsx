@@ -1,13 +1,27 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { AwardIcon, CalendarClockIcon, CpuIcon, LayersIcon, SendIcon } from 'lucide-react'
-import type { ReactNode } from 'react'
+import {
+  ArrowUpRightIcon,
+  AwardIcon,
+  CalendarClockIcon,
+  CpuIcon,
+  LayersIcon,
+  SendIcon,
+} from 'lucide-react'
+import { type ReactNode, useMemo } from 'react'
 import { today } from '@/api/core'
 import type { components } from '@/api/generated'
 import { http } from '@/api/http'
 import { cn } from '@/lib/cn'
 import { fmt } from '@/lib/format'
+import { useNow } from '@/lib/now'
+import { useRefetchOn } from '@/lib/ws'
 import { PyramidsScreen } from '@/screens/pyramids'
+import { ActivityRibbon, sampleRibbonPoints } from '@/ui/activity-ribbon'
+import { ErrorNotice, LINK, Page, Panel, Progress, Skeleton, TEXT_TONE, type Tone } from '@/ui/kit'
+import { NumberTicker } from '@/ui/number-ticker'
+import { GettingStarted } from './getting-started'
+import { LevelSection } from './level-section'
 
 type QuarterStanding = components['schemas']['QuarterStanding']
 
@@ -36,16 +50,29 @@ interface GeniusMetrics {
   note: string | null
 }
 
-import { useNow } from '@/lib/now'
-import { useRefetchOn } from '@/lib/ws'
-import { ErrorNotice, LINK, Metric, Page, Panel, Progress, Skeleton, TEXT_TONE, type Tone } from '@/ui/kit'
-import { GettingStarted } from './getting-started'
-import { GoalsAndTiers } from './goals-and-tiers'
-import { RunToday } from './run-today'
-import { SignalsChart } from './signals-chart'
-
 const DAY_SECONDS = 24 * 60 * 60
 const TILE_LINK = cn(LINK, 'whitespace-nowrap')
+
+function datedSeries(
+  records: [string, number][] | undefined,
+  quarterEnd?: string,
+  days = 45,
+): { label: string; value: number }[] {
+  const byDate = new Map((records ?? []).map(([d, v]) => [d, v]))
+  const latest = records?.length ? records[records.length - 1]?.[0] : undefined
+  const end = quarterEnd
+    ? new Date(`${quarterEnd}T00:00:00Z`)
+    : latest
+      ? new Date(`${latest}T00:00:00Z`)
+      : new Date()
+  const out: { label: string; value: number }[] = []
+  for (let i = days - 1; i >= 0; i--) {
+    const dt = new Date(end.getTime() - i * 86400_000)
+    const key = dt.toISOString().slice(0, 10)
+    out.push({ label: key, value: byDate.get(key) ?? 0 })
+  }
+  return sampleRibbonPoints(out, 45).map(({ item }) => item)
+}
 
 export function DashboardScreen() {
   const day = useQuery({ queryKey: ['today'], queryFn: () => today.get() })
@@ -64,26 +91,61 @@ export function DashboardScreen() {
     staleTime: 5 * 60 * 1000,
   })
 
+  const simActivityRibbon = useMemo(
+    () => datedSeries(genius.data?.simulationActivity, quarter.data?.end, 45),
+    [genius.data?.simulationActivity, quarter.data?.end],
+  )
+  const subActivityRibbon = useMemo(
+    () => datedSeries(genius.data?.submissionActivity, quarter.data?.end, 45),
+    [genius.data?.submissionActivity, quarter.data?.end],
+  )
+
+  const submittedCount = quarter.data?.submitted
+  const pyramidsFormulated = quarter.data?.pyramidsFormulated
+  const quotaPctLeft =
+    sims && sims.limit > 0 ? Math.max(0, Math.round((sims.remaining / sims.limit) * 100)) : null
+  const quotaPctUsed =
+    sims && sims.limit > 0 ? Math.min(100, Math.round((sims.used / sims.limit) * 100)) : null
+
   return (
-    <Page>
+    <Page className="gap-4 lg:gap-5">
       {sims ? (
         <Hero name={day.data?.you.fullName} text={sims.headline} />
       ) : (
         !day.isError && (
-          <Skeleton className="mx-1 mt-2 h-18 w-2/3" label="Loading today's figures" />
+          <Skeleton className="mx-1 mt-2 h-18 w-2/3 rounded-xl" label="Loading today's figures" />
         )
       )}
       <GettingStarted today={day.data} />
-      <RunToday today={day.data} />
+      <LevelSection
+        level={genius.data?.geniusLevel ?? genius.data?.level}
+        loading={genius.isPending}
+      />
       {day.isError && <ErrorNotice error={day.error} title="Today's figures could not load" />}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
         <StatTile
           icon={<AwardIcon />}
           label="Submitted Alphas"
           loading={quarter.isPending}
-          value={quarter.isError ? '—' : fmt.int(quarter.data?.submitted)}
-          tone={quarter.data?.submitted ? 'profit' : 'neutral'}
+          value={
+            quarter.isError || submittedCount == null ? (
+              '—'
+            ) : (
+              <NumberTicker value={submittedCount} delay={0.05} />
+            )
+          }
+          tone={submittedCount ? 'profit' : 'neutral'}
+          badge={
+            !quarter.isError && (
+              <DeltaPill
+                variant={submittedCount && submittedCount > 0 ? 'positive' : 'neutral'}
+                icon={Boolean(submittedCount && submittedCount > 0)}
+              >
+                {quarter.data?.label ?? 'Quarter'}
+              </DeltaPill>
+            )
+          }
           hint={
             <>
               {quarter.isError
@@ -101,29 +163,41 @@ export function DashboardScreen() {
             </>
           }
         />
+
         <StatTile
           icon={<CpuIcon />}
           label="Simulations Left Today"
           loading={!sims}
           value={
             sims && (
-              <>
-                {sims.exact ? '' : '~'}
-                {fmt.int(sims.remaining)}
-                <span className="text-body text-ink-subtle"> / {fmt.int(sims.limit)}</span>
-              </>
+              <span className="inline-flex items-baseline gap-1">
+                <span>
+                  {sims.exact ? '' : '~'}
+                  <NumberTicker value={sims.remaining} delay={0.08} />
+                </span>
+                <span className="text-sm font-normal text-ink-subtle">/ {fmt.int(sims.limit)}</span>
+              </span>
+            )
+          }
+          badge={
+            quotaPctLeft != null && (
+              <DeltaPill variant={quotaPctLeft > 25 ? 'positive' : 'warn'}>
+                {quotaPctLeft}% left
+              </DeltaPill>
             )
           }
           extra={
             sims && (
-              <Progress
-                value={sims.limit ? sims.used / sims.limit : 0}
-                label="Simulation quota depletion"
-                mark={{
-                  at: 1 - sims.resetsInSeconds / DAY_SECONDS,
-                  label: `${fmt.pct(1 - sims.resetsInSeconds / DAY_SECONDS, 0)} of the quota day gone`,
-                }}
-              />
+              <div className="pt-1">
+                <Progress
+                  value={sims.limit ? sims.used / sims.limit : 0}
+                  label="Simulation quota depletion"
+                  mark={{
+                    at: 1 - sims.resetsInSeconds / DAY_SECONDS,
+                    label: `${fmt.pct(1 - sims.resetsInSeconds / DAY_SECONDS, 0)} of the quota day gone`,
+                  }}
+                />
+              </div>
             )
           }
           hint={
@@ -136,27 +210,51 @@ export function DashboardScreen() {
             )
           }
         />
+
         <StatTile
           icon={<SendIcon />}
           label="Sent Today"
           loading={!sims}
-          value={sims && fmt.int(sims.used)}
+          value={sims && <NumberTicker value={sims.used} delay={0.11} />}
+          badge={
+            quotaPctUsed != null && (
+              <DeltaPill variant={quotaPctUsed > 0 ? 'accent' : 'neutral'}>
+                {quotaPctUsed}% used
+              </DeltaPill>
+            )
+          }
           hint={
             sims && (
               <>
                 <span className="num">
                   {fmt.pct(sims.limit ? sims.used / sims.limit : null, 0)}
                 </span>{' '}
-                of the allowance
+                of the 5,000 daily allowance
               </>
             )
           }
         />
+
         <StatTile
           icon={<LayersIcon />}
           label="Pyramids Completed"
           loading={quarter.isPending}
-          value={quarter.isError ? '—' : fmt.int(quarter.data?.pyramidsFormulated)}
+          value={
+            quarter.isError || pyramidsFormulated == null ? (
+              '—'
+            ) : (
+              <NumberTicker value={pyramidsFormulated} delay={0.14} />
+            )
+          }
+          tone={pyramidsFormulated && pyramidsFormulated > 0 ? 'profit' : 'neutral'}
+          badge={
+            !quarter.isError &&
+            quarter.data && (
+              <DeltaPill variant={quarter.data.pyramidsStarted > 0 ? 'positive' : 'neutral'}>
+                {fmt.int(quarter.data.pyramidsStarted)} started
+              </DeltaPill>
+            )
+          }
           hint={
             <>
               {quarter.isError ? (
@@ -182,57 +280,60 @@ export function DashboardScreen() {
         />
       </div>
 
-      <SignalsChart />
-
       <Panel
         title={`BRAIN Genius & Performance${genius.data?.geniusLevel ? ` · ${genius.data.geniusLevel}` : genius.data?.level ? ` · ${genius.data.level}` : ''}`}
         description={
           genius.data?.note ??
           'Live WorldQuant BRAIN Value Factor, Osmosis, Combined Scores, and Community Points for the logged-in account.'
         }
-        bodyClassName="flex flex-col gap-4"
+        className="rounded-2xl"
+        bodyClassName="flex flex-col gap-5 p-4 sm:p-5"
       >
         {genius.isPending ? (
-          <Skeleton className="h-32" label="Loading account metrics" />
+          <Skeleton className="h-32 rounded-xl" label="Loading account metrics" />
         ) : genius.isError ? (
           <ErrorNotice error={genius.error} title="Could not load BRAIN performance metrics" />
         ) : (
           <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
-              <Metric
-                boxed
+              <GeniusKpiCard
                 label="Value Factor"
-                value={genius.data?.valueFactor != null ? fmt.ratio(genius.data.valueFactor) : '—'}
-                hint={genius.data?.consultantEligible ? 'Live BRAIN Value Factor' : `Level: ${genius.data?.level ?? 'BRONZE'}`}
+                value={genius.data?.valueFactor}
+                decimals={2}
+                hint={
+                  genius.data?.consultantEligible
+                    ? 'Live BRAIN Value Factor'
+                    : `Level: ${genius.data?.level ?? 'BRONZE'}`
+                }
               />
-              <Metric
-                boxed
+              <GeniusKpiCard
                 label="Osmosis"
-                value={genius.data?.osmosis != null ? fmt.ratio(genius.data.osmosis) : '—'}
+                value={genius.data?.osmosis}
+                decimals={2}
                 hint="Combined Osmosis Performance"
               />
-              <Metric
-                boxed
+              <GeniusKpiCard
                 label="Combined Alpha Score"
-                value={genius.data?.combinedAlphaScore != null ? fmt.ratio(genius.data.combinedAlphaScore) : '—'}
+                value={genius.data?.combinedAlphaScore}
+                decimals={2}
                 hint="Combined Alpha Performance"
               />
-              <Metric
-                boxed
+              <GeniusKpiCard
                 label="Combined Selected Alpha"
-                value={genius.data?.combinedSelectedAlpha != null ? fmt.ratio(genius.data.combinedSelectedAlpha) : '—'}
+                value={genius.data?.combinedSelectedAlpha}
+                decimals={2}
                 hint="Refreshed monthly"
               />
-              <Metric
-                boxed
+              <GeniusKpiCard
                 label="Combined Power Pool Alpha"
-                value={genius.data?.combinedPowerPoolAlpha != null ? fmt.ratio(genius.data.combinedPowerPoolAlpha) : '—'}
+                value={genius.data?.combinedPowerPoolAlpha}
+                decimals={2}
                 hint="Combined Power Pool Performance"
               />
-              <Metric
-                boxed
+              <GeniusKpiCard
                 label="Community Points"
-                value={genius.data?.communityPoints != null ? fmt.ratio(genius.data.communityPoints) : '—'}
+                value={genius.data?.communityPoints}
+                decimals={2}
                 hint={
                   genius.data?.simulationsYtd != null
                     ? `${fmt.int(genius.data.simulationsYtd)} sims · ${fmt.int(genius.data.submissionsYtd ?? 0)} submitted`
@@ -242,53 +343,53 @@ export function DashboardScreen() {
             </div>
 
             <div>
-              <h3 className="mb-2 text-xs font-medium tracking-wider text-ink-subtle uppercase">
+              <h3 className="mb-2.5 text-xs font-medium tracking-wider text-ink-subtle uppercase">
                 Tie Breaker Criteria
               </h3>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-                <Metric
-                  boxed
+                <GeniusKpiCard
                   label="Operators per Alpha"
-                  value={genius.data?.operatorsPerAlpha != null ? fmt.ratio(genius.data.operatorsPerAlpha) : '—'}
+                  value={genius.data?.operatorsPerAlpha}
+                  decimals={2}
                 />
-                <Metric
-                  boxed
+                <GeniusKpiCard
                   label="Operators used"
-                  value={genius.data?.operatorsUsed != null ? fmt.int(genius.data.operatorsUsed) : '—'}
+                  value={genius.data?.operatorsUsed}
+                  decimals={0}
                 />
-                <Metric
-                  boxed
+                <GeniusKpiCard
                   label="Fields per Alpha"
-                  value={genius.data?.fieldsPerAlpha != null ? fmt.ratio(genius.data.fieldsPerAlpha) : '—'}
+                  value={genius.data?.fieldsPerAlpha}
+                  decimals={2}
                 />
-                <Metric
-                  boxed
-                  label="Fields used"
-                  value={genius.data?.fieldsUsed != null ? fmt.int(genius.data.fieldsUsed) : '—'}
-                />
-                <Metric
-                  boxed
+                <GeniusKpiCard label="Fields used" value={genius.data?.fieldsUsed} decimals={0} />
+                <GeniusKpiCard
                   label="Community activity"
-                  value={genius.data?.communityPoints != null ? fmt.ratio(genius.data.communityPoints) : '—'}
+                  value={genius.data?.communityPoints}
+                  decimals={2}
                 />
-                <Metric
-                  boxed
+                <GeniusKpiCard
                   label="Max simulation streak"
-                  value={genius.data?.maxSimulationStreak != null ? fmt.int(genius.data.maxSimulationStreak) : '—'}
+                  value={genius.data?.maxSimulationStreak}
+                  decimals={0}
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-              <ActivityHeatmap
-                title="Simulation activity"
-                records={genius.data?.simulationActivity ?? []}
-                tone="sim"
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              <ActivityRibbon
+                label={`Simulation activity · ${quarter.data?.label ?? 'Current Quarter'}`}
+                unit="sims"
+                color="var(--spec-primary)"
+                height={120}
+                data={simActivityRibbon}
               />
-              <ActivityHeatmap
-                title="Submission activity"
-                records={genius.data?.submissionActivity ?? []}
-                tone="sub"
+              <ActivityRibbon
+                label={`Submission activity · ${quarter.data?.label ?? 'Current Quarter'}`}
+                unit="alphas"
+                color="var(--spec-pnl-positive)"
+                height={120}
+                data={subActivityRibbon}
               />
             </div>
           </>
@@ -296,13 +397,11 @@ export function DashboardScreen() {
       </Panel>
 
       <PyramidsScreen />
-
-      <GoalsAndTiers submitted={quarter.data?.submitted ?? 0} quarterLabel={quarter.data?.label} />
     </Page>
   )
 }
 
-function Hero({ name }: { name?: string | null | undefined; text?: string }) {
+function Hero({ name, text }: { name?: string | null | undefined; text?: string }) {
   const now = useNow(1000)
   const dt = new Date(now)
   const dateLabel = dt.toLocaleDateString(undefined, {
@@ -318,20 +417,20 @@ function Hero({ name }: { name?: string | null | undefined; text?: string }) {
   })
 
   return (
-    <header className="flex flex-wrap items-center justify-between gap-3 px-1 pt-2 pb-1">
-      <h1
-        className="text-ink"
-        style={{
-          fontFamily: "'Balgin', 'Balgin Display', 'Unbounded', 'Syne', sans-serif",
-          fontWeight: 800,
-          fontSize: 'clamp(1.75rem, 2.6vw, 2.35rem)',
-          lineHeight: 1.08,
-          letterSpacing: '-0.035em',
-        }}
-      >
-        {name ? `Welcome, ${name}` : 'Welcome'}
-      </h1>
-      <div className="flex items-center gap-2 rounded-pill border border-hairline bg-surface-1 px-3.5 py-1.5 text-caption text-ink-muted shadow-xs">
+    <header className="flex flex-wrap items-end justify-between gap-4 px-1 pt-2 pb-1">
+      <div className="flex flex-col gap-1">
+        <h1 className="text-2xl font-semibold tracking-tight text-ink sm:text-[28px] sm:leading-tight">
+          {name ? `Welcome, ${name}` : 'Welcome'}
+        </h1>
+        <p className="text-sm text-ink-subtle">
+          {text || 'WorldQuant BRAIN quarter standing · Live simulation quota & Genius metrics'}
+        </p>
+      </div>
+      <div className="flex items-center gap-2.5 rounded-full border border-hairline bg-surface-1 px-3.5 py-1.5 text-caption text-ink-muted shadow-xs">
+        <span className="relative flex size-2" aria-hidden>
+          <span className="absolute inset-0 animate-ping rounded-full bg-pnl-positive opacity-55" />
+          <span className="relative size-2 rounded-full bg-pnl-positive" />
+        </span>
         <CalendarClockIcon className="size-3.5 text-primary" aria-hidden />
         <span>{dateLabel}</span>
         <span className="text-ink-tertiary">·</span>
@@ -341,10 +440,39 @@ function Hero({ name }: { name?: string | null | undefined; text?: string }) {
   )
 }
 
+function DeltaPill({
+  children,
+  variant = 'neutral',
+  icon = false,
+}: {
+  children: ReactNode
+  variant?: 'positive' | 'warn' | 'accent' | 'neutral'
+  icon?: boolean
+}) {
+  const styles: Record<'positive' | 'warn' | 'accent' | 'neutral', string> = {
+    positive: 'border-pnl-positive-edge bg-pnl-positive-tint text-pnl-positive-text',
+    warn: 'border-status-warning-edge bg-status-warning-tint text-status-warning',
+    accent: 'border-primary/35 bg-primary-subtle text-ink',
+    neutral: 'border-hairline bg-surface-2 text-ink-subtle',
+  }
+  return (
+    <span
+      className={cn(
+        'inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium tabular-nums',
+        styles[variant],
+      )}
+    >
+      {icon && <ArrowUpRightIcon className="size-3 shrink-0" aria-hidden />}
+      {children}
+    </span>
+  )
+}
+
 function StatTile({
   icon,
   label,
   value,
+  badge,
   hint,
   tone = 'neutral',
   loading,
@@ -354,6 +482,7 @@ function StatTile({
   icon?: ReactNode
   label: string
   value: ReactNode
+  badge?: ReactNode
   hint?: ReactNode
   tone?: Tone
   loading: boolean
@@ -361,95 +490,66 @@ function StatTile({
   className?: string
 }) {
   return (
-    <Panel className={className} bodyClassName="flex h-full flex-col justify-between gap-3">
-      <div className="flex min-h-5 items-center gap-2">
+    <Panel
+      className={cn('rounded-2xl transition-colors hover:border-hairline-strong', className)}
+      bodyClassName="flex h-full flex-col justify-between gap-3 p-4 sm:p-5"
+    >
+      <div className="flex min-h-5 items-center justify-between gap-2">
+        <span className="text-[13px] font-medium text-ink-subtle">{label}</span>
         {icon && <span className="text-ink-subtle [&_svg]:size-3.5">{icon}</span>}
-        <span className="text-caption font-medium uppercase tracking-wide text-ink-subtle">
-          {label}
-        </span>
       </div>
       {loading ? (
-        <div className="flex flex-col gap-2">
-          <Skeleton className="h-6 w-28" />
-          <Skeleton className="h-4 w-40" />
+        <div className="flex flex-col gap-2.5">
+          <Skeleton className="h-7 w-28 rounded-md" />
+          <Skeleton className="h-8 w-full rounded-md" />
+          <Skeleton className="h-3.5 w-36 rounded-md" />
         </div>
       ) : (
-        <div className="flex flex-col gap-2">
-          <span className={cn('num text-headline font-semibold leading-none', TEXT_TONE[tone])}>
-            {value}
-          </span>
+        <div className="flex flex-col gap-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+            <span
+              className={cn(
+                'num text-2xl font-semibold tracking-tight leading-none',
+                TEXT_TONE[tone],
+              )}
+            >
+              {value}
+            </span>
+            {badge}
+          </div>
           {extra}
-          {hint && <span className="text-body-compact text-ink-subtle">{hint}</span>}
+          {hint && <span className="text-caption leading-snug text-ink-subtle">{hint}</span>}
         </div>
       )}
     </Panel>
   )
 }
 
+function GeniusKpiCard({
+  label,
+  value,
+  decimals,
+  hint,
+}: {
+  label: string
+  value: number | null | undefined
+  decimals: number
+  hint?: ReactNode
+}) {
+  const hasValue = value != null && Number.isFinite(value)
+
+  return (
+    <div className="flex min-w-0 flex-col justify-between gap-1.5 rounded-xl border border-hairline bg-surface-2 px-3.5 py-3 transition-colors hover:border-hairline-strong hover:bg-surface-3/65">
+      <span className="truncate text-caption font-medium text-ink-subtle">{label}</span>
+      <span className="num text-xl font-semibold tracking-tight leading-none text-ink">
+        {hasValue ? <NumberTicker value={value} decimalPlaces={decimals} /> : '—'}
+      </span>
+      {hint && <span className="truncate text-[11px] text-ink-subtle">{hint}</span>}
+    </div>
+  )
+}
+
 function ResetCountdown({ seconds, since }: { seconds: number; since: number }) {
   const now = useNow(1000)
   return <span className="num">{fmt.countdown(seconds - Math.max(0, (now - since) / 1000))}</span>
-}
-
-function ActivityHeatmap({
-  title,
-  records,
-  tone,
-}: {
-  title: string
-  records: [string, number][]
-  tone: 'sim' | 'sub'
-}) {
-  const byDate = new Map(records.map(([d, v]) => [d, v]))
-  const cells: { date: string; count: number }[] = []
-  const end = new Date('2026-12-31T00:00:00Z')
-  for (let i = 90; i >= 0; i--) {
-    const dt = new Date(end.getTime() - i * 86400_000)
-    const key = dt.toISOString().slice(0, 10)
-    cells.push({ date: key, count: byDate.get(key) ?? 0 })
-  }
-  const activeDays = cells.filter((c) => c.count > 0).length
-  return (
-    <div className="rounded-lg border border-hairline bg-surface-1 p-3">
-      <div className="mb-2 flex items-center justify-between text-caption">
-        <span className="font-medium text-ink">{title}</span>
-        <span className="text-ink-subtle">{fmt.int(activeDays)} active days (Q4 2026)</span>
-      </div>
-      <div className="grid grid-flow-col grid-rows-7 gap-1 overflow-x-auto py-1">
-        {cells.map((c) => {
-          const active = c.count > 0
-          const bgStyle = !active
-            ? undefined
-            : {
-                backgroundColor:
-                  tone === 'sim'
-                    ? c.count > 20
-                      ? '#3b82f6'
-                      : 'rgba(59, 130, 246, 0.55)'
-                    : '#22c55e',
-              }
-          return (
-            <div
-              key={c.date}
-              title={`${c.date}: ${c.count}`}
-              style={bgStyle}
-              className={cn('size-3 rounded-[2px]', !active && 'bg-surface-3')}
-            />
-          )
-        })}
-      </div>
-      <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-subtle">
-        <span className="flex items-center gap-1">
-          <span className="inline-block size-2.5 rounded-[2px] bg-surface-3" /> No activity
-        </span>
-        <span className="flex items-center gap-1">
-          <span
-            style={{ backgroundColor: tone === 'sim' ? '#3b82f6' : '#22c55e' }}
-            className="inline-block size-2.5 rounded-[2px]"
-          />
-          {tone === 'sim' ? 'Simulated' : 'Submitted'}
-        </span>
-      </div>
-    </div>
-  )
 }

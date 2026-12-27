@@ -15,7 +15,26 @@ export type FieldPage = Schemas['FieldPage']
 export type DataFieldDetail = Schemas['DataFieldDetail']
 export type FieldAvailabilityRow = Schemas['FieldAvailabilityRow']
 export type DatasetRow = Schemas['DatasetRow']
-export type PyramidGridData = Schemas['PyramidGrid']
+export interface PyramidSubmittedAlpha {
+  alphaId: string
+  name: string | null
+  expression: string
+  region: string
+  delay: number
+  universe: string
+  type: string
+  dateSubmitted: string | null
+  sharpe: number | null
+  fitness: number | null
+  turnover: number | null
+  returns: number | null
+  margin: number | null
+  pyramids: string[]
+}
+
+export type PyramidGridData = Schemas['PyramidGrid'] & {
+  submittedAlphas?: PyramidSubmittedAlpha[]
+}
 export type FieldOutline = Schemas['FieldOutline']
 
 export type FieldSortKey =

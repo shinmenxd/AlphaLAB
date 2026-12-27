@@ -1,52 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
-import { type ISeriesApi, LineSeries, LineStyle, type Time } from 'lightweight-charts'
-import { useEffect, useRef, useState } from 'react'
-import { cn } from '@/lib/cn'
+import { useMemo, useState } from 'react'
 import { isNum } from '@/lib/format'
-import { baseChart, color, compact } from '@/screens/pool/pnl-chart'
-import { ErrorNotice, Notice, Skeleton } from '@/ui/kit'
+import { ActivityRibbon, sampleRibbonPoints } from '@/ui/activity-ribbon'
+import AILoader from '@/ui/ai-loader'
+import { ErrorNotice, Notice } from '@/ui/kit'
 import { alpha as api, type Recordset, type RecordsetName } from './api'
 
-const PERIOD = {
-  train: 'color-status-running',
-  test: 'color-status-warning',
-  os: 'color-pnl-positive',
-}
-
-interface Look {
-  color: string
-  dashed?: boolean
-}
-
-const SIDE: Record<string, Look> = {
-  'risk-neutralized-pnl': { color: 'color-ink-subtle' },
-  'investability-constrained-pnl': { color: 'color-ink-tertiary', dashed: true },
-}
-
-const REGION_LINES = [
-  'color-status-running',
-  'color-status-warning',
-  'color-pnl-positive',
-  'color-link',
-]
-
-function looks(lines: { name: string }[], main: string) {
-  let region = 0
-  return new Map(
-    lines.map((p): [string, Look | null] => [
-      p.name,
-      SIDE[p.name] ??
-        (p.name === main
-          ? null
-          : { color: REGION_LINES[region++ % REGION_LINES.length] ?? PERIOD.train }),
-    ]),
-  )
-}
-
-function byDay(records: unknown[][], at: number): unknown[][] {
-  const kept = new Map(records.map((r) => [String(r[at]), r]))
-  return [...kept.keys()].sort().map((date) => kept.get(date) ?? [])
-}
+const COMPACT = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 })
+const compact = (v: number) => COMPACT.format(v)
 
 const AXIS: Record<string, (value: number) => string> = {
   amount: compact,
@@ -54,17 +15,21 @@ const AXIS: Record<string, (value: number) => string> = {
   percent: (value) => `${value.toFixed(2)}%`,
 }
 
+function byDay(records: unknown[][], at: number): unknown[][] {
+  const kept = new Map(records.map((r) => [String(r[at]), r]))
+  return [...kept.keys()].sort().map((date) => kept.get(date) ?? [])
+}
+
 export function AlphaChart({
   alphaId,
   name,
   testStart,
-  osStart,
   testShown,
 }: {
   alphaId: string
   name: RecordsetName
   testStart: string | null
-  osStart: string | null
+  osStart?: string | null | undefined
   testShown: boolean
 }) {
   const set = useQuery({
@@ -73,214 +38,141 @@ export function AlphaChart({
     staleTime: Number.POSITIVE_INFINITY,
     retry: false,
   })
-  const [hidden, setHidden] = useState<string[]>([])
-  const element = useRef<HTMLDivElement>(null)
-  const series = useRef(new Map<string, ISeriesApi<'Line'>>())
-  const hiddenNow = useRef(hidden)
-  hiddenNow.current = hidden
-  const lines = (set.data?.schema?.properties ?? []).filter((p) => p.name !== 'date')
-  const [hover, setHover] = useState<{ date: string; values: Map<string, number> } | null>(null)
+  const [selectedSeries, setSelectedSeries] = useState<string | null>(null)
 
-  useEffect(() => {
-    const node = element.current
-    const properties = set.data?.schema?.properties ?? []
+  const properties = set.data?.schema?.properties ?? []
+  const lines = useMemo(() => properties.filter((p) => p.name !== 'date'), [properties])
+  const activeKey =
+    selectedSeries && lines.some((l) => l.name === selectedSeries)
+      ? selectedSeries
+      : (lines.find((l) => l.name === name)?.name ?? lines[0]?.name ?? name)
+
+  const activeProp = lines.find((l) => l.name === activeKey) ?? lines[0]
+
+  const ribbonData = useMemo(() => {
     const at = properties.findIndex((p) => p.name === 'date')
-    if (!node || at < 0) return
+    if (at < 0) return []
+    const valIdx = properties.findIndex((p) => p.name === activeKey)
+    if (valIdx < 0) return []
+    const colType = properties[valIdx]?.type
     const cut = testShown ? null : testStart
     const rows = byDay(
       (set.data?.records ?? []).filter((r) => cut === null || String(r[at]) < cut),
       at,
     )
-    const main = properties.find((p) => p.name === name)?.type ?? 'amount'
-    const chart = baseChart(node)
-    chart.applyOptions({ localization: { priceFormatter: AXIS[main] ?? compact } })
-    const zone = { train: color(PERIOD.train), test: color(PERIOD.test), os: color(PERIOD.os) }
-    const zoneOf = (date: string) =>
-      osStart !== null && date >= osStart
-        ? zone.os
-        : testStart !== null && date >= testStart
-          ? zone.test
-          : zone.train
-    const look = looks(properties, name)
-    properties.forEach((p, i) => {
-      if (p.name === 'date') return
-      const side = look.get(p.name)
-      const line = chart.addSeries(LineSeries, {
-        color: side ? color(side.color) : zone.train,
-        lineWidth: 1,
-        lineStyle: side?.dashed ? LineStyle.Dashed : LineStyle.Solid,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        visible: !hiddenNow.current.includes(p.name),
-      })
-      series.current.set(p.name, line)
-      line.setData(
-        rows.map((r) => {
-          const date = String(r[at])
-          const value = r[i]
-          if (!isNum(value)) return { time: date as Time }
-          return {
-            time: date as Time,
-            value: p.type === 'percent' ? value * 100 : value,
-            ...(side ? {} : { color: zoneOf(date) }),
-          }
-        }),
-      )
-    })
-    chart.timeScale().fitContent()
-    chart.subscribeCrosshairMove((point) => {
-      if (point.time === undefined) {
-        setHover(null)
-        return
+    const pts: { label: string; value: number }[] = []
+    for (const r of rows) {
+      const raw = r[valIdx]
+      if (isNum(raw)) {
+        pts.push({
+          label: String(r[at]),
+          value: colType === 'percent' ? raw * 100 : raw,
+        })
       }
-      const values = new Map<string, number>()
-      for (const [key, line] of series.current) {
-        const at = point.seriesData.get(line)
-        if (at && 'value' in at) values.set(key, at.value)
-      }
-      setHover({ date: String(point.time), values })
-    })
-    const lines = series.current
-    return () => {
-      lines.clear()
-      chart.remove()
     }
-  }, [set.data, name, testStart, osStart, testShown])
+    return sampleRibbonPoints(pts, 64).map(({ item }) => item)
+  }, [set.data, properties, activeKey, testStart, testShown])
 
-  useEffect(() => {
-    for (const [key, line] of series.current) line.applyOptions({ visible: !hidden.includes(key) })
-  }, [hidden])
-
-  if (set.isPending) return <Skeleton className="h-80" label="Loading the chart from BRAIN" />
+  if (set.isPending) {
+    return (
+      <div className="flex h-64 items-center justify-center rounded-xl border border-hairline bg-surface-2/40">
+        <AILoader variant="bar" label="Loading chart from BRAIN" showElapsed />
+      </div>
+    )
+  }
   if (set.isError) return <ErrorNotice error={set.error} title="The chart did not load" />
-  if (!set.data.records?.length)
+  if (!set.data.records?.length || ribbonData.length === 0)
     return (
       <p className="py-10 text-center text-body text-ink-subtle">
         Chart not available, please clone this alpha and re-simulate.
       </p>
     )
-  const title = set.data.schema?.title ?? name
-  const look = looks(lines, name)
-  const reading = (p: (typeof lines)[number]) => {
-    const value = hover?.values.get(p.name)
-    return value === undefined ? null : (AXIS[p.type ?? 'amount'] ?? compact)(value)
-  }
-  const periods = lines.some((p) => p.name === name)
-    ? [
-        { label: testStart || osStart ? 'Train' : 'IS', color: PERIOD.train },
-        ...(testStart && testShown ? [{ label: 'Test', color: PERIOD.test }] : []),
-        ...(osStart ? [{ label: 'OS', color: PERIOD.os }] : []),
-      ]
-    : []
-  const main = lines.length === 1 ? lines[0] : undefined
+
+  const title = activeProp?.title ?? set.data.schema?.title ?? name
+  const formatter = AXIS[activeProp?.type ?? 'amount'] ?? compact
+
   return (
     <div className="flex flex-col gap-3">
       {set.data.problem && <Notice tone="warn">{set.data.problem}</Notice>}
-      <div ref={element} role="img" aria-label={`${title} of ${alphaId}`} className="h-80 w-full" />
-      <div className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1 text-body-compact">
-        {periods.length > 1 &&
-          periods.map((period) => (
-            <span key={period.label} className="flex items-center gap-1.5 text-ink-subtle">
-              <span
-                aria-hidden
-                className="w-4 border-t-2"
-                style={{ borderColor: `var(--${period.color})` }}
-              />
-              {period.label}
-            </span>
-          ))}
-        <span className="num min-w-24 text-ink-subtle">
-          {hover?.date ?? ''}
-          {main && reading(main) && <span className="ml-2 text-ink">{reading(main)}</span>}
-        </span>
-      </div>
       {lines.length > 1 && (
-        <ul className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1">
-          {lines.map((p) => {
-            const off = hidden.includes(p.name)
-            const side = look.get(p.name)
-            return (
-              <li key={p.name}>
-                <button
-                  type="button"
-                  aria-pressed={!off}
-                  onClick={() =>
-                    setHidden(off ? hidden.filter((h) => h !== p.name) : [...hidden, p.name])
-                  }
-                  className={cn(
-                    'flex items-center gap-1.5 text-body-compact transition-colors hover:text-ink',
-                    off ? 'text-ink-disabled' : 'text-ink-muted',
-                  )}
-                >
-                  <span
-                    aria-hidden
-                    className={cn('w-4 border-t', side?.dashed && 'border-dashed')}
-                    style={{ borderColor: `var(--${side?.color ?? PERIOD.train})` }}
-                  />
-                  {p.title ?? p.name}
-                  {!off && reading(p) && <span className="num text-ink">{reading(p)}</span>}
-                </button>
-              </li>
-            )
-          })}
-        </ul>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {lines.map((p) => (
+            <button
+              key={p.name}
+              type="button"
+              onClick={() => setSelectedSeries(p.name)}
+              className={`h-7 cursor-pointer rounded-full border px-3 text-caption font-medium transition-colors ${
+                p.name === activeKey
+                  ? 'border-primary bg-primary/15 text-ink'
+                  : 'border-hairline bg-surface-2 text-ink-subtle hover:text-ink'
+              }`}
+            >
+              {p.title ?? p.name}
+            </button>
+          ))}
+        </div>
       )}
+      <ActivityRibbon
+        flat
+        label={`${title} (${alphaId})`}
+        color="var(--spec-primary)"
+        height={210}
+        data={ribbonData}
+        formatValue={formatter}
+      />
     </div>
   )
 }
 
-const PAIR = ['color-status-warning', 'color-status-running']
-
 export function PairChart({ set, label }: { set: Recordset; label: string }) {
-  const element = useRef<HTMLDivElement>(null)
+  const [selectedIdx, setSelectedIdx] = useState(0)
   const properties = set.schema?.properties ?? []
-  const lines = properties.filter((p) => p.name !== 'date')
+  const lines = useMemo(() => properties.filter((p) => p.name !== 'date'), [properties])
+  const at = properties.findIndex((p) => p.name === 'date')
+  const activeProp = lines[selectedIdx] ?? lines[0]
 
-  useEffect(() => {
-    const node = element.current
-    const all = set.schema?.properties ?? []
-    const at = all.findIndex((p) => p.name === 'date')
-    if (!node || at < 0) return
-    const chart = baseChart(node)
-    chart.applyOptions({ localization: { priceFormatter: compact } })
-    all
-      .filter((p) => p.name !== 'date')
-      .forEach((p, i) => {
-        const column = all.indexOf(p)
-        chart
-          .addSeries(LineSeries, {
-            color: color(PAIR[i % PAIR.length] ?? 'color-ink'),
-            lineWidth: 1,
-            priceLineVisible: false,
-            lastValueVisible: false,
-          })
-          .setData(
-            byDay(set.records ?? [], at).map((r) => {
-              const value = r[column]
-              const time = String(r[at]) as Time
-              return isNum(value) ? { time, value } : { time }
-            }),
-          )
-      })
-    chart.timeScale().fitContent()
-    return () => chart.remove()
-  }, [set])
+  const ribbonData = useMemo(() => {
+    if (at < 0 || !activeProp) return []
+    const colIdx = properties.indexOf(activeProp)
+    if (colIdx < 0) return []
+    const pts: { label: string; value: number }[] = []
+    for (const r of byDay(set.records ?? [], at)) {
+      const value = r[colIdx]
+      if (isNum(value)) pts.push({ label: String(r[at]), value })
+    }
+    return sampleRibbonPoints(pts, 64).map(({ item }) => item)
+  }, [set.records, properties, at, activeProp])
+
+  if (!ribbonData.length) return null
 
   return (
-    <div className="flex flex-col gap-2">
-      <div ref={element} role="img" aria-label={label} className="h-64 w-full" />
-      <ul className="flex flex-wrap items-center justify-center gap-x-5 gap-y-1 text-body-compact text-ink-muted">
-        {lines.map((p, i) => (
-          <li key={p.name} className="flex items-center gap-1.5">
-            <span
-              aria-hidden
-              className="w-4 border-t"
-              style={{ borderColor: `var(--${PAIR[i % PAIR.length]})` }}
-            />
-            {p.title ?? p.name}
-          </li>
-        ))}
-      </ul>
+    <div className="flex flex-col gap-3">
+      {lines.length > 1 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {lines.map((p, i) => (
+            <button
+              key={p.name}
+              type="button"
+              onClick={() => setSelectedIdx(i)}
+              className={`h-7 cursor-pointer rounded-full border px-3 text-caption font-medium transition-colors ${
+                i === selectedIdx
+                  ? 'border-primary bg-primary/15 text-ink'
+                  : 'border-hairline bg-surface-2 text-ink-subtle hover:text-ink'
+              }`}
+            >
+              {p.title ?? p.name}
+            </button>
+          ))}
+        </div>
+      )}
+      <ActivityRibbon
+        flat
+        label={activeProp?.title ?? label}
+        color={selectedIdx === 0 ? 'var(--spec-primary)' : 'var(--spec-pnl-positive)'}
+        height={185}
+        data={ribbonData}
+        formatValue={compact}
+      />
     </div>
   )
 }

@@ -14,6 +14,7 @@ import {
   type SubmittableResponse,
 } from '@/screens/pool/api'
 import { Sparkline } from '@/screens/pool/pnl-chart'
+import AILoader from '@/ui/ai-loader'
 import {
   Badge,
   Button,
@@ -119,15 +120,21 @@ export function Submittable({ onOpen }: { onOpen: (alphaId: string) => void }) {
         </p>
       )}
 
+      {q.isFetching && !q.isPending && (
+        <AILoader variant="dots" label="Updating shortlist" showElapsed />
+      )}
       {q.isPending ? (
-        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-          {[0, 1, 2, 3].map((i) => (
-            <Skeleton
-              key={i}
-              className="h-56"
-              {...(i === 0 && { label: 'Loading Submittable Alphas' })}
-            />
-          ))}
+        <div className="flex flex-col gap-3">
+          <AILoader variant="grid" label="Evaluating submittable Alphas" showElapsed />
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+            {[0, 1, 2, 3].map((i) => (
+              <Skeleton
+                key={i}
+                className="h-56"
+                {...(i === 0 && { label: 'Loading Submittable Alphas' })}
+              />
+            ))}
+          </div>
         </div>
       ) : data && data.alphas.length === 0 ? (
         <Empty title={`No submittable Alphas in ${scopeLabel(scope)}`}>

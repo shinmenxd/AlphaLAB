@@ -20,6 +20,7 @@ import {
   pool,
 } from '@/screens/pool/api'
 import { MAX_SEEDS, MIN_SEEDS, useSeedPick } from '@/screens/research-labs/evolution/seed-pick'
+import AILoader from '@/ui/ai-loader'
 import {
   Button,
   Chips,
@@ -35,8 +36,8 @@ import {
 import { Pager, type Sort } from '@/ui/table'
 import type { alphasMarkdown } from './copy'
 import { alphaIds } from './detail'
-import { BringInTagged, TagAnalysis, TagFilter } from './tag-groups'
 import { FieldFilter } from './field-filter'
+import { BringInTagged, TagAnalysis, TagFilter } from './tag-groups'
 
 const BOUNDS: { key: AlphaMetricKey; label: string; div: number }[] = [
   { key: 'sharpe', label: 'Sharpe', div: 1 },
@@ -476,6 +477,14 @@ export function Stored({
               </Button>
             )}
           </div>
+        )}
+        {copying && <AILoader variant="dots" label="Preparing Alphas export" showElapsed />}
+        {(page.isPending || (page.isFetching && page.isPlaceholderData)) && (
+          <AILoader
+            variant="bar"
+            label={page.isPending ? 'Loading stored Alphas' : 'Filtering stored Alphas'}
+            showElapsed
+          />
         )}
         {page.isError && rows.length > 0 && (
           <ErrorNotice error={page.error} title="Could not read stored Alphas" />

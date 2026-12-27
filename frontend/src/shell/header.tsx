@@ -10,11 +10,12 @@ import { useCores, useLive } from '@/lib/live'
 import { coreBlocks } from '@/lib/matrix'
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
-import { Button, STATUS } from '@/ui/kit'
+import { STATUS } from '@/ui/kit'
 import { Tooltip } from '@/ui/overlay'
 import { inDesktop, onMac, WindowControls } from './desktop'
+import { NAV } from './nav'
 import { pausesOf } from './pause'
-import { AccountMenu } from './sidebar'
+import { AccountMenu, SidebarToggle } from './sidebar'
 import { ThemePicker } from './theme'
 
 function HistoryNav() {
@@ -29,63 +30,90 @@ function HistoryNav() {
     }),
   })
   const [maxIndex, setMaxIndex] = useState(0)
+  const [pulse, setPulse] = useState<'back' | 'forward' | null>(null)
   useEffect(() => {
     if (navState.index !== null && navState.index > maxIndex) {
       setMaxIndex(navState.index)
     }
   }, [navState.index, maxIndex])
+  useEffect(() => {
+    if (!pulse) return
+    const t = setTimeout(() => setPulse(null), 180)
+    return () => clearTimeout(t)
+  }, [pulse])
   const canBack = navState.index !== null ? navState.index > 0 : window.history.length > 1
   const canForward = navState.index !== null && navState.index < maxIndex
 
   return (
-    <div className="flex items-center gap-1" role="group" aria-label="Page navigation">
+    <div className="flex items-center gap-2" role="group" aria-label="Page navigation">
       <Tooltip content="Back">
-        <Button
-          size="icon-sm"
-          variant="ghost"
+        <button
+          type="button"
           aria-label="Go back"
           disabled={!canBack}
-          onClick={() => router.history.back()}
+          onClick={() => {
+            setPulse('back')
+            router.history.back()
+          }}
+          className={cn(
+            'inline-flex cursor-pointer items-center justify-center border-0 bg-transparent p-1 text-ink-muted shadow-none transition-all duration-150 ease-out hover:-translate-x-0.5 hover:text-ink active:scale-75 disabled:cursor-default disabled:opacity-30 disabled:hover:translate-x-0',
+            pulse === 'back' && '-translate-x-1.5 scale-90 text-ink',
+          )}
         >
           <ArrowLeftIcon className="size-4" />
-        </Button>
+        </button>
       </Tooltip>
       <Tooltip content="Forward">
-        <Button
-          size="icon-sm"
-          variant="ghost"
+        <button
+          type="button"
           aria-label="Go forward"
           disabled={!canForward}
-          onClick={() => router.history.forward()}
+          onClick={() => {
+            setPulse('forward')
+            router.history.forward()
+          }}
+          className={cn(
+            'inline-flex cursor-pointer items-center justify-center border-0 bg-transparent p-1 text-ink-muted shadow-none transition-all duration-150 ease-out hover:translate-x-0.5 hover:text-ink active:scale-75 disabled:cursor-default disabled:opacity-30 disabled:hover:translate-x-0',
+            pulse === 'forward' && 'translate-x-1.5 scale-90 text-ink',
+          )}
         >
           <ArrowRightIcon className="size-4" />
-        </Button>
+        </button>
       </Tooltip>
     </div>
   )
 }
 
 export function Header({ you }: { you: Today['you'] }) {
+  const pathname = useRouterState({ select: (s) => s.location.pathname })
+  const current = NAV.find((item) => pathname === item.to || pathname.startsWith(`${item.to}/`))
+
   return (
     <header
       data-tauri-drag-region={inDesktop ? 'deep' : undefined}
       className={cn(
-        'flex h-12 shrink-0 items-center justify-between gap-3 bg-transparent px-4',
-        inDesktop && (onMac ? 'pl-20' : 'pr-0'),
+        'flex h-12 shrink-0 items-center justify-between gap-3 border-b border-hairline bg-canvas/85 px-4 backdrop-blur-sm',
+        inDesktop && !onMac && 'pr-0',
       )}
     >
-      <div className="flex min-w-0 items-center gap-2">
-        <Link to="/dashboard" className="flex items-center gap-2 text-body font-semibold text-ink">
-          <img src="/mark.svg" alt="AlphaLAB" className="size-6 shrink-0 rounded-xs" />
-          <span>AlphaLAB</span>
-        </Link>
+      <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
+        <SidebarToggle />
+        <div className="hidden shrink-0 xl:flex">
+          <HeaderCores />
+        </div>
         <HistoryNav />
+        {current && (
+          <span className="hidden min-w-0 items-center gap-2 text-[13px] text-ink-subtle 2xl:inline-flex">
+            <span className="shrink-0 text-ink-tertiary">/</span>
+            <span className="truncate font-medium text-ink">{current.label}</span>
+          </span>
+        )}
       </div>
-      <div className="flex shrink-0 items-center gap-3">
-        <ThemePicker />
+      <div className="flex shrink-0 items-center gap-2">
         <Clocks />
         <PauseChip />
         <ConnectionNotice />
+        <ThemePicker />
         <AccountMenu you={you} />
         {inDesktop && !onMac && <WindowControls />}
       </div>
@@ -294,7 +322,7 @@ function Clocks() {
     <div className="flex items-center gap-2 text-body-compact text-ink-subtle">
       <Clock
         icon={<ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />}
-        label="BRAIN Session"
+        label="Session"
         hint="BRAIN Session Time To Live"
         wide
       >
@@ -309,7 +337,7 @@ function Clocks() {
       </Clock>
       <Clock
         icon={<ZapIcon className="size-3.5 text-primary" aria-hidden />}
-        label="Simulations Left Today"
+        label="left"
         hint="Simulations Left in Today's Quota"
         valueFirst
       >
@@ -320,7 +348,8 @@ function Clocks() {
       </Clock>
       <Clock
         icon={<ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />}
-        label="Simulation Quota Reset in"
+        label="Reset"
+        hint="Simulation Quota Reset in"
         wide
       >
         <span className="num text-ink">

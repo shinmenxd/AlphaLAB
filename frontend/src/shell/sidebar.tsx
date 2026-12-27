@@ -13,7 +13,7 @@ import {
   SettingsIcon,
   ShieldCheckIcon,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
@@ -21,9 +21,11 @@ import { auth, diagnostics } from '@/api/core'
 import { errorMessage } from '@/api/http'
 import { PLATFORM_URL } from '@/api/platform'
 import type { Today } from '@/api/types'
+import { cn } from '@/lib/cn'
 import { Button, Empty, Kbd } from '@/ui/kit'
 import { Confirm, Dialog, Menu, Tooltip } from '@/ui/overlay'
 import { MOD } from './desktop'
+import { AlphaLabLogo, AlphaLabMark } from './logo'
 import { NAV } from './nav'
 import { SETTINGS_SHORTCUT, useSettings } from './settings'
 import { UpdateBadge, useQuitApp, useUpdateStatus } from './update'
@@ -49,13 +51,19 @@ const useVisited = create<{
 let closing: ReturnType<typeof setTimeout> | undefined
 const PEEK_CLOSE_MS = 200
 
+export const SIDEBAR_COLLAPSED_WIDTH = 58
+export const SIDEBAR_MIN_WIDTH = 200
 export const SIDEBAR_WIDTH = 248
+export const SIDEBAR_MAX_WIDTH = 340
+const SIDEBAR_COLLAPSE_THRESHOLD = 132
+const SIDEBAR_EXPAND_THRESHOLD = 104
 
 export const useSidebarHidden = create<{
   hidden: boolean
   peek: boolean
   width: number
   setWidth: (width: number) => void
+  setHidden: (hidden: boolean) => void
   toggle: () => void
   openPeek: () => void
   closePeek: () => void
@@ -65,7 +73,14 @@ export const useSidebarHidden = create<{
       hidden: false,
       peek: false,
       width: SIDEBAR_WIDTH,
-      setWidth: (width) => set({ width }),
+      setWidth: (width) =>
+        set({
+          width: Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width))),
+        }),
+      setHidden: (hidden) => {
+        clearTimeout(closing)
+        set({ hidden, peek: false })
+      },
       toggle: () => {
         clearTimeout(closing)
         set((s) => ({ hidden: !s.hidden, peek: false }))
@@ -88,8 +103,6 @@ export const SIDEBAR_SHORTCUT = `${MOD}B`
 export function SidebarToggle() {
   const hidden = useSidebarHidden((s) => s.hidden)
   const toggle = useSidebarHidden((s) => s.toggle)
-  const openPeek = useSidebarHidden((s) => s.openPeek)
-  const closePeek = useSidebarHidden((s) => s.closePeek)
   const label = hidden ? 'Show sidebar' : 'Hide sidebar'
   return (
     <Tooltip
@@ -105,8 +118,6 @@ export function SidebarToggle() {
         aria-label={label}
         aria-expanded={!hidden}
         onClick={toggle}
-        onMouseEnter={openPeek}
-        onMouseLeave={closePeek}
       >
         <PanelLeftIcon />
       </Button>
@@ -115,14 +126,21 @@ export function SidebarToggle() {
 }
 
 export function Sidebar({
+  collapsed = false,
   onMouseEnter,
   onMouseLeave,
 }: {
   you?: Today['you']
   collapsed?: boolean
-  onMouseEnter?: () => void
-  onMouseLeave?: () => void
+  onMouseEnter?: (() => void) | undefined
+  onMouseLeave?: (() => void) | undefined
 }) {
+  const toggle = useSidebarHidden((s) => s.toggle)
+  const storedWidth = useSidebarHidden((s) => s.width)
+  const setWidth = useSidebarHidden((s) => s.setWidth)
+  const setHidden = useSidebarHidden((s) => s.setHidden)
+  const asideRef = useRef<HTMLElement>(null)
+  const [dragWidth, setDragWidth] = useState<number | null>(null)
   const area = useRouterState({
     select: (s) => s.location.pathname.split('/')[1] ?? '',
   })
@@ -132,56 +150,219 @@ export function Sidebar({
     if (ONBOARDING.includes(area)) visit(area)
   }, [area, visit])
 
+  const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    const startedCollapsed = collapsed
+    const asideLeft = asideRef.current?.getBoundingClientRect().left ?? 0
+    const clampDrag = (x: number) =>
+      Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_COLLAPSED_WIDTH, Math.round(x - asideLeft)))
+    let latest = clampDrag(event.clientX)
+    setDragWidth(latest)
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (moveEvent: PointerEvent) => {
+      latest = clampDrag(moveEvent.clientX)
+      setDragWidth(latest)
+    }
+
+    const finish = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', finish)
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+      setDragWidth(null)
+      if (startedCollapsed) {
+        if (latest >= SIDEBAR_EXPAND_THRESHOLD) {
+          setHidden(false)
+          if (latest >= SIDEBAR_MIN_WIDTH) setWidth(latest)
+        } else {
+          setHidden(true)
+        }
+      } else if (latest < SIDEBAR_COLLAPSE_THRESHOLD) {
+        setHidden(true)
+      } else {
+        setHidden(false)
+        setWidth(Math.max(SIDEBAR_MIN_WIDTH, latest))
+      }
+    }
+
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+  }
+
+  const effectiveCollapsed = dragWidth !== null ? dragWidth < 120 : collapsed
+  const effectiveWidth =
+    dragWidth !== null
+      ? dragWidth
+      : collapsed
+        ? SIDEBAR_COLLAPSED_WIDTH
+        : Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, storedWidth || SIDEBAR_WIDTH))
+
+  const groups: { name: string; items: (typeof NAV)[number][] }[] = []
+  for (const item of NAV) {
+    const groupName = item.group || 'Core'
+    const last = groups[groups.length - 1]
+    if (last && last.name === groupName) {
+      last.items.push(item)
+    } else {
+      groups.push({ name: groupName, items: [item] })
+    }
+  }
+
   return (
     <aside
-      className="group/dock relative z-40 flex h-full min-h-0 w-[72px] items-center justify-start px-2 py-3"
+      ref={asideRef}
+      aria-label="Primary navigation"
+      style={{ width: `${effectiveWidth}px` }}
+      className={cn(
+        'relative flex h-full shrink-0 flex-col border-r border-hairline bg-surface-1',
+        dragWidth !== null
+          ? 'select-none transition-none'
+          : 'transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+      )}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
-      <div className="flex max-h-[calc(100vh-5.5rem)] w-13 shrink-0 flex-col items-stretch gap-1.5 overflow-x-hidden overflow-y-auto rounded-[9999px] border border-hairline bg-surface-1/95 px-1.5 py-2.5 shadow-float backdrop-blur-xl transition-[width,border-radius] duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] group-hover/dock:w-52 group-hover/dock:rounded-[24px] [scrollbar-width:none]">
-        <nav aria-label="Main" className="flex flex-col gap-1">
-          {NAV.map((item) => {
-            const needsAttention =
-              ONBOARDING.includes(item.to.slice(1)) && !visited.includes(item.to.slice(1))
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                aria-label={item.label}
-                title={item.label}
-                className="relative flex h-10 shrink-0 items-center gap-3 rounded-pill px-3 text-ink-muted transition-all duration-200 hover:bg-surface-3 hover:text-ink data-[status=active]:bg-surface-4 data-[status=active]:text-ink"
-              >
-                <item.icon className="size-4 shrink-0" aria-hidden />
-                <span className="truncate text-body-compact font-medium opacity-0 transition-opacity duration-200 group-hover/dock:opacity-100">
-                  {item.label}
-                </span>
-                {needsAttention && (
-                  <span
-                    aria-hidden
-                    className="absolute top-2 left-7 size-1.5 rounded-pill bg-status-warning"
-                  />
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Drag to resize or collapse sidebar"
+        title="Drag right to open, drag left to close (double-click to toggle)"
+        onPointerDown={startDrag}
+        onDoubleClick={toggle}
+        className="group/drag absolute inset-y-0 -right-1.5 z-30 flex w-3 cursor-col-resize items-center justify-center touch-none select-none"
+      >
+        <span
+          aria-hidden
+          className={cn(
+            'h-full w-[2px] transition-colors',
+            dragWidth !== null ? 'bg-primary' : 'bg-transparent group-hover/drag:bg-primary/65',
+          )}
+        />
+      </div>
+      {effectiveCollapsed ? (
+        <div className="flex h-12 shrink-0 items-center justify-center border-b border-hairline">
+          <Tooltip content="Expand sidebar">
+            <button
+              type="button"
+              aria-label="Expand sidebar"
+              onClick={toggle}
+              className="flex size-9 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-surface-2"
+            >
+              <AlphaLabMark className="h-[19px] w-[25px] text-ink" />
+            </button>
+          </Tooltip>
+        </div>
+      ) : (
+        <div className="flex h-12 shrink-0 items-center overflow-hidden border-b border-hairline px-3.5">
+          <Link to="/dashboard" className="flex items-center transition-opacity hover:opacity-90">
+            <AlphaLabLogo />
+          </Link>
+        </div>
+      )}
+
+      <nav
+        aria-label="Main"
+        className={cn(
+          'flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden [scrollbar-width:thin]',
+          effectiveCollapsed ? 'items-center gap-1 px-1.5 py-2.5' : 'gap-3 px-2.5 py-2.5',
+        )}
+      >
+        {groups.map((group, groupIndex) => (
+          <div
+            key={group.name}
+            className={cn('flex flex-col', effectiveCollapsed ? 'items-center gap-1' : 'gap-0.5')}
+          >
+            {effectiveCollapsed
+              ? groupIndex > 0 && <div className="my-1 h-px w-6 bg-hairline" aria-hidden />
+              : group.name !== 'Core' && (
+                  <span className="truncate px-2.5 pb-0.5 text-[11px] font-medium tracking-wider text-ink-tertiary uppercase">
+                    {group.name}
+                  </span>
                 )}
-              </Link>
-            )
-          })}
-        </nav>
+            {group.items.map((item) => {
+              const needsAttention =
+                ONBOARDING.includes(item.to.slice(1)) && !visited.includes(item.to.slice(1))
+              const link = effectiveCollapsed ? (
+                <Tooltip key={item.to} content={item.label}>
+                  <Link
+                    to={item.to}
+                    aria-label={item.label}
+                    className="group relative flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
+                  >
+                    <item.icon
+                      className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
+                      aria-hidden
+                    />
+                    {needsAttention && (
+                      <span
+                        aria-hidden
+                        className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-status-warning"
+                      />
+                    )}
+                  </Link>
+                </Tooltip>
+              ) : (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className="group flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <item.icon
+                      className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
+                      aria-hidden
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {needsAttention && (
+                    <span
+                      aria-hidden
+                      className="size-1.5 shrink-0 rounded-full bg-status-warning"
+                    />
+                  )}
+                </Link>
+              )
+              return link
+            })}
+          </div>
+        ))}
+      </nav>
 
-        <div className="mx-auto my-0.5 h-px w-6 bg-hairline transition-all duration-200 group-hover/dock:w-full" />
-
-        <a
-          href={FEEDBACK_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label="Give Feedback"
-          title="Give Feedback"
-          className="flex h-10 shrink-0 items-center gap-3 rounded-pill px-3 text-ink-muted transition-all duration-200 hover:bg-surface-3 hover:text-ink"
-        >
-          <MessageSquareTextIcon className="size-4 shrink-0" aria-hidden />
-          <span className="truncate text-body-compact font-medium opacity-0 transition-opacity duration-200 group-hover/dock:opacity-100">
-            Give Feedback
-          </span>
-        </a>
-        <UpdateBadge collapsed />
+      <div
+        className={cn(
+          'flex shrink-0 flex-col gap-1.5 border-t border-hairline',
+          effectiveCollapsed ? 'items-center p-2' : 'p-2.5',
+        )}
+      >
+        <UpdateBadge collapsed={effectiveCollapsed} />
+        {effectiveCollapsed ? (
+          <Tooltip content="Give Feedback">
+            <a
+              href={FEEDBACK_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Give Feedback"
+              className="flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
+            >
+              <MessageSquareTextIcon className="size-4 shrink-0 text-ink-subtle" aria-hidden />
+            </a>
+          </Tooltip>
+        ) : (
+          <a
+            href={FEEDBACK_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
+          >
+            <MessageSquareTextIcon className="size-4 shrink-0 text-ink-subtle" aria-hidden />
+            <span className="truncate">Give Feedback</span>
+          </a>
+        )}
       </div>
     </aside>
   )
@@ -218,7 +399,7 @@ export function AccountMenu({ you }: { you: Today['you'] }) {
           <button
             type="button"
             aria-label={`Account: ${name}`}
-            className="flex h-8 items-center gap-2 rounded-pill border border-hairline bg-surface-2 pr-2.5 pl-1 text-left transition-colors hover:border-hairline-strong hover:bg-surface-3 data-[popup-open]:bg-surface-4"
+            className="flex h-8 cursor-pointer items-center gap-2 rounded-pill border border-hairline bg-surface-2 pr-2.5 pl-1 text-left transition-colors hover:border-hairline-strong hover:bg-surface-3 data-[popup-open]:bg-surface-4"
           >
             <span className="num flex size-6 shrink-0 items-center justify-center rounded-pill bg-primary text-[11px] font-semibold text-on-primary">
               {initials}

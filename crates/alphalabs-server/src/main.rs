@@ -47,6 +47,7 @@ struct AppState {
     brain: BrainClient,
     sync: SyncEngine,
     goal: RwLock<ResearchGoal>,
+    saved_goal: RwLock<Option<SavedResearchGoal>>,
     alphas: RwLock<Vec<AlphaRecord>>,
     competitions: Vec<CompetitionInfo>,
     http: reqwest::Client,
@@ -127,6 +128,133 @@ fn save_chat_history(history: &[Value]) {
             tracing::warn!(error = %e, path = %path.display(), "failed to save chat history");
         }
     });
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedResearchGoal {
+    mode: String,
+    scope: String,
+    target_alphas: u32,
+    target_sharpe: f64,
+    #[serde(default)]
+    target_pyramids: Option<u32>,
+    #[serde(default)]
+    note: String,
+    #[serde(default = "default_true")]
+    saved: bool,
+    #[serde(default)]
+    updated_at: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn saved_goal_file_path() -> PathBuf {
+    json_store_path("research_goal.json")
+}
+
+fn load_saved_goal() -> Option<SavedResearchGoal> {
+    let raw = std::fs::read_to_string(saved_goal_file_path()).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn save_research_goal(goal: &SavedResearchGoal) {
+    let path = saved_goal_file_path();
+    let Ok(json_str) = serde_json::to_string_pretty(goal) else {
+        return;
+    };
+    tokio::spawn(async move {
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+        if let Err(e) = tokio::fs::write(&path, json_str).await {
+            tracing::warn!(error = %e, path = %path.display(), "failed to save research goal");
+        }
+    });
+}
+
+fn quarter_bounds(year: i64, q: u32) -> (String, String, String) {
+    let (sm, em, ed) = match q {
+        1 => (1, 3, 31),
+        2 => (4, 6, 30),
+        3 => (7, 9, 30),
+        _ => (10, 12, 31),
+    };
+    (
+        format!("{year}-Q{q}"),
+        format!("{year:04}-{sm:02}-01"),
+        format!("{year:04}-{em:02}-{ed:02}"),
+    )
+}
+
+fn parse_quarter_bounds(name: &str) -> Option<(String, String, String)> {
+    let (yr_s, q_s) = name.trim().split_once("-Q")?;
+    let yr: i64 = yr_s.parse().ok()?;
+    let q: u32 = q_s.parse().ok()?;
+    if !(1..=4).contains(&q) {
+        return None;
+    }
+    Some(quarter_bounds(yr, q))
+}
+
+fn recent_quarters(count: usize) -> Vec<(String, String, String)> {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let (mut yr, mo, _) = civil_from_days(unix_secs.div_euclid(86400));
+    let mut q = ((mo - 1) / 3) + 1;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(quarter_bounds(yr, q));
+        if q == 1 {
+            yr -= 1;
+            q = 4;
+        } else {
+            q -= 1;
+        }
+    }
+    out
+}
+
+fn normalize_pyramid_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn extract_alpha_pyramids(alpha: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(arr) = alpha["checks"].as_array() {
+        for c in arr {
+            if c["name"].as_str() == Some("MATCHES_PYRAMID")
+                && let Some(pyrs) = c["pyramids"].as_array()
+            {
+                for p in pyrs {
+                    if let Some(name) = p["name"].as_str()
+                        && !out.iter().any(|x| x == name)
+                    {
+                        out.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(arr) = alpha["pyramids"].as_array()
+    {
+        for p in arr {
+            if let Some(name) = p["name"].as_str().or_else(|| p.as_str())
+                && !out.iter().any(|x| x == name)
+            {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,6 +412,17 @@ async fn main() -> anyhow::Result<()> {
     let cached_datasets = sync.load_cached_datasets().await;
     let cached_fields = sync.load_cached_fields().await;
     let cached_operators = sync.load_cached_operators().await;
+    let cached_markets = sync
+        .cache_get_json("catalog_markets")
+        .await
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let cached_fields_total = sync
+        .cache_get_json("catalog_fields_total")
+        .await
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .unwrap_or(cached_fields.len());
     if !cached_alphas.is_empty() || !cached_fields.is_empty() {
         tracing::info!(
             alphas = cached_alphas.len(),
@@ -337,11 +476,16 @@ async fn main() -> anyhow::Result<()> {
         sync,
         goal: RwLock::new(ResearchGoal {
             mode: GoalMode::Quarter,
-            scope: "Q4".into(),
+            scope: recent_quarters(1)
+                .into_iter()
+                .next()
+                .map(|(n, _, _)| n)
+                .unwrap_or_else(|| "2026-Q4".into()),
             target_alphas: 30,
             target_sharpe: 2.0,
-            submitted: 12,
+            submitted: 0,
         }),
+        saved_goal: RwLock::new(load_saved_goal()),
         alphas: RwLock::new(sample_alphas),
         http,
         signed_in: RwLock::new(false),
@@ -357,8 +501,8 @@ async fn main() -> anyhow::Result<()> {
         brain_datasets: RwLock::new(cached_datasets),
         brain_fields: RwLock::new(cached_fields.clone()),
         brain_operators: RwLock::new(cached_operators),
-        brain_markets: RwLock::new(vec![]),
-        brain_fields_total: RwLock::new(cached_fields.len()),
+        brain_markets: RwLock::new(cached_markets.clone()),
+        brain_fields_total: RwLock::new(cached_fields_total),
         sync_progress: RwLock::new(None),
         sims_used_today: RwLock::new(0),
         sims_limit: RwLock::new(initial_limit),
@@ -409,12 +553,21 @@ async fn main() -> anyhow::Result<()> {
             })
             .unwrap_or_else(|| saved.permissions.clone());
         let is_tutorial_only = perms.len() == 1 && perms[0] == "TUTORIAL";
+        let bio_req = perms.iter().any(|p| p == "BIOMETRICS_REQUIRED");
+        state.brain.set_biometrics_required(bio_req).await;
         *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
         *state.signed_in.write().await = true;
         *state.permissions.write().await = perms;
         let st = state.clone();
+        let needs_full_catalog = cached_markets.is_empty()
+            || st.brain_datasets.read().await.is_empty()
+            || st.brain_alphas.read().await.is_empty();
         tokio::spawn(async move {
-            fetch_brain_account_data(&st).await;
+            if needs_full_catalog {
+                fetch_brain_account_data(&st).await;
+            } else {
+                refresh_account_snapshot(&st).await;
+            }
         });
     }
 
@@ -630,6 +783,10 @@ async fn api_active_sims() -> Json<Value> {
 }
 
 async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (label, start, end) = recent_quarters(1)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| quarter_bounds(2026, 4));
     let submitted = {
         let real = state.brain_alphas.read().await;
         real.iter()
@@ -637,17 +794,31 @@ async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
                 a["status"].as_str() == Some("ACTIVE")
                     && a["dateSubmitted"]
                         .as_str()
-                        .is_some_and(|d| d >= "2026-10-01")
+                        .and_then(|d| d.get(..10))
+                        .is_some_and(|d| d >= start.as_str() && d <= end.as_str())
             })
             .count()
     };
     let mut pyramids_formulated = 0usize;
     let mut pyramids_started = 0usize;
-    if *state.signed_in.read().await
-        && let Ok(v) = state
+    let uid = state.user_id.read().await.clone().unwrap_or_else(|| "self".into());
+    let cache_key = format!("pyramid_alphas:{uid}");
+    let pyramid_val = if *state.signed_in.read().await {
+        match state
             .brain
             .get_json::<Value>("/users/self/activities/pyramid-alphas")
             .await
+        {
+            Ok(v) if v["pyramids"].as_array().is_some_and(|a| !a.is_empty()) => {
+                state.sync.cache_set_json(&cache_key, &v).await;
+                Some(v)
+            }
+            _ => state.sync.cache_get_json(&cache_key).await,
+        }
+    } else {
+        None
+    };
+    if let Some(v) = pyramid_val
         && let Some(arr) = v["pyramids"].as_array()
     {
         for p in arr {
@@ -661,9 +832,9 @@ async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
         }
     }
     Json(json!({
-        "label": "2026-Q4",
-        "start": "2026-10-01",
-        "end": "2026-12-31",
+        "label": label,
+        "start": start,
+        "end": end,
         "submitted": submitted,
         "pyramidsFormulated": pyramids_formulated,
         "pyramidsStarted": pyramids_started,
@@ -1593,6 +1764,8 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
                 }
             }
         }
+        let uid = state.user_id.read().await.clone().unwrap_or_else(|| "self".into());
+        let comp_cache_key = format!("competitions:{uid}");
         if !all_comps.is_empty() {
             let enriched: Vec<Value> = all_comps
                 .into_iter()
@@ -1608,22 +1781,156 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
                     c
                 })
                 .collect();
+            state
+                .sync
+                .cache_set_json(&comp_cache_key, &json!(enriched))
+                .await;
             return Json(json!({ "competitions": enriched }));
+        }
+        if let Some(cached) = state.sync.cache_get_json(&comp_cache_key).await
+            && cached.as_array().is_some_and(|a| !a.is_empty())
+        {
+            return Json(json!({ "competitions": cached }));
         }
     }
     Json(json!({ "competitions": state.competitions }))
 }
 
-async fn get_goal(State(state): State<Arc<AppState>>) -> Json<ResearchGoal> {
-    Json(state.goal.read().await.clone())
+async fn compute_goal_submitted(state: &Arc<AppState>, mode: &str, scope: &str) -> usize {
+    let real = state.brain_alphas.read().await;
+    if mode.eq_ignore_ascii_case("quarter") {
+        let bounds = parse_quarter_bounds(scope).or_else(|| recent_quarters(1).into_iter().next());
+        if let Some((_, start, end)) = bounds {
+            return real
+                .iter()
+                .filter(|a| {
+                    a["status"].as_str() == Some("ACTIVE")
+                        && a["dateSubmitted"]
+                            .as_str()
+                            .and_then(|d| d.get(..10))
+                            .is_some_and(|d| d >= start.as_str() && d <= end.as_str())
+                })
+                .count();
+        }
+    }
+    real.iter()
+        .filter(|a| a["status"].as_str() == Some("ACTIVE"))
+        .count()
+}
+
+async fn get_goal(State(state): State<Arc<AppState>>) -> Json<Value> {
+    if let Some(saved) = state.saved_goal.read().await.clone() {
+        let submitted = compute_goal_submitted(&state, &saved.mode, &saved.scope).await;
+        return Json(json!({
+            "saved": saved.saved,
+            "mode": saved.mode,
+            "scope": saved.scope,
+            "targetAlphas": saved.target_alphas,
+            "targetSharpe": saved.target_sharpe,
+            "targetPyramids": saved.target_pyramids,
+            "note": saved.note,
+            "updatedAt": saved.updated_at,
+            "submitted": submitted
+        }));
+    }
+    let fallback = state.goal.read().await.clone();
+    let mode_str = match fallback.mode {
+        GoalMode::Quarter => "quarter",
+        GoalMode::Competition => "competition",
+    };
+    let submitted = compute_goal_submitted(&state, mode_str, &fallback.scope).await;
+    Json(json!({
+        "saved": false,
+        "mode": mode_str,
+        "scope": fallback.scope,
+        "targetAlphas": fallback.target_alphas,
+        "targetSharpe": fallback.target_sharpe,
+        "targetPyramids": null,
+        "note": "",
+        "updatedAt": null,
+        "submitted": submitted
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveGoalRequest {
+    mode: String,
+    scope: String,
+    #[serde(alias = "target_alphas")]
+    target_alphas: u32,
+    #[serde(alias = "target_sharpe")]
+    target_sharpe: f64,
+    #[serde(default, alias = "target_pyramids")]
+    target_pyramids: Option<u32>,
+    #[serde(default)]
+    note: String,
 }
 
 async fn set_goal(
     State(state): State<Arc<AppState>>,
-    Json(next): Json<ResearchGoal>,
-) -> (StatusCode, Json<ResearchGoal>) {
-    *state.goal.write().await = next.clone();
-    (StatusCode::OK, Json(next))
+    Json(req): Json<SaveGoalRequest>,
+) -> (StatusCode, Json<Value>) {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let (yr, mo, dy) = civil_from_days(unix_secs.div_euclid(86400));
+    let rem = unix_secs.rem_euclid(86400);
+    let hr = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let updated_at = format!("{yr:04}-{mo:02}-{dy:02}T{hr:02}:{min:02}:{sec:02}Z");
+
+    let mode = if req.mode.eq_ignore_ascii_case("competition") {
+        "competition".to_string()
+    } else {
+        "quarter".to_string()
+    };
+    let saved = SavedResearchGoal {
+        mode: mode.clone(),
+        scope: req.scope.trim().to_string(),
+        target_alphas: req.target_alphas.max(1),
+        target_sharpe: if req.target_sharpe.is_finite() {
+            req.target_sharpe
+        } else {
+            2.0
+        },
+        target_pyramids: req.target_pyramids.filter(|p| *p > 0),
+        note: req.note.trim().to_string(),
+        saved: true,
+        updated_at: updated_at.clone(),
+    };
+    save_research_goal(&saved);
+    *state.saved_goal.write().await = Some(saved.clone());
+
+    let submitted = compute_goal_submitted(&state, &saved.mode, &saved.scope).await;
+    *state.goal.write().await = ResearchGoal {
+        mode: if saved.mode == "competition" {
+            GoalMode::Competition
+        } else {
+            GoalMode::Quarter
+        },
+        scope: saved.scope.clone(),
+        target_alphas: saved.target_alphas,
+        target_sharpe: saved.target_sharpe,
+        submitted: submitted as u32,
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "saved": true,
+            "mode": saved.mode,
+            "scope": saved.scope,
+            "targetAlphas": saved.target_alphas,
+            "targetSharpe": saved.target_sharpe,
+            "targetPyramids": saved.target_pyramids,
+            "note": saved.note,
+            "updatedAt": saved.updated_at,
+            "submitted": submitted
+        })),
+    )
 }
 
 async fn list_alphas(State(state): State<Arc<AppState>>) -> Json<Vec<AlphaRecord>> {
@@ -2267,19 +2574,39 @@ async fn api_vault_alphas_query(
 
 async fn api_alphas_summary(State(state): State<Arc<AppState>>) -> Json<Value> {
     let real = state.brain_alphas.read().await;
-    let total = real.len();
-    let submitted = real
+    let local_total = real.len();
+    let local_submitted = real
         .iter()
         .filter(|a| a["status"].as_str() == Some("ACTIVE"))
         .count();
-    let unsubmitted = total.saturating_sub(submitted);
+    let local_unsubmitted = local_total.saturating_sub(local_submitted);
     let submittable = real
         .iter()
         .filter(|a| a["submittable"].as_bool() == Some(true))
         .count();
+    drop(real);
+
+    let uid = state.user_id.read().await.clone().unwrap_or_else(|| "self".into());
+    let cached = state
+        .sync
+        .cache_get_json(&format!("alphas_counts:{uid}"))
+        .await;
+    let submitted = cached
+        .as_ref()
+        .and_then(|v| v["submitted"].as_u64())
+        .map(|n| (n as usize).max(local_submitted))
+        .unwrap_or(local_submitted);
+    let unsubmitted = cached
+        .as_ref()
+        .and_then(|v| v["unsubmitted"].as_u64())
+        .map(|n| (n as usize).max(local_unsubmitted))
+        .unwrap_or(local_unsubmitted);
+
     Json(json!({
-        "total": total,
+        "total": submitted + unsubmitted,
         "submitted": submitted,
+        "active": submitted,
+        "decommissioned": 0,
         "unsubmitted": unsubmitted,
         "submittable": submittable
     }))
@@ -2461,15 +2788,22 @@ async fn api_vault_alpha_pnl(
     Path(alpha_id): Path<String>,
 ) -> Json<Value> {
     if *state.signed_in.read().await && !alpha_id.starts_with("AL-") {
-        let url = format!("https://api.worldquantbrain.com/alphas/{alpha_id}/recordsets/pnl");
-        if let Ok(resp) = state
-            .http
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(8))
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(v) = resp.json::<Value>().await
+        let pnl_key = format!("pnl:{alpha_id}");
+        let pnl_json = if let Some(cached) = state.sync.cache_get_json(&pnl_key).await {
+            Some(cached)
+        } else {
+            let path = format!("/alphas/{alpha_id}/recordsets/pnl");
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(v) => {
+                    if v.get("records").and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty()) {
+                        state.sync.cache_set_json(&pnl_key, &v).await;
+                    }
+                    Some(v)
+                }
+                Err(_) => None,
+            }
+        };
+        if let Some(v) = pnl_json
             && let Some(records) = v.get("records").and_then(|r| r.as_array())
         {
             let mut dates = Vec::with_capacity(records.len());
@@ -2799,37 +3133,158 @@ async fn api_portfolio_compute(
         ((sum / count as f64) * 10000.0).round() / 10000.0
     };
 
-    let mut combined_map: std::collections::BTreeMap<String, f64> =
-        std::collections::BTreeMap::new();
+    // Collect each alpha's sorted (date, cumulative_pnl) series, then forward-fill across the union
+    // of all dates so market-holiday differences never create artificial downward PnL spikes.
+    let mut alpha_series: Vec<Vec<(String, f64)>> = Vec::new();
+    let mut all_dates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if *state.signed_in.read().await && !ids.is_empty() {
-        let mut set = tokio::task::JoinSet::new();
-        for id in ids.iter().take(10).cloned() {
-            let brain = state.brain.clone();
-            set.spawn(async move {
-                let path = format!("/alphas/{id}/recordsets/pnl");
-                brain.get_json::<Value>(&path).await.ok()
-            });
-        }
-        while let Some(res) = set.join_next().await {
-            if let Ok(Some(v)) = res
+        let mut uncached: Vec<String> = Vec::new();
+        for id in ids.iter().take(40) {
+            let pnl_key = format!("pnl:{id}");
+            if let Some(v) = state.sync.cache_get_json(&pnl_key).await
                 && let Some(records) = v["records"].as_array()
             {
-                for row in records {
-                    if let (Some(d), Some(p)) = (row[0].as_str(), row[1].as_f64()) {
-                        *combined_map.entry(d.to_string()).or_insert(0.0) += p;
+                let mut pts: Vec<(String, f64)> = records
+                    .iter()
+                    .filter_map(|row| Some((row[0].as_str()?.to_string(), row[1].as_f64()?)))
+                    .collect();
+                pts.sort_by(|a, b| a.0.cmp(&b.0));
+                if !pts.is_empty() {
+                    for (d, _) in &pts {
+                        all_dates.insert(d.clone());
+                    }
+                    alpha_series.push(pts);
+                }
+            } else {
+                uncached.push(id.clone());
+            }
+        }
+
+        if !uncached.is_empty() && state.brain.cooldown_remaining_secs().await.is_none() {
+            for id in uncached.into_iter().take(12) {
+                if state.brain.cooldown_remaining_secs().await.is_some() {
+                    break;
+                }
+                let path = format!("/alphas/{id}/recordsets/pnl");
+                if let Ok(v) = state.brain.get_json::<Value>(&path).await
+                    && let Some(records) = v["records"].as_array()
+                {
+                    let mut pts: Vec<(String, f64)> = records
+                        .iter()
+                        .filter_map(|row| Some((row[0].as_str()?.to_string(), row[1].as_f64()?)))
+                        .collect();
+                    pts.sort_by(|a, b| a.0.cmp(&b.0));
+                    if !pts.is_empty() {
+                        state.sync.cache_set_json(&format!("pnl:{id}"), &v).await;
+                        for (d, _) in &pts {
+                            all_dates.insert(d.clone());
+                        }
+                        alpha_series.push(pts);
                     }
                 }
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             }
         }
     }
 
-    let dates: Vec<String> = combined_map.keys().cloned().collect();
-    let curve: Vec<f64> = combined_map.values().copied().collect();
-    let cost_scale = (1.0 - (cost_bps / 10_000.0) * avg("turnover")).clamp(0.5, 1.0);
+    let dates: Vec<String> = all_dates.into_iter().collect();
+    let mut cursors: Vec<usize> = vec![0; alpha_series.len()];
+    let mut last_vals: Vec<f64> = vec![0.0; alpha_series.len()];
+    let mut curve: Vec<f64> = Vec::with_capacity(dates.len());
+    for d in &dates {
+        let mut day_sum = 0.0;
+        for (i, series) in alpha_series.iter().enumerate() {
+            while cursors[i] < series.len() && series[cursors[i]].0.as_str() <= d.as_str() {
+                last_vals[i] = series[cursors[i]].1;
+                cursors[i] += 1;
+            }
+            day_sum += last_vals[i];
+        }
+        curve.push(day_sum);
+    }
+
+    let avg_turnover = avg("turnover");
+    // Daily turnover * ~252 trading days * cost_bps / 10_000 gives approximate annual cost drag.
+    let annual_cost_drag = (cost_bps / 10_000.0) * avg_turnover * 252.0;
+    let cost_scale = if avg("returns").abs() > 1e-6 {
+        ((avg("returns") - annual_cost_drag) / avg("returns")).clamp(0.35, 1.0)
+    } else {
+        (1.0 - annual_cost_drag).clamp(0.35, 1.0)
+    };
     let after_cost_curve: Vec<f64> = curve.iter().map(|v| v * cost_scale).collect();
     let days = dates.len();
     let total_pnl = curve.last().copied().unwrap_or(0.0);
     let total_after_cost_pnl = after_cost_curve.last().copied().unwrap_or(0.0);
+
+    // Group combined daily PnL deltas by calendar year to populate the Yearly breakdown table.
+    let mut yearly: Vec<Value> = Vec::new();
+    if !dates.is_empty() {
+        let mut by_year: std::collections::BTreeMap<String, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, d) in dates.iter().enumerate() {
+            if let Some(y) = d.get(..4) {
+                by_year.entry(y.to_string()).or_default().push(idx);
+            }
+        }
+        let book_size = 20_000_000.0;
+        let round4 = |x: f64| (x * 10_000.0).round() / 10_000.0;
+        for (year_str, idxs) in by_year {
+            let Ok(year_num) = year_str.parse::<i64>() else {
+                continue;
+            };
+            let Some(&first_i) = idxs.first() else {
+                continue;
+            };
+            let Some(&last_i) = idxs.last() else {
+                continue;
+            };
+            let prev_cum = if first_i > 0 { curve[first_i - 1] } else { 0.0 };
+            let year_pnl = curve[last_i] - prev_cum;
+            let mut daily_rets: Vec<f64> = Vec::with_capacity(idxs.len());
+            let mut peak = 0.0_f64;
+            let mut max_dd = 0.0_f64;
+            for &i in &idxs {
+                let p = if i > 0 { curve[i - 1] } else { 0.0 };
+                daily_rets.push((curve[i] - p) / (book_size * 0.5));
+                let rel = curve[i] - prev_cum;
+                peak = peak.max(rel);
+                let dd = (peak - rel) / (book_size * 0.5);
+                if dd > max_dd {
+                    max_dd = dd;
+                }
+            }
+            let n = daily_rets.len().max(1) as f64;
+            let mean = daily_rets.iter().sum::<f64>() / n;
+            let var = daily_rets
+                .iter()
+                .map(|r| (r - mean).powi(2))
+                .sum::<f64>()
+                / n;
+            let std = var.sqrt();
+            let yr_sharpe = if std > 1e-9 {
+                (mean / std) * (252.0_f64).sqrt()
+            } else {
+                avg("sharpe")
+            };
+            let yr_ret = year_pnl / (book_size * 0.5);
+            yearly.push(json!({
+                "year": year_num,
+                "days": idxs.len(),
+                "sharpe": round4(yr_sharpe),
+                "fitness": round4(avg("fitness")),
+                "turnover": round4(avg_turnover),
+                "returns": round4(yr_ret),
+                "drawdown": round4(max_dd),
+                "margin": round4(avg("margin")),
+                "pnl": year_pnl.round()
+            }));
+        }
+    }
+
+    let in_sample_period = match (dates.first(), dates.last()) {
+        (Some(start), Some(end)) => json!({ "start": start, "end": end }),
+        _ => Value::Null,
+    };
 
     let in_sample_stats = json!({
         "days": days,
@@ -2873,11 +3328,11 @@ async fn api_portfolio_compute(
         "highest": null,
         "lowest": null,
         "topPairs": [],
-        "periods": { "inSample": "5Y", "train": "", "test": "" },
+        "periods": { "inSample": in_sample_period, "train": null, "test": null },
         "stats": { "inSample": in_sample_stats, "train": empty_stats.clone(), "test": empty_stats.clone() },
         "afterCost": { "inSample": net_stats, "train": empty_stats.clone(), "test": empty_stats },
         "testStart": null,
-        "yearly": [],
+        "yearly": yearly,
         "problem": null
     }))
 }
@@ -3321,75 +3776,143 @@ fn extract_offered_markets(opts: &Value) -> Vec<(String, i64, String)> {
     markets
 }
 
+async fn refresh_account_snapshot(state: &Arc<AppState>) {
+    let uid = state.user_id.read().await.clone().unwrap_or_else(|| "self".into());
+    if let (Ok(unsub), Ok(sub)) = tokio::join!(
+        state
+            .brain
+            .get_json::<Value>("/users/self/alphas?status=UNSUBMITTED&limit=1&offset=0"),
+        state
+            .brain
+            .get_json::<Value>("/users/self/alphas?status=ACTIVE&limit=1&offset=0"),
+    ) {
+        let u_cnt = unsub["count"].as_u64().unwrap_or(0);
+        let s_cnt = sub["count"].as_u64().unwrap_or(0);
+        if u_cnt > 0 || s_cnt > 0 {
+            state
+                .sync
+                .cache_set_json(
+                    &format!("alphas_counts:{uid}"),
+                    &json!({ "unsubmitted": u_cnt, "submitted": s_cnt }),
+                )
+                .await;
+        }
+    }
+    if let Ok(v) = state
+        .brain
+        .get_json::<Value>("/users/self/activities/simulations")
+        .await
+    {
+        state
+            .sync
+            .cache_set_json(&format!("sim_activity:{uid}"), &v)
+            .await;
+        let (today_str, _) = eastern_date_and_reset_secs();
+        let mut used_today = 0;
+        if let Some(arr) = v["records"]["records"].as_array() {
+            for row in arr {
+                if row[0].as_str() == Some(today_str.as_str()) {
+                    used_today = row[1].as_i64().unwrap_or(0);
+                }
+            }
+        }
+        *state.sims_used_today.write().await = used_today;
+    }
+    if let Ok(v) = state
+        .brain
+        .get_json::<Value>("/users/self/activities/pyramid-alphas")
+        .await
+        && v["pyramids"].as_array().is_some_and(|a| !a.is_empty())
+    {
+        state
+            .sync
+            .cache_set_json(&format!("pyramid_alphas:{uid}"), &v)
+            .await;
+    }
+    if state.brain_operators.read().await.is_empty()
+        && let Ok(v) = state.brain.get_json::<Value>("/operators").await
+    {
+        let ops_vec = if let Some(arr) = v.as_array() {
+            arr.clone()
+        } else if let Some(arr) = v["results"].as_array() {
+            arr.clone()
+        } else {
+            vec![]
+        };
+        if !ops_vec.is_empty() {
+            let _ = state.sync.persist_operators(&ops_vec).await;
+            *state.brain_operators.write().await = ops_vec;
+        }
+    }
+}
+
 async fn fetch_brain_account_data(state: &Arc<AppState>) {
+    let uid = state.user_id.read().await.clone().unwrap_or_else(|| "self".into());
+    if let (Ok(unsub), Ok(sub)) = tokio::join!(
+        state
+            .brain
+            .get_json::<Value>("/users/self/alphas?status=UNSUBMITTED&limit=1&offset=0"),
+        state
+            .brain
+            .get_json::<Value>("/users/self/alphas?status=ACTIVE&limit=1&offset=0"),
+    ) {
+        let u_cnt = unsub["count"].as_u64().unwrap_or(0);
+        let s_cnt = sub["count"].as_u64().unwrap_or(0);
+        if u_cnt > 0 || s_cnt > 0 {
+            state
+                .sync
+                .cache_set_json(
+                    &format!("alphas_counts:{uid}"),
+                    &json!({ "unsubmitted": u_cnt, "submitted": s_cnt }),
+                )
+                .await;
+        }
+    }
+
     let mut all_alphas = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     let mut sync_error: Option<String> = None;
-    for page in 0..100 {
-        let offset = page * 100;
-        let path = format!("/users/self/alphas?limit=100&offset={offset}");
-        match state.brain.get_json::<Value>(&path).await {
-            Ok(v) => {
-                if let Some(arr) = v["results"].as_array() {
-                    if arr.is_empty() {
+
+    // Fetch all submitted alphas (ACTIVE) first, then up to 1,000 recent UNSUBMITTED alphas
+    // without exceeding BRAIN's 1,000-offset window.
+    for query in [
+        "status=ACTIVE",
+        "status=ACTIVE&type=SUPER",
+        "status=UNSUBMITTED",
+    ] {
+        for page in 0..10 {
+            let offset = page * 100;
+            let path = format!("/users/self/alphas?{query}&limit=100&offset={offset}");
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(v) => {
+                    if let Some(arr) = v["results"].as_array() {
+                        if arr.is_empty() {
+                            break;
+                        }
+                        for item in arr {
+                            let mapped = map_brain_alpha(item);
+                            if let Some(id) = mapped["alphaId"].as_str()
+                                && seen_ids.insert(id.to_string())
+                            {
+                                all_alphas.push(mapped);
+                            }
+                        }
+                        if arr.len() < 100 {
+                            break;
+                        }
+                    } else {
                         break;
                     }
-                    for item in arr {
-                        all_alphas.push(map_brain_alpha(item));
-                    }
-                    let total_count = v["count"].as_u64().unwrap_or(0) as usize;
-                    if arr.len() < 100 || (total_count > 0 && all_alphas.len() >= total_count) {
-                        break;
-                    }
-                } else {
+                }
+                Err(e) => {
+                    tracing::warn!(query, offset, error = %e, "alpha pagination stopped");
+                    sync_error = Some(e.to_string());
                     break;
                 }
             }
-            Err(e) => {
-                tracing::warn!(offset, error = %e, "alpha pagination stopped");
-                sync_error = Some(e.to_string());
-                break;
-            }
         }
     }
-    let alphas_count = {
-        let mut seen_ids = std::collections::HashSet::new();
-        for a in &all_alphas {
-            if let Some(id) = a["alphaId"].as_str() {
-                seen_ids.insert(id.to_string());
-            }
-        }
-        // Also fetch submitted (ACTIVE) REGULAR and SUPER alphas explicitly in case total > 1,000
-        for extra_q in ["status=ACTIVE", "status=ACTIVE&type=SUPER"] {
-            for page in 0..10 {
-                let offset = page * 100;
-                let path = format!("/users/self/alphas?{extra_q}&limit=100&offset={offset}");
-                match state.brain.get_json::<Value>(&path).await {
-                    Ok(v) => {
-                        if let Some(arr) = v["results"].as_array() {
-                            if arr.is_empty() {
-                                break;
-                            }
-                            for item in arr {
-                                let mapped = map_brain_alpha(item);
-                                if let Some(id) = mapped["alphaId"].as_str()
-                                    && seen_ids.insert(id.to_string())
-                                {
-                                    all_alphas.push(mapped);
-                                }
-                            }
-                            if arr.len() < 100 {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-        all_alphas.len()
-    };
+    let alphas_count = all_alphas.len();
     if !all_alphas.is_empty()
         && let Err(e) = state.sync.persist_alphas(&all_alphas).await
     {
@@ -3437,8 +3960,12 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         "percent": 0
     }));
 
-    // Sync datasets & fields across all discovered markets (chunks of 4)
-    for chunk in discovered_markets.chunks(4) {
+    // Sync datasets & fields across all discovered markets gently (chunks of 2) to stay inside BRAIN rate limits
+    for chunk in discovered_markets.chunks(2) {
+        if state.brain.cooldown_remaining_secs().await.is_some() {
+            sync_error = Some("BRAIN rate limit cooldown active".into());
+            break;
+        }
         let mut set = tokio::task::JoinSet::new();
         for (idx, (r, d, u)) in chunk.iter().enumerate() {
             let ds_path = format!("/data-sets?region={r}&delay={d}&universe={u}&limit=50");
@@ -3515,6 +4042,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             "etaSeconds": eta,
             "percent": percent
         }));
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 
     let ds_count = all_datasets.len();
@@ -3531,8 +4059,20 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
         *state.brain_fields.write().await = all_fields;
     }
-    *state.brain_fields_total.write().await = fld_count;
-    *state.brain_markets.write().await = market_rows;
+    if fld_count > 0 {
+        *state.brain_fields_total.write().await = fld_count;
+        state
+            .sync
+            .cache_set_json("catalog_fields_total", &json!(fld_count))
+            .await;
+    }
+    if !market_rows.is_empty() {
+        state
+            .sync
+            .cache_set_json("catalog_markets", &json!(market_rows))
+            .await;
+        *state.brain_markets.write().await = market_rows;
+    }
     *state.sync_progress.write().await = Some(json!({
         "status": "COMPLETE",
         "totalMarkets": total_markets,
@@ -3626,15 +4166,18 @@ async fn api_auth_login(
 ) -> Json<Value> {
     let req_email = req.email.unwrap_or_default().trim().to_string();
     let req_password = req.password.unwrap_or_default();
+    let saved_email = state.email.read().await.clone();
     let email = if !req_email.is_empty() {
-        req_email
+        req_email.clone()
     } else {
-        state.email.read().await.clone()
+        saved_email.clone()
     };
     let password = if !req_password.is_empty() {
         req_password
-    } else {
+    } else if req_email.is_empty() || req_email.eq_ignore_ascii_case(&saved_email) {
         state.password.read().await.clone().unwrap_or_default()
+    } else {
+        String::new()
     };
     if email.is_empty() || password.is_empty() {
         return Json(json!({
@@ -3665,6 +4208,10 @@ async fn api_auth_login(
                 state.sync.clear_local_data().await;
             }
             let is_tutorial_only = permissions.len() == 1 && permissions[0] == "TUTORIAL";
+            state
+                .brain
+                .set_biometrics_required(permissions.iter().any(|p| p == "BIOMETRICS_REQUIRED"))
+                .await;
             *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
             *state.signed_in.write().await = true;
             *state.email.write().await = resolved_email.clone();
@@ -3765,6 +4312,10 @@ async fn api_auth_verify(
         let body = resp.json::<Value>().await.ok();
         let email = state.email.read().await.clone();
         fetch_and_store_brain_session(&state, &email, None, body).await;
+        let st = state.clone();
+        tokio::spawn(async move {
+            fetch_brain_account_data(&st).await;
+        });
         let uid = state.user_id.read().await.clone();
         let name = state.full_name.read().await.clone();
         let stored_email = state.email.read().await.clone();
@@ -3783,6 +4334,17 @@ async fn api_auth_verify(
         "detail": "Waiting for BRAIN persona verification to finish.",
         "verificationUrl": url
     }))
+}
+
+async fn api_auth_new_check(State(state): State<Arc<AppState>>) -> Json<Value> {
+    api_auth_login(
+        State(state),
+        Json(LoginRequest {
+            email: None,
+            password: None,
+        }),
+    )
+    .await
 }
 
 async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -4232,33 +4794,221 @@ async fn api_catalog_tree(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value> {
-    if *state.signed_in.read().await {
+#[derive(Debug, Deserialize)]
+struct PyramidPeriodParams {
+    period: Option<String>,
+}
+
+async fn api_catalog_pyramids(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<PyramidPeriodParams>,
+) -> Json<Value> {
+    let quarters_raw = recent_quarters(4);
+    let current_q = quarters_raw
+        .first()
+        .map(|(n, _, _)| n.clone())
+        .unwrap_or_else(|| "2026-Q4".to_string());
+    let requested_period = params
+        .period
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&current_q)
+        .to_string();
+    let is_all = requested_period.eq_ignore_ascii_case("all");
+    let period = if is_all {
+        "all".to_string()
+    } else {
+        requested_period.clone()
+    };
+    let bounds: Option<(String, String)> = if is_all {
+        None
+    } else {
+        parse_quarter_bounds(&period)
+            .or_else(|| quarters_raw.first().cloned())
+            .map(|(_, s, e)| (s, e))
+    };
+
+    let quarters_json: Vec<Value> = quarters_raw
+        .iter()
+        .map(|(name, start, end)| {
+            json!({
+                "name": name,
+                "start": start,
+                "end": end
+            })
+        })
+        .collect();
+
+    let signed_in = *state.signed_in.read().await;
+    if signed_in {
+        // Ensure submitted alphas exist for the logged-in user (important on fresh installs before background sync finishes)
+        let has_active_alphas = {
+            let guard = state.brain_alphas.read().await;
+            guard.iter().any(|a| a["status"].as_str() == Some("ACTIVE"))
+        };
+        if !has_active_alphas {
+            let mut fetched = Vec::new();
+            for page in 0..5 {
+                let path = format!(
+                    "/users/self/alphas?status=ACTIVE&limit=100&offset={}",
+                    page * 100
+                );
+                let Ok(v) = state.brain.get_json::<Value>(&path).await else {
+                    break;
+                };
+                let Some(arr) = v["results"].as_array() else {
+                    break;
+                };
+                if arr.is_empty() {
+                    break;
+                }
+                for item in arr {
+                    fetched.push(map_brain_alpha(item));
+                }
+                if arr.len() < 100 {
+                    break;
+                }
+            }
+            if !fetched.is_empty() {
+                let mut guard = state.brain_alphas.write().await;
+                let mut seen: std::collections::HashSet<String> = guard
+                    .iter()
+                    .filter_map(|a| a["alphaId"].as_str().map(str::to_string))
+                    .collect();
+                for a in fetched {
+                    if let Some(id) = a["alphaId"].as_str()
+                        && seen.insert(id.to_string())
+                    {
+                        guard.push(a);
+                    }
+                }
+            }
+        }
+
+        // Collect account submitted alphas matching selected quarter / period
+        let mut period_alphas: Vec<Value> = {
+            let guard = state.brain_alphas.read().await;
+            guard
+                .iter()
+                .filter(|a| {
+                    if a["status"].as_str() != Some("ACTIVE") {
+                        return false;
+                    }
+                    if let Some((ref start, ref end)) = bounds {
+                        let d = a["dateSubmitted"]
+                            .as_str()
+                            .or_else(|| a["dateCreated"].as_str())
+                            .and_then(|s| s.get(..10))
+                            .unwrap_or("");
+                        d >= start.as_str() && d <= end.as_str()
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect()
+        };
+        period_alphas.sort_by(|a, b| {
+            let da = a["dateSubmitted"]
+                .as_str()
+                .or_else(|| a["dateCreated"].as_str())
+                .unwrap_or("");
+            let db = b["dateSubmitted"]
+                .as_str()
+                .or_else(|| b["dateCreated"].as_str())
+                .unwrap_or("");
+            db.cmp(da)
+        });
+
+        let mut derived_counts: std::collections::HashMap<(String, String, i64), i64> =
+            std::collections::HashMap::new();
+        let submitted_summaries: Vec<Value> = period_alphas
+            .iter()
+            .map(|a| {
+                let pyramids = extract_alpha_pyramids(a);
+                let fallback_r = a["region"].as_str().unwrap_or("");
+                let fallback_d = a["delay"].as_i64().unwrap_or(1);
+                for p in &pyramids {
+                    let parts: Vec<&str> = p.split('/').collect();
+                    if parts.len() >= 3 {
+                        let r = parts[0].to_string();
+                        let d = parts[1]
+                            .trim_start_matches('D')
+                            .parse::<i64>()
+                            .unwrap_or(fallback_d);
+                        let cat_norm = normalize_pyramid_token(parts[2]);
+                        *derived_counts.entry((cat_norm, r, d)).or_insert(0) += 1;
+                    } else {
+                        let cat_norm = normalize_pyramid_token(p);
+                        *derived_counts
+                            .entry((cat_norm, fallback_r.to_string(), fallback_d))
+                            .or_insert(0) += 1;
+                    }
+                }
+                json!({
+                    "alphaId": a["alphaId"],
+                    "name": a["name"],
+                    "expression": a["expression"],
+                    "region": a["region"],
+                    "delay": a["delay"],
+                    "universe": a["universe"],
+                    "type": a["type"],
+                    "dateSubmitted": a["dateSubmitted"],
+                    "sharpe": a["sharpe"],
+                    "fitness": a["fitness"],
+                    "turnover": a["turnover"],
+                    "returns": a["returns"],
+                    "margin": a["margin"],
+                    "pyramids": pyramids
+                })
+            })
+            .collect();
+
+        let uid = state.user_id.read().await.clone().unwrap_or_else(|| "self".into());
+        let mult_key = format!("pyramid_mults:{uid}");
+        let alpha_act_key = format!("pyramid_alphas:{uid}");
+
         let mut mults: Vec<Value> = vec![];
-        let mut alphas: Vec<Value> = vec![];
+        let mut alphas_activity: Vec<Value> = vec![];
         if let Ok(v) = state
             .brain
             .get_json::<Value>("/users/self/activities/pyramid-multipliers")
             .await
             && let Some(arr) = v["pyramids"].as_array()
+            && !arr.is_empty()
+        {
+            state.sync.cache_set_json(&mult_key, &v).await;
+            mults = arr.clone();
+        } else if let Some(cached) = state.sync.cache_get_json(&mult_key).await
+            && let Some(arr) = cached["pyramids"].as_array()
         {
             mults = arr.clone();
         }
-        if let Ok(v) = state
-            .brain
-            .get_json::<Value>("/users/self/activities/pyramid-alphas")
-            .await
-            && let Some(arr) = v["pyramids"].as_array()
-        {
-            alphas = arr.clone();
+        if period == current_q {
+            if let Ok(v) = state
+                .brain
+                .get_json::<Value>("/users/self/activities/pyramid-alphas")
+                .await
+                && let Some(arr) = v["pyramids"].as_array()
+                && !arr.is_empty()
+            {
+                state.sync.cache_set_json(&alpha_act_key, &v).await;
+                alphas_activity = arr.clone();
+            } else if let Some(cached) = state.sync.cache_get_json(&alpha_act_key).await
+                && let Some(arr) = cached["pyramids"].as_array()
+            {
+                alphas_activity = arr.clone();
+            }
         }
-        if !mults.is_empty() || !alphas.is_empty() {
+
+        if !mults.is_empty() || !alphas_activity.is_empty() {
             use std::collections::BTreeSet;
             let mut cat_set: BTreeSet<String> = BTreeSet::new();
             let mut col_set: BTreeSet<(String, i64)> = BTreeSet::new();
             let mut alpha_map: std::collections::HashMap<(String, String, i64), i64> =
                 std::collections::HashMap::new();
-            for a in &alphas {
+            for a in &alphas_activity {
                 if let (Some(c), Some(r), Some(d), Some(cnt)) = (
                     a["category"]["name"]
                         .as_str()
@@ -4301,10 +5051,22 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
                 let r = m["region"].as_str().unwrap_or("");
                 let d = m["delay"].as_i64().unwrap_or(1);
                 let mult = m["multiplier"].as_f64().unwrap_or(1.0);
-                let cnt = alpha_map
-                    .get(&(c.to_string(), r.to_string(), d))
-                    .copied()
-                    .unwrap_or(0);
+                let cnt = if period == current_q {
+                    alpha_map
+                        .get(&(c.to_string(), r.to_string(), d))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            derived_counts
+                                .get(&(normalize_pyramid_token(c), r.to_string(), d))
+                                .copied()
+                                .unwrap_or(0)
+                        })
+                } else {
+                    derived_counts
+                        .get(&(normalize_pyramid_token(c), r.to_string(), d))
+                        .copied()
+                        .unwrap_or(0)
+                };
                 cells.push(json!({
                     "categoryId": c,
                     "region": r,
@@ -4315,28 +5077,35 @@ async fn api_catalog_pyramids(State(state): State<Arc<AppState>>) -> Json<Value>
                 }));
             }
             return Json(json!({
-                "period": "2026-Q4",
-                "quarters": [
-                    { "id": "2026-Q4", "label": "2026-Q4", "start": "2026-10-01", "end": "2026-12-31" },
-                    { "id": "2026-Q3", "label": "2026-Q3", "start": "2026-07-01", "end": "2026-09-30" }
-                ],
+                "period": period,
+                "quarters": quarters_json,
                 "alphasPerPyramid": 3,
                 "categories": categories,
                 "columns": columns,
-                "cells": cells
+                "cells": cells,
+                "submittedAlphas": submitted_summaries
             }));
         }
+
+        return Json(json!({
+            "period": period,
+            "quarters": quarters_json,
+            "alphasPerPyramid": 3,
+            "categories": [],
+            "columns": [],
+            "cells": [],
+            "submittedAlphas": submitted_summaries
+        }));
     }
+
     Json(json!({
-        "period": "2026-Q4",
-        "quarters": [
-            { "id": "2026-Q4", "label": "2026-Q4", "start": "2026-10-01", "end": "2026-12-31" },
-            { "id": "2026-Q3", "label": "2026-Q3", "start": "2026-07-01", "end": "2026-09-30" }
-        ],
+        "period": period,
+        "quarters": quarters_json,
         "alphasPerPyramid": 3,
         "categories": [],
         "columns": [],
-        "cells": []
+        "cells": [],
+        "submittedAlphas": []
     }))
 }
 
@@ -5183,17 +5952,22 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
         }));
     }
 
+    let uid = user_id.clone().unwrap_or_else(|| "self".into());
+    let has_consultant_perm = state
+        .permissions
+        .read()
+        .await
+        .iter()
+        .any(|p| p == "CONSULTANT");
+
     let mut level: Option<String> = None;
     let mut genius_level: Option<String> = None;
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/users/self")
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-        && resp.status().is_success()
-        && let Ok(u) = resp.json::<Value>().await
-    {
+    let user_key = format!("user_self:{uid}");
+    if let Ok(u) = state.brain.get_json::<Value>("/users/self").await {
+        state.sync.cache_set_json(&user_key, &u).await;
+        level = u["level"].as_str().map(str::to_string);
+        genius_level = u["geniusLevel"].as_str().map(str::to_string);
+    } else if let Some(u) = state.sync.cache_get_json(&user_key).await {
         level = u["level"].as_str().map(str::to_string);
         genius_level = u["geniusLevel"].as_str().map(str::to_string);
     }
@@ -5201,15 +5975,19 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut sims_ytd: Option<i64> = None;
     let mut sim_records: Vec<Value> = Vec::new();
     let mut max_streak: i64 = 0;
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/users/self/activities/simulations")
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
+    let sim_key = format!("sim_activity:{uid}");
+    let sim_val = match state
+        .brain
+        .get_json::<Value>("/users/self/activities/simulations")
         .await
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
     {
+        Ok(v) => {
+            state.sync.cache_set_json(&sim_key, &v).await;
+            Some(v)
+        }
+        Err(_) => state.sync.cache_get_json(&sim_key).await,
+    };
+    if let Some(v) = sim_val {
         sims_ytd = v["ytd"]["value"].as_i64();
         if let Some(arr) = v["records"]["records"].as_array() {
             sim_records = arr.clone();
@@ -5222,15 +6000,19 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     let mut subs_ytd: Option<i64> = None;
     let mut sub_records: Vec<Value> = Vec::new();
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/users/self/activities/submissions")
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
+    let sub_key = format!("sub_activity:{uid}");
+    let sub_val = match state
+        .brain
+        .get_json::<Value>("/users/self/activities/submissions")
         .await
-        && resp.status().is_success()
-        && let Ok(v) = resp.json::<Value>().await
     {
+        Ok(v) => {
+            state.sync.cache_set_json(&sub_key, &v).await;
+            Some(v)
+        }
+        Err(_) => state.sync.cache_get_json(&sub_key).await,
+    };
+    if let Some(v) = sub_val {
         subs_ytd = v["ytd"]["value"].as_i64();
         if let Some(arr) = v["records"]["records"].as_array() {
             sub_records = arr.clone();
@@ -5304,49 +6086,55 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut community_points: Option<f64> = None;
     let mut note: Option<String> = None;
 
-    if let Ok(resp) = state
-        .http
-        .get("https://api.worldquantbrain.com/users/self/consultant/summary")
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
+    let cons_key = format!("consultant_summary:{uid}");
+    let cons_val = match state
+        .brain
+        .get_json::<Value>("/users/self/consultant/summary")
         .await
     {
-        if resp.status().is_success() {
-            if let Ok(v) = resp.json::<Value>().await {
-                consultant_eligible = true;
-                let cur = &v["performance"]["current"];
-                value_factor = cur["valueFactor"]
-                    .as_f64()
-                    .or_else(|| v["valueFactor"].as_f64());
-                osmosis = cur["combinedOsmosisPerformance"]
-                    .as_f64()
-                    .or_else(|| v["combinedOsmosisPerformance"].as_f64())
-                    .or_else(|| v["osmosis"].as_f64());
-                combined_alpha = cur["combinedAlphaPerformance"]
-                    .as_f64()
-                    .or_else(|| v["combinedAlphaPerformance"].as_f64());
-                combined_selected = cur["combinedSelectedAlphaPerformance"]
-                    .as_f64()
-                    .or_else(|| v["combinedSelectedAlphaPerformance"].as_f64());
-                combined_pp = cur["combinedPowerPoolAlphaPerformance"]
-                    .as_f64()
-                    .or_else(|| v["combinedPowerPoolAlphaPerformance"].as_f64());
-                community_points = cur["communityActivity"]
-                    .as_f64()
-                    .or_else(|| v["communityActivity"].as_f64());
-                if let Some(gl) = v["geniusLevel"]
-                    .as_str()
-                    .or_else(|| cur["geniusLevel"].as_str())
-                {
-                    genius_level = Some(gl.to_string());
-                }
-            }
-        } else {
-            let lvl = level.as_deref().unwrap_or("BRONZE");
-            note = Some(format!(
-                "WorldQuant BRAIN Consultant tier required for Value Factor, Osmosis, Combined Alpha, and Community Points (current account level: {lvl}). Tie-breaker & activity metrics below are live from your {lvl} account."
-            ));
+        Ok(v) => {
+            state.sync.cache_set_json(&cons_key, &v).await;
+            Some(v)
         }
+        Err(_) => state.sync.cache_get_json(&cons_key).await,
+    };
+
+    if let Some(v) = cons_val {
+        consultant_eligible = true;
+        let cur = &v["performance"]["current"];
+        value_factor = cur["valueFactor"]
+            .as_f64()
+            .or_else(|| v["valueFactor"].as_f64());
+        osmosis = cur["combinedOsmosisPerformance"]
+            .as_f64()
+            .or_else(|| v["combinedOsmosisPerformance"].as_f64())
+            .or_else(|| v["osmosis"].as_f64());
+        combined_alpha = cur["combinedAlphaPerformance"]
+            .as_f64()
+            .or_else(|| v["combinedAlphaPerformance"].as_f64());
+        combined_selected = cur["combinedSelectedAlphaPerformance"]
+            .as_f64()
+            .or_else(|| v["combinedSelectedAlphaPerformance"].as_f64());
+        combined_pp = cur["combinedPowerPoolAlphaPerformance"]
+            .as_f64()
+            .or_else(|| v["combinedPowerPoolAlphaPerformance"].as_f64());
+        community_points = cur["communityActivity"]
+            .as_f64()
+            .or_else(|| v["communityActivity"].as_f64());
+        if let Some(gl) = v["geniusLevel"]
+            .as_str()
+            .or_else(|| cur["geniusLevel"].as_str())
+        {
+            genius_level = Some(gl.to_string());
+        }
+    } else if has_consultant_perm {
+        consultant_eligible = true;
+        note = Some("BRAIN Consultant summary temporarily unavailable (showing cached tie-breaker & activity metrics).".to_string());
+    } else {
+        let lvl = level.as_deref().unwrap_or("BRONZE");
+        note = Some(format!(
+            "WorldQuant BRAIN Consultant tier required for Value Factor, Osmosis, Combined Alpha, and Community Points (current account level: {lvl}). Tie-breaker & activity metrics below are live from your {lvl} account."
+        ));
     }
 
     Json(json!({
@@ -5423,11 +6211,25 @@ async fn api_submission_performance(State(state): State<Arc<AppState>>) -> Json<
             "drawdown": a["drawdown"]
         }));
 
+        let sync = state.sync.clone();
         let brain = state.brain.clone();
         let aid_clone = aid.clone();
         handles.push(tokio::spawn(async move {
-            let path = format!("/alphas/{aid_clone}/recordsets/pnl");
-            let v = brain.get_json::<Value>(&path).await.ok();
+            let pnl_key = format!("pnl:{aid_clone}");
+            let v = if let Some(cached) = sync.cache_get_json(&pnl_key).await {
+                Some(cached)
+            } else {
+                let path = format!("/alphas/{aid_clone}/recordsets/pnl");
+                match brain.get_json::<Value>(&path).await {
+                    Ok(v) => {
+                        if v["records"].as_array().is_some_and(|a| !a.is_empty()) {
+                            sync.cache_set_json(&pnl_key, &v).await;
+                        }
+                        Some(v)
+                    }
+                    Err(_) => None,
+                }
+            };
             (drag_ratio, v)
         }));
     }
@@ -5604,6 +6406,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/portfolio/sync", post(api_portfolio_sync))
         .route("/api/auth/login", post(api_auth_login))
         .route("/api/auth/verify", post(api_auth_verify))
+        .route("/api/auth/new-check", post(api_auth_new_check))
         .route("/api/auth/logout", post(api_auth_logout))
         .route("/api/auth/settings-options", post(api_settings_options))
         .route("/api/catalog/scopes", get(api_catalog_scopes))
@@ -5789,11 +6592,12 @@ mod tests {
             sync,
             goal: RwLock::new(ResearchGoal {
                 mode: GoalMode::Quarter,
-                scope: "Q4".into(),
+                scope: "2026-Q4".into(),
                 target_alphas: 30,
                 target_sharpe: 2.0,
-                submitted: 12,
+                submitted: 0,
             }),
+            saved_goal: RwLock::new(None),
             alphas: RwLock::new(vec![]),
             http,
             signed_in: RwLock::new(false),
@@ -6307,5 +7111,78 @@ mod tests {
             let html = String::from_utf8_lossy(&body);
             assert!(html.contains("<html"), "expected html for {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn research_goal_save_and_dynamic_submitted_count_works() {
+        let state = test_state().await;
+        let (cur_q, cur_start, _) = recent_quarters(1).into_iter().next().unwrap();
+        *state.brain_alphas.write().await = vec![
+            json!({"alphaId": "a1", "status": "ACTIVE", "dateSubmitted": format!("{cur_start}T10:00:00-05:00")}),
+            json!({"alphaId": "a2", "status": "UNSUBMITTED", "dateCreated": format!("{cur_start}T11:00:00-05:00")}),
+        ];
+        let app = build_router(state);
+
+        let initial = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/goals")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let v0: Value =
+            serde_json::from_slice(&to_bytes(initial.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(v0["saved"].as_bool(), Some(false));
+        assert_eq!(v0["submitted"].as_u64(), Some(1));
+
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/goals")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"mode":"quarter","scope":"{cur_q}","targetAlphas":45,"targetSharpe":2.1,"targetPyramids":10,"note":"Focus Analyst & Model"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let v1: Value =
+            serde_json::from_slice(&to_bytes(save_resp.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(v1["saved"].as_bool(), Some(true));
+        assert_eq!(v1["scope"].as_str(), Some(cur_q.as_str()));
+        assert_eq!(v1["targetAlphas"].as_u64(), Some(45));
+        assert_eq!(v1["targetPyramids"].as_u64(), Some(10));
+        assert_eq!(v1["submitted"].as_u64(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn pyramids_returns_recent_quarters_with_names() {
+        let app = build_router(test_state().await);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/catalog/pyramids")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let quarters = val["quarters"].as_array().unwrap();
+        assert!(!quarters.is_empty());
+        assert!(quarters[0]["name"].as_str().is_some());
+        assert!(val["submittedAlphas"].is_array());
     }
 }

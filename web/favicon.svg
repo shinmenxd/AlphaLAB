@@ -1,7 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="100%" height="100%">
-  <rect width="64" height="64" rx="16" fill="#111111" />
+  <defs>
+    <linearGradient id="alFavGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed" />
+      <stop offset="100%" stop-color="#a855f7" />
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="#0d0d10" />
   <path
-    d="M19 45L29.2 19H34.8L45 45H39.3L36.9 38.4H27.1L24.7 45H19ZM28.7 33.8H35.3L32 24.4L28.7 33.8Z"
-    fill="#d0f07a"
+    d="M11 45L26 20L32.5 29.5L28 33L25.5 29.2L17.5 45H11Z"
+    fill="#fafafa"
   />
+  <path d="M26 45H31.5V39.2L26 41.4V45Z" fill="url(#alFavGrad)" />
+  <path d="M33.5 45H39V35L33.5 37.3V45Z" fill="url(#alFavGrad)" />
+  <path d="M41 45H46.5V30.8L41 33.1V45Z" fill="url(#alFavGrad)" />
+  <path d="M48.5 45H54V26.5L48.5 28.9V45Z" fill="url(#alFavGrad)" />
 </svg>

@@ -1,7 +1,7 @@
-import { MoonIcon, SunIcon } from 'lucide-react'
 import { useEffect } from 'react'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import { ThemeToggle } from '@/ui/theme-toggle'
 
 export const THEMES = [
   { id: 'quizvio-dark', label: 'Quizvio Dark' },
@@ -40,22 +40,20 @@ export function ThemePicker() {
   const isLight = LIGHT_THEMES.has(theme)
 
   useEffect(() => {
-    document.documentElement.dataset['theme'] = theme
-  }, [theme])
+    const root = document.documentElement
+    root.dataset['theme'] = theme
+    root.classList.toggle('dark', !isLight)
+    root.style.colorScheme = isLight ? 'light' : 'dark'
+  }, [theme, isLight])
 
   return (
-    <button
-      type="button"
+    <ThemeToggle
+      variant="sun-moon"
+      size="sm"
+      showSystem={false}
+      value={isLight ? 'light' : 'dark'}
+      onChange={(next) => setTheme(next === 'light' ? 'quizvio-light' : 'quizvio-dark')}
       aria-label={isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
-      title={isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
-      onClick={() => setTheme(isLight ? 'quizvio-dark' : 'quizvio-light')}
-      className="flex size-7 items-center justify-center rounded-md border border-hairline bg-surface-2 text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
-    >
-      {isLight ? (
-        <MoonIcon className="size-3.5" aria-hidden />
-      ) : (
-        <SunIcon className="size-3.5" aria-hidden />
-      )}
-    </button>
+    />
   )
 }

@@ -1,0 +1,1 @@
+import{Nr as e}from"./kit-nt49eggf.js";var t=`/api/power-pool-lab`,n={options:()=>e.get(`${t}/options`),preview:(n,r)=>e.post(`${t}/preview`,n,r),addTask:n=>e.post(`${t}/tasks`,n)};export{n as t};

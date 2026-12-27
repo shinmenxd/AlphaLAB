@@ -9,6 +9,7 @@ import { useLive } from '@/lib/live'
 import { useRefetchOn } from '@/lib/ws'
 import { STAT } from '@/screens/data/state'
 import { pool } from '@/screens/pool/api'
+import AILoader from '@/ui/ai-loader'
 import { Button, ErrorNotice, Metric, Notice, Progress, Skeleton } from '@/ui/kit'
 import { Confirm } from '@/ui/overlay'
 
@@ -82,11 +83,23 @@ export function AlphaCounts() {
             <Metric
               boxed
               label="Submitted"
-              value={fmt.int((brain.data['active'] ?? 0) + (brain.data['decommissioned'] ?? 0))}
+              value={fmt.int(
+                brain.data['submitted'] ??
+                  (brain.data['active'] ?? 0) + (brain.data['decommissioned'] ?? 0),
+              )}
             />
           </>
         ) : (
-          !brain.isError && [0, 1].map((i) => <Skeleton key={i} className="h-16" />)
+          !brain.isError && (
+            <div className="col-span-full flex flex-col gap-2">
+              <AILoader variant="dots" label="Reading BRAIN summary" showElapsed />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {[0, 1].map((i) => (
+                  <Skeleton key={i} className="h-16" />
+                ))}
+              </div>
+            </div>
+          )
         )}
       </div>
 
@@ -102,6 +115,7 @@ export function AlphaCounts() {
         <div className="flex flex-col gap-3">
           {running.map((t) => (
             <div key={t.id} className="flex flex-col gap-1.5">
+              {t.state === 'running' && <AILoader variant="bar" label={t.label} showElapsed />}
               <div className="flex flex-wrap items-center justify-between gap-2 text-body-compact">
                 <span className="min-w-0 text-ink">{t.label}</span>
                 <span className="flex min-w-0 items-center gap-2">

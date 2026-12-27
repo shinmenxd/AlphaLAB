@@ -1,13 +1,25 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
+import { Link, useNavigate } from '@tanstack/react-router'
+import { ExternalLinkIcon, XIcon } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { ALL_TIME, catalog } from '@/api/catalog'
+import { ALL_TIME, catalog, type PyramidSubmittedAlpha } from '@/api/catalog'
 import type { Scope } from '@/api/types'
 import { cn } from '@/lib/cn'
 import { DASH, fmt } from '@/lib/format'
 import { useScope } from '@/lib/scope'
 import { useFieldFilter } from '@/screens/data/state'
-import { Empty, ErrorNotice, Page, PageHeader, Panel, Segmented, Skeleton } from '@/ui/kit'
+import {
+  Badge,
+  Empty,
+  ErrorNotice,
+  Input,
+  LINK,
+  Page,
+  PageHeader,
+  Panel,
+  Segmented,
+  Skeleton,
+} from '@/ui/kit'
 import { Select } from '@/ui/overlay'
 
 const REFRESH_MS = 10 * 60 * 1000
@@ -226,15 +238,71 @@ export function PyramidsScreen() {
   }
   const universes = useSyncedUniverses()
   const [view, setView] = useState<View>('multiplier')
+  const [selectedCell, setSelectedCell] = useState<{
+    categoryId: string
+    region: string
+    delay: number
+  } | null>(null)
+  const [alphaSearch, setAlphaSearch] = useState('')
   const totalled = view === 'alphas'
   const needed = data?.alphasPerPyramid ?? 3
 
   const openPyramid = (categoryId: string, region: string, delay: number) => {
+    if (view === 'alphas') {
+      setSelectedCell((cur) =>
+        cur && cur.categoryId === categoryId && cur.region === region && cur.delay === delay
+          ? null
+          : { categoryId, region, delay },
+      )
+      return
+    }
     const market = universes.get(`${region}-${delay}`)
     if (!market) return
     useFieldFilter.getState().replace({ category_ids: [categoryId] })
     open({ region, delay, universe: market.universe, instrumentType: market.instrumentType })
   }
+
+  const browsePyramidFields = (categoryId: string, region: string, delay: number) => {
+    const market = universes.get(`${region}-${delay}`)
+    if (!market) return
+    useFieldFilter.getState().replace({ category_ids: [categoryId] })
+    open({ region, delay, universe: market.universe, instrumentType: market.instrumentType })
+  }
+
+  const visibleSubmittedAlphas = useMemo<PyramidSubmittedAlpha[]>(() => {
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
+    const list = data?.submittedAlphas ?? []
+    const q = alphaSearch.trim().toLowerCase()
+    return list.filter((alpha) => {
+      if (selectedCell) {
+        const wantedCat = norm(selectedCell.categoryId)
+        const wantedTag = `${selectedCell.region.toUpperCase()}/D${selectedCell.delay}`
+        const matchesPyramid = (alpha.pyramids ?? []).some((tag) => {
+          const upper = tag.toUpperCase()
+          const parts = upper.split('/')
+          const tagCat = norm(parts[2] ?? tag)
+          return (
+            upper.startsWith(`${wantedTag}/`) &&
+            (tagCat === wantedCat || tagCat.includes(wantedCat) || wantedCat.includes(tagCat))
+          )
+        })
+        const matchesFallbackMarket =
+          alpha.region.toUpperCase() === selectedCell.region.toUpperCase() &&
+          alpha.delay === selectedCell.delay &&
+          (alpha.pyramids ?? []).length === 0
+        if (!matchesPyramid && !matchesFallbackMarket) return false
+      }
+      if (!q) return true
+      return (
+        alpha.alphaId.toLowerCase().includes(q) ||
+        (alpha.name ?? '').toLowerCase().includes(q) ||
+        alpha.expression.toLowerCase().includes(q) ||
+        alpha.region.toLowerCase().includes(q) ||
+        alpha.universe.toLowerCase().includes(q) ||
+        (alpha.pyramids ?? []).some((p) => p.toLowerCase().includes(q))
+      )
+    })
+  }, [data?.submittedAlphas, selectedCell, alphaSearch])
 
   return (
     <Page>
@@ -257,10 +325,21 @@ export function PyramidsScreen() {
                 mono
                 items={periods}
                 value={data.period}
-                onChange={setPeriod}
+                onChange={(next) => {
+                  setSelectedCell(null)
+                  setPeriod(next)
+                }}
               />
             )}
-            <Segmented label="Cell value" value={view} onChange={setView} items={VIEWS} />
+            <Segmented
+              label="Cell value"
+              value={view}
+              onChange={(next) => {
+                setView(next)
+                if (next === 'multiplier') setSelectedCell(null)
+              }}
+              items={VIEWS}
+            />
           </div>
         }
       >
@@ -346,7 +425,12 @@ export function PyramidsScreen() {
                         ].filter(Boolean)
                         const quarter = standing(cell.alphaCount, needed, allTime)
                         const reading = `${category.name} · ${column.region} D${column.delay} · Pyramid Multiplier ${times(cell.multiplier)} · ${fmt.int(cell.alphaCount)} of your Alphas ${during}, ${quarter.note}${notes.length ? ` · ${notes.join(' · ')}` : ''}`
-                        const openable = cell.synced && universes.has(id)
+                        const openable = view === 'alphas' || (cell.synced && universes.has(id))
+                        const isSelected =
+                          view === 'alphas' &&
+                          selectedCell?.categoryId === category.id &&
+                          selectedCell?.region === column.region &&
+                          selectedCell?.delay === column.delay
                         const face = cn(
                           'num flex h-8 w-full items-center justify-center rounded-sm border whitespace-nowrap',
                           ranked ? cn('text-ink', tint(cell.multiplier)) : quarter.face,
@@ -363,8 +447,17 @@ export function PyramidsScreen() {
                             {openable ? (
                               <button
                                 type="button"
-                                title={`${reading} · open these Data Fields`}
-                                className={cn(face, 'cursor-pointer hover:brightness-115')}
+                                title={
+                                  view === 'alphas'
+                                    ? `${reading} · click to filter submitted Alphas`
+                                    : `${reading} · open these Data Fields`
+                                }
+                                className={cn(
+                                  face,
+                                  'cursor-pointer hover:brightness-115',
+                                  isSelected &&
+                                    'ring-2 ring-primary ring-offset-1 ring-offset-surface-1',
+                                )}
                                 onClick={() =>
                                   openPyramid(category.id, column.region, column.delay)
                                 }
@@ -424,6 +517,139 @@ export function PyramidsScreen() {
         )}
         {data && data.categories.length > 0 && (
           <Legend view={view} needed={needed} allTime={allTime} />
+        )}
+
+        {view === 'alphas' && data && (
+          <div className="mt-6 flex flex-col gap-3 border-t border-hairline pt-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-body font-semibold text-ink">
+                  Submitted Alphas ({fmt.int(visibleSubmittedAlphas.length)}
+                  {selectedCell || alphaSearch
+                    ? ` of ${fmt.int(data.submittedAlphas?.length ?? 0)}`
+                    : ''}
+                  )
+                </h3>
+                <Badge tone="neutral">{allTime ? 'All Time' : data.period}</Badge>
+                {selectedCell && (
+                  <span className="inline-flex items-center gap-1.5 rounded-pill border border-primary/40 bg-primary-subtle px-2.5 py-0.5 text-caption font-medium text-ink">
+                    {selectedCell.categoryId} · {selectedCell.region} D{selectedCell.delay}
+                    {universes.has(`${selectedCell.region}-${selectedCell.delay}`) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          browsePyramidFields(
+                            selectedCell.categoryId,
+                            selectedCell.region,
+                            selectedCell.delay,
+                          )
+                        }
+                        className="inline-flex items-center gap-0.5 text-primary hover:underline"
+                      >
+                        Fields
+                        <ExternalLinkIcon className="size-3" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label="Clear pyramid filter"
+                      onClick={() => setSelectedCell(null)}
+                      className="text-ink-subtle hover:text-ink"
+                    >
+                      <XIcon className="size-3.5" />
+                    </button>
+                  </span>
+                )}
+              </div>
+              <Input
+                type="search"
+                value={alphaSearch}
+                onChange={(e) => setAlphaSearch(e.currentTarget.value)}
+                placeholder="Search ID, expression, region, pyramid..."
+                className="w-full sm:w-72"
+              />
+            </div>
+
+            {visibleSubmittedAlphas.length === 0 ? (
+              <Empty title="No submitted Alphas found">
+                {selectedCell
+                  ? `No submitted Alphas matched ${selectedCell.categoryId} in ${selectedCell.region} D${selectedCell.delay} (${data.period}).`
+                  : `No submitted Alphas synced for ${data.period}. Sync your account or pick another quarter.`}
+              </Empty>
+            ) : (
+              <div className="max-h-96 overflow-auto rounded-lg border border-hairline">
+                <table className="w-full min-w-180 border-collapse text-left text-body-compact">
+                  <thead className="sticky top-0 border-b border-hairline bg-surface-2 text-caption font-medium text-ink-subtle">
+                    <tr>
+                      <th className="px-3 py-2">Alpha</th>
+                      <th className="px-3 py-2">Market</th>
+                      <th className="px-3 py-2">Pyramids</th>
+                      <th className="px-3 py-2 text-right">Sharpe</th>
+                      <th className="px-3 py-2 text-right">Fitness</th>
+                      <th className="px-3 py-2 text-right">Turnover</th>
+                      <th className="px-3 py-2 text-right">Returns</th>
+                      <th className="px-3 py-2 text-right">Submitted</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-hairline">
+                    {visibleSubmittedAlphas.map((a) => (
+                      <tr key={a.alphaId} className="hover:bg-surface-2/60">
+                        <td className="px-3 py-2 align-top">
+                          <Link
+                            to="/alpha/$alphaId"
+                            params={{ alphaId: a.alphaId }}
+                            className={cn(LINK, 'num font-semibold')}
+                          >
+                            {a.name || a.alphaId}
+                          </Link>
+                          <p
+                            className="mt-0.5 max-w-md truncate font-mono text-[11px] text-ink-subtle"
+                            title={a.expression}
+                          >
+                            {a.expression}
+                          </p>
+                        </td>
+                        <td className="num px-3 py-2 align-top whitespace-nowrap text-ink-muted">
+                          {a.region} D{a.delay} · {a.universe}
+                        </td>
+                        <td className="px-3 py-2 align-top">
+                          <div className="flex flex-wrap gap-1">
+                            {a.pyramids.length > 0 ? (
+                              a.pyramids.map((p) => (
+                                <span
+                                  key={p}
+                                  className="rounded-xs border border-hairline bg-surface-2 px-1.5 py-0.5 text-[11px] text-ink-muted"
+                                >
+                                  {p}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="text-caption text-ink-subtle">{DASH}</span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="num px-3 py-2 text-right align-top">
+                          {a.sharpe != null ? fmt.ratio(a.sharpe) : DASH}
+                        </td>
+                        <td className="num px-3 py-2 text-right align-top">
+                          {a.fitness != null ? fmt.ratio(a.fitness) : DASH}
+                        </td>
+                        <td className="num px-3 py-2 text-right align-top">
+                          {a.turnover != null ? fmt.pct(a.turnover, 1) : DASH}
+                        </td>
+                        <td className="num px-3 py-2 text-right align-top">
+                          {a.returns != null ? fmt.pct(a.returns, 2) : DASH}
+                        </td>
+                        <td className="num px-3 py-2 text-right align-top whitespace-nowrap text-ink-subtle">
+                          {a.dateSubmitted ? fmt.date(a.dateSubmitted) : DASH}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         )}
       </Panel>
     </Page>

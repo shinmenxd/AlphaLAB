@@ -12,7 +12,6 @@ import {
   ChevronRightIcon,
   CircleAlertIcon,
   InfoIcon,
-  LoaderCircleIcon,
   MinusIcon,
   TriangleAlertIcon,
 } from 'lucide-react'
@@ -21,6 +20,7 @@ import { ApiError, errorMessage } from '@/api/http'
 import type { CheckResult } from '@/api/types'
 import { cn } from '@/lib/cn'
 import { type CORE_ORDER, isNum } from '@/lib/format'
+import AILoader from '@/ui/ai-loader'
 
 export type Tone = 'neutral' | 'muted' | 'profit' | 'loss' | 'warn'
 
@@ -213,7 +213,7 @@ export function Button({
         className: cn(BUTTON, BUTTON_VARIANT[variant], BUTTON_SIZE[size], className),
         children: (
           <>
-            {loading && <LoaderCircleIcon className="animate-spin" />}
+            {loading && <AILoader variant="dots" className="text-current" />}
             {children}
           </>
         ),
@@ -408,7 +408,7 @@ export function Chips<V extends string>({
       onValueChange={(next) => onChange(next as V[])}
       className={
         size === 'lg'
-          ? 'grid grid-cols-[repeat(auto-fit,minmax(11rem,1fr))] gap-2'
+          ? 'grid grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))] gap-2'
           : 'flex flex-wrap gap-1.5'
       }
     >
@@ -418,7 +418,7 @@ export function Chips<V extends string>({
           value={item.value}
           title={item.title}
           className={cn(
-            'rounded-sm border whitespace-nowrap border-(--field-border) bg-surface-1 text-ink-muted transition-colors hover:border-(--field-border-hover) hover:text-ink data-[disabled]:border-(--field-border-disabled) data-[disabled]:text-(--field-text-disabled) data-[pressed]:border-primary data-[pressed]:bg-primary-subtle data-[pressed]:text-ink',
+            'min-w-0 overflow-hidden rounded-sm border whitespace-nowrap border-(--field-border) bg-surface-1 text-ink-muted transition-colors hover:border-(--field-border-hover) hover:text-ink data-[disabled]:border-(--field-border-disabled) data-[disabled]:text-(--field-text-disabled) data-[pressed]:border-primary data-[pressed]:bg-primary-subtle data-[pressed]:text-ink',
             size === 'lg' ? 'h-11 px-4 text-body' : 'h-7 px-2 text-body-compact',
           )}
         >
@@ -599,7 +599,10 @@ export function Progress({
       aria-valuemin={0}
       aria-valuemax={1}
       aria-valuenow={clamped ?? undefined}
-      className={cn('h-1.5 overflow-hidden rounded-pill bg-surface-2', className)}
+      className={cn(
+        'h-1.5 overflow-hidden rounded-pill border border-hairline bg-surface-3',
+        className,
+      )}
     >
       <div
         className={cn(
@@ -634,18 +637,13 @@ export function Kbd({ children }: { children: ReactNode }) {
 }
 
 export function Spinner({ className }: { className?: string }) {
-  return (
-    <LoaderCircleIcon
-      aria-label="Loading"
-      className={cn('size-4 animate-spin text-ink-subtle', className)}
-    />
-  )
+  return <AILoader variant="dots" className={cn('text-ink-subtle', className)} />
 }
 
 export function Skeleton({ className, label }: { className?: string; label?: string }) {
   return (
     <>
-      <div aria-hidden className={cn('animate-pulse rounded-md bg-surface-2', className)} />
+      <div aria-hidden className={cn('loading-shimmer rounded-md bg-surface-2', className)} />
       {label && (
         <span role="status" className="sr-only">
           {label}

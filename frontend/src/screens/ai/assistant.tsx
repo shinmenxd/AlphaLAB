@@ -22,18 +22,8 @@ import { DatasetChips, useDatasetTree } from '@/screens/data/dataset-chips'
 import { useFieldFilter } from '@/screens/data/state'
 import { useSearchLab } from '@/screens/research-labs/search/state'
 import { onMac } from '@/shell/desktop'
-import {
-  Button,
-  Empty,
-  ErrorNotice,
-  Kbd,
-  LINK,
-  Notice,
-  Panel,
-  Skeleton,
-  Spinner,
-  Textarea,
-} from '@/ui/kit'
+import AILoader from '@/ui/ai-loader'
+import { Button, Empty, ErrorNotice, Kbd, LINK, Notice, Panel, Skeleton, Textarea } from '@/ui/kit'
 import { Confirm, Select } from '@/ui/overlay'
 import { SplitPane } from '@/ui/panels'
 import { ScopePicker } from '@/ui/scope-picker'
@@ -265,7 +255,10 @@ export function Assistant({ threadId }: { threadId: number | null }) {
             {messages.length === 0 &&
               !say.isPending &&
               (thread.isLoading ? (
-                <Skeleton className="h-24" />
+                <div className="flex flex-col gap-2">
+                  <AILoader variant="dots" label="Loading conversation" showElapsed />
+                  <Skeleton className="h-24" />
+                </div>
               ) : (
                 <Empty title="Start with an idea" className="m-auto">
                   <p>
@@ -298,10 +291,7 @@ export function Assistant({ threadId }: { threadId: number | null }) {
             {say.isPending && (
               <>
                 <UserBubble text={say.variables} />
-                <p className="flex items-center gap-2 text-body-compact text-ink-subtle">
-                  <Spinner className="size-3.5" />
-                  Reading the catalogue and thinking…
-                </p>
+                <AILoader variant="dots" label="Reading the catalogue and thinking" showElapsed />
               </>
             )}
           </section>

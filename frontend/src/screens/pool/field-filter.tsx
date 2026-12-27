@@ -32,8 +32,7 @@ export function inferFieldCategory(name: string): { category: string; dataset: s
     return { category: 'News', dataset: lower.split('_')[0] ?? 'news' }
   if (lower.startsWith('opt'))
     return { category: 'Option', dataset: lower.split('_')[0] ?? 'option' }
-  if (lower.startsWith('mdl'))
-    return { category: 'Model', dataset: lower.split('_')[0] ?? 'model' }
+  if (lower.startsWith('mdl')) return { category: 'Model', dataset: lower.split('_')[0] ?? 'model' }
   if (lower.startsWith('scl') || lower.startsWith('snt') || lower.startsWith('social'))
     return { category: 'Social Media', dataset: lower.split('_')[0] ?? 'social_media' }
   if (
@@ -52,12 +51,20 @@ export function inferFieldCategory(name: string): { category: string; dataset: s
 export function extractExpressionFields(expr: string): string[] {
   const fields: string[] = []
   const re = /\b([A-Za-z_][A-Za-z0-9_]*)\b(\s*[(=])?/g
-  let match: RegExpExecArray | null
-  while ((match = re.exec(expr)) !== null) {
+  let match = re.exec(expr)
+  while (match !== null) {
     const raw = match[1]
-    if (!raw || match[2]) continue
+    const suffix = match[2]
+    match = re.exec(expr)
+    if (!raw || suffix) continue
     const token = raw.toLowerCase()
-    if (token === 'true' || token === 'false' || token === 'nan' || token === 'inf' || token === 'null') {
+    if (
+      token === 'true' ||
+      token === 'false' ||
+      token === 'nan' ||
+      token === 'inf' ||
+      token === 'null'
+    ) {
       continue
     }
     if (!fields.includes(token)) fields.push(token)
@@ -99,8 +106,7 @@ export function FieldFilter({
 
   const remoteSearch = useQuery({
     queryKey: ['catalog', 'field-search', trimmed],
-    queryFn: () =>
-      http.get<CatalogSearchHit[]>(`/api/catalog/field-search${qs({ q: trimmed })}`),
+    queryFn: () => http.get<CatalogSearchHit[]>(`/api/catalog/field-search${qs({ q: trimmed })}`),
     enabled: trimmed.length >= 2,
     staleTime: 60_000,
   })
@@ -166,7 +172,9 @@ export function FieldFilter({
       for (const [dsName, fList] of dsMap) {
         const dsMatches = catMatches || dsName.toLowerCase().includes(term)
         const visibleFields = fList
-          .filter((f) => dsMatches || f.name.toLowerCase().includes(term) || selected.includes(f.name))
+          .filter(
+            (f) => dsMatches || f.name.toLowerCase().includes(term) || selected.includes(f.name),
+          )
           .sort((a, b) => (b.count ?? 0) - (a.count ?? 0) || a.name.localeCompare(b.name))
         if (visibleFields.length === 0) continue
         const totalCount = visibleFields.reduce((s, f) => s + (f.count ?? 0), 0)

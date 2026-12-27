@@ -284,6 +284,36 @@ impl SyncEngine {
     pub fn brain(&self) -> &BrainClient {
         &self.brain
     }
+
+    pub async fn cache_get_json(&self, key: &str) -> Option<Value> {
+        let row: Result<Option<(String,)>, _> =
+            sqlx::query_as("SELECT value FROM api_cache WHERE key = ?1")
+                .bind(key)
+                .fetch_optional(self.db.pool())
+                .await;
+        match row {
+            Ok(Some((raw,))) => serde_json::from_str::<Value>(&raw).ok(),
+            _ => None,
+        }
+    }
+
+    pub async fn cache_set_json(&self, key: &str, value: &Value) {
+        let now = unix_now();
+        let Ok(raw) = serde_json::to_string(value) else {
+            return;
+        };
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO api_cache (key, value, updated_at) VALUES (?1, ?2, ?3)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+            "#,
+        )
+        .bind(key)
+        .bind(raw)
+        .bind(now)
+        .execute(self.db.pool())
+        .await;
+    }
 }
 
 fn unix_now() -> i64 {

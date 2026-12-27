@@ -11,6 +11,7 @@ import { DASH, fmt } from '@/lib/format'
 import { useLive } from '@/lib/live'
 import { useNow } from '@/lib/now'
 import { STAT } from '@/screens/data/state'
+import AILoader from '@/ui/ai-loader'
 import { Button, Empty, ErrorNotice, Metric, Notice, Panel, Progress, Skeleton } from '@/ui/kit'
 import { Confirm } from '@/ui/overlay'
 
@@ -175,9 +176,7 @@ export function SyncHero({
         <span className="mt-1.5 flex flex-wrap items-center gap-2">
           {liveProgress ? (
             <>
-              <span className={STAT}>
-                Syncing {liveProgress.currentMarket ?? 'markets'}
-              </span>
+              <span className={STAT}>Syncing {liveProgress.currentMarket ?? 'markets'}</span>
               <span className={STAT}>
                 <span className="num text-ink">
                   {fmt.int(liveProgress.doneMarkets)}/{fmt.int(liveProgress.totalMarkets)}
@@ -188,7 +187,8 @@ export function SyncHero({
                 <span className="num text-ink">{liveProgress.percent}%</span>
               </span>
               <span className={STAT}>
-                Elapsed <span className="num text-ink">{fmt.duration(liveProgress.elapsedSeconds)}</span>
+                Elapsed{' '}
+                <span className="num text-ink">{fmt.duration(liveProgress.elapsedSeconds)}</span>
               </span>
               {liveProgress.etaSeconds != null && liveProgress.etaSeconds > 0 && (
                 <span className={STAT}>
@@ -248,12 +248,32 @@ export function SyncHero({
       }
       bodyClassName="flex flex-col gap-4"
     >
+      {(liveProgress || running) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-surface-2 px-3 py-2">
+          <AILoader
+            variant="bar"
+            label={
+              liveProgress
+                ? `Syncing ${liveProgress.currentMarket ?? 'markets'}`
+                : running?.stage === 'details'
+                  ? 'Filling dataset details'
+                  : 'Syncing data fields'
+            }
+            showElapsed
+          />
+          <span className="num text-body-compact tabular-nums text-ink-muted">
+            {liveProgress
+              ? `${fmt.int(liveProgress.doneMarkets)}/${fmt.int(liveProgress.totalMarkets)} (${liveProgress.percent}%)`
+              : running
+                ? `${fmt.int(running.scopesDone)}/${fmt.int(running.scopesTotal)} (${fmt.pct(running.fraction, 0)})`
+                : null}
+          </span>
+        </div>
+      )}
       {liveProgress && (
         <Progress
           value={
-            liveProgress.totalMarkets > 0
-              ? liveProgress.doneMarkets / liveProgress.totalMarkets
-              : 0
+            liveProgress.totalMarkets > 0 ? liveProgress.doneMarkets / liveProgress.totalMarkets : 0
           }
         />
       )}
@@ -279,7 +299,10 @@ export function SyncHero({
       )}
 
       {markets.isPending ? (
-        <Skeleton className="h-72" />
+        <div className="flex flex-col gap-3">
+          <AILoader variant="grid" label="Loading BRAIN markets" showElapsed />
+          <Skeleton className="h-64" />
+        </div>
       ) : layout.total === 0 ? (
         !markets.isError && <Empty title="BRAIN offered no markets" />
       ) : (
@@ -535,7 +558,12 @@ export function RegionAgnosticHero({
         })}
       </div>
 
-      {running && <Progress value={running.fraction} label="Region-agnostic sync progress" />}
+      {running && (
+        <div className="flex flex-col gap-2">
+          <AILoader variant="bar" label="Syncing region-agnostic fields" showElapsed />
+          <Progress value={running.fraction} label="Region-agnostic sync progress" />
+        </div>
+      )}
 
       {full && !running && full.error && (
         <Notice

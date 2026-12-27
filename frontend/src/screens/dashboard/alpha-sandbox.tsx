@@ -1,5 +1,11 @@
 import { useMutation } from '@tanstack/react-query'
-import { CheckCircle2Icon, CopyIcon, FlaskConicalIcon, SearchIcon, SparklesIcon } from 'lucide-react'
+import {
+  CheckCircle2Icon,
+  CopyIcon,
+  FlaskConicalIcon,
+  SearchIcon,
+  SparklesIcon,
+} from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { http } from '@/api/http'
@@ -70,7 +76,7 @@ const QUICK_TOPICS = ['All', 'Momentum', 'Volatility', 'Volume', 'Mean Reversion
 
 export function AlphaSandbox() {
   const [query, setQuery] = useState('')
-  const [selectedExpr, setSelectedExpr] = useState(ALPHA_IDEAS[0]!.expression)
+  const [selectedExpr, setSelectedExpr] = useState(ALPHA_IDEAS[0]?.expression ?? '')
   const [validationMsg, setValidationMsg] = useState<string | null>(null)
   const [aiReply, setAiReply] = useState<string | null>(null)
 
@@ -169,13 +175,14 @@ export function AlphaSandbox() {
 
       <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
         {filtered.map((item) => (
-          <div
+          <button
+            type="button"
             key={item.id}
             onClick={() => {
               setSelectedExpr(item.expression)
               setValidationMsg(null)
             }}
-            className="cursor-pointer rounded-lg border border-hairline bg-surface-2/60 p-3 transition-all hover:border-hairline-strong hover:bg-surface-2"
+            className="w-full cursor-pointer rounded-lg border border-hairline bg-surface-2/60 p-3 text-left transition-all hover:border-hairline-strong hover:bg-surface-2"
           >
             <div className="flex items-center justify-between gap-2">
               <span className="text-body-compact font-semibold text-ink">{item.title}</span>
@@ -187,7 +194,7 @@ export function AlphaSandbox() {
               {item.expression}
             </code>
             <p className="mt-1 text-[11px] text-ink-subtle">{item.rationale}</p>
-          </div>
+          </button>
         ))}
       </div>
 

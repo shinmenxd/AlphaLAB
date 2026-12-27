@@ -24,7 +24,7 @@ export default defineConfig({
     alias: { '@': path.resolve(import.meta.dirname, 'src') },
   },
   build: {
-    outDir: path.resolve(import.meta.dirname, '../backend/src/alpha_labs/web'),
+    outDir: path.resolve(import.meta.dirname, '../web'),
     emptyOutDir: true,
     chunkSizeWarningLimit: 700,
   },

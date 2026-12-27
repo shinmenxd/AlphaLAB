@@ -1,11 +1,11 @@
 import { useMutation } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import {
-  ArrowUpIcon,
   CheckIcon,
   CopyIcon,
   FileTextIcon,
   FlaskConicalIcon,
+  GlobeIcon,
   MessageSquareIcon,
   PanelLeftIcon,
   PaperclipIcon,
@@ -19,7 +19,15 @@ import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { http } from '@/api/http'
 import { cn } from '@/lib/cn'
+import AILoader from '@/ui/ai-loader'
 import { Button, Page } from '@/ui/kit'
+import {
+  PromptBar,
+  type PromptCommand,
+  type PromptModel,
+  type PromptSendMeta,
+  type PromptSource,
+} from '@/ui/prompt-bar'
 
 interface ChatAttachment {
   name: string
@@ -38,6 +46,27 @@ interface Message {
   images?: ChatAttachment[]
 }
 
+interface SpeechRecognitionResultLike {
+  readonly 0?: { readonly transcript?: string }
+}
+
+interface SpeechRecognitionEventLike {
+  readonly results: ArrayLike<SpeechRecognitionResultLike>
+}
+
+interface SpeechRecognitionLike {
+  continuous: boolean
+  interimResults: boolean
+  lang: string
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null
+  onerror: (() => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+}
+
+type SpeechRecognitionCtor = new () => SpeechRecognitionLike
+
 function extractTemplateFromReply(text: string): string | null {
   const fenced = /```(?:fastexpr|expr|alpha)?\s*\n([\s\S]*?)```/i.exec(text)
   if (fenced?.[1]?.trim()) return fenced[1].trim()
@@ -53,12 +82,20 @@ interface ChatThread {
   updatedAt: number
 }
 
-const MODELS = [
-  { id: 'gemini-3-flash-preview', label: 'Gemini 3 Flash Preview' },
-  { id: 'gemini-3.1-flash-lite-preview', label: 'Gemini 3.1 Flash Lite' },
-  { id: 'gemini-flash-lite-latest', label: 'Gemini Flash Lite Latest' },
-  { id: 'local-fastexpr', label: 'Local FastExpr Engine' },
-] as const
+const MODELS: PromptModel[] = [
+  { key: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview', tag: 'Flagship' },
+  { key: 'gemini-3.1-flash-lite-preview', name: 'Gemini 3.1 Flash Lite', tag: 'Fast' },
+  { key: 'gemini-flash-lite-latest', name: 'Gemini Flash Lite Latest', tag: 'Lite' },
+  { key: 'local-fastexpr', name: 'Local FastExpr Engine', tag: 'Local' },
+]
+
+const EFFORTS = ['Low', 'Medium', 'High', 'Extra', 'Max']
+
+const COMMANDS: PromptCommand[] = [
+  { key: 'summarize', name: 'summarize', description: 'Digest the thread so far' },
+  { key: 'alpha', name: 'alpha', description: 'Draft a FastExpr alpha formula' },
+  { key: 'improve', name: 'improve', description: 'Refine turnover, Sharpe, or drawdown' },
+]
 
 const STARTERS = [
   'Suggest a low-turnover Power Pool momentum alpha in FastExpr',
@@ -97,6 +134,14 @@ function loadLocalThreads(): ChatThread[] {
   return []
 }
 
+function buildSummarizePayload(msgs: Message[]): string {
+  const recent = msgs
+    .slice(-12)
+    .map((m) => `${m.role === 'user' ? 'USER' : 'ASSISTANT'}: ${m.text.slice(0, 1200)}`)
+    .join('\n\n')
+  return `Digest the conversation thread below into: (1) core alpha thesis, (2) candidate FastExpr formulas discussed, and (3) recommended next simulation/validation steps.\n\n${recent}`
+}
+
 export function SandboxScreen() {
   const navigate = useNavigate()
   const [threads, setThreads] = useState<ChatThread[]>(loadLocalThreads)
@@ -106,15 +151,39 @@ export function SandboxScreen() {
   })
   const [input, setInput] = useState('')
   const [pendingFiles, setPendingFiles] = useState<ChatAttachment[]>([])
-  const [model, setModel] = useState<string>(() => localStorage.getItem(MODEL_KEY) || MODELS[0].id)
+  const [model, setModel] = useState<string>(
+    () => localStorage.getItem(MODEL_KEY) || MODELS[0]?.key || 'gemini-3-flash-preview',
+  )
+  const [effort, setEffort] = useState<string>('Medium')
+  const [activeSources, setActiveSources] = useState<string[]>([])
+  const [dictating, setDictating] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const endRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const controllerRef = useRef<AbortController | null>(null)
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
+  const hadInitialThreadsRef = useRef(threads.length > 0)
 
   const activeThread = threads.find((t) => t.id === activeId)
   const messages = activeThread?.messages ?? []
+
+  const sources: PromptSource[] = [
+    {
+      key: 'files',
+      name: 'Photos & files',
+      description: 'Attach hypothesis PDF, image, or notes',
+      icon: <PaperclipIcon className="size-3.5" aria-hidden />,
+      attach: true,
+    },
+    {
+      key: 'web',
+      name: 'Web search',
+      description: 'Include broader market & research context',
+      icon: <GlobeIcon className="size-3.5" aria-hidden />,
+    },
+  ]
 
   const setMessages = (updater: Message[] | ((prev: Message[]) => Message[])) => {
     setThreads((prev) => {
@@ -159,7 +228,7 @@ export function SandboxScreen() {
   }, [model])
 
   useEffect(() => {
-    if (threads.length > 0) return
+    if (hadInitialThreadsRef.current) return
     http
       .get<Message[]>('/api/chat/threads')
       .then((rows) => {
@@ -173,6 +242,13 @@ export function SandboxScreen() {
       .catch(() => {})
   }, [])
 
+  useEffect(() => {
+    return () => {
+      controllerRef.current?.abort()
+      recognitionRef.current?.stop()
+    }
+  }, [])
+
   const openNewChat = () => {
     if (ask.isPending) return
     const freshId = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
@@ -183,31 +259,58 @@ export function SandboxScreen() {
   }
 
   const ask = useMutation({
-    mutationFn: ({ text, attachments }: { text: string; attachments?: ChatAttachment[] }) =>
-      http.post<{ reply: string }>('/api/chat', {
-        text,
-        model,
-        attachments: attachments?.map((att) => ({
-          name: att.name,
-          mimeType: att.mimeType,
-          data: att.data,
-          ...(att.textContent ? { textContent: att.textContent } : {}),
-        })),
-      }),
-    onSuccess: (res) => {
-      setMessages((prev) => [
-        ...prev,
-        { id: Date.now() + 1, role: 'assistant', text: res.reply },
-      ])
+    mutationFn: ({
+      text,
+      attachments,
+      modelId,
+      reasoningEffort,
+    }: {
+      text: string
+      attachments?: ChatAttachment[]
+      modelId?: string
+      reasoningEffort?: string
+    }) => {
+      controllerRef.current?.abort()
+      const controller = new AbortController()
+      controllerRef.current = controller
+      return http.post<{ reply: string }>(
+        '/api/chat',
+        {
+          text,
+          model: modelId ?? model,
+          reasoning: (reasoningEffort ?? effort).toLowerCase(),
+          attachments: attachments?.map((att) => ({
+            name: att.name,
+            mimeType: att.mimeType,
+            data: att.data,
+            ...(att.textContent ? { textContent: att.textContent } : {}),
+          })),
+        },
+        controller.signal,
+      )
     },
-    onError: () => {
+    onSuccess: (res) => {
+      setMessages((prev) => [...prev, { id: Date.now() + 1, role: 'assistant', text: res.reply }])
+    },
+    onError: (err) => {
+      if (
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return
+      }
       toast.error('Could not reach Alpha Chatbox')
+    },
+    onSettled: () => {
+      controllerRef.current = null
     },
   })
 
+  const scrollKey = `${messages.length}-${ask.isPending ? 1 : 0}`
   useEffect(() => {
+    if (!scrollKey) return
     endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, ask.isPending])
+  }, [scrollKey])
 
   const onPickFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return
@@ -221,8 +324,7 @@ export function SandboxScreen() {
       const isImage = file.type.startsWith('image/')
       const isPdf = file.type === 'application/pdf' || lower.endsWith('.pdf')
       const isText =
-        file.type.startsWith('text/') ||
-        /\.(txt|md|markdown|csv|json|py|tex)$/i.test(lower)
+        file.type.startsWith('text/') || /\.(txt|md|markdown|csv|json|py|tex)$/i.test(lower)
       if (!isImage && !isPdf && !isText) {
         toast.error(`Unsupported file type: ${file.name}`)
         continue
@@ -256,27 +358,110 @@ export function SandboxScreen() {
     if (next.length > 0) setPendingFiles((prev) => [...prev, ...next].slice(0, 6))
   }
 
-  const send = (raw?: string) => {
-    const text = (raw ?? input).trim()
-    const files = raw ? [] : pendingFiles
-    if ((!text && files.length === 0) || ask.isPending) return
+  const triggerSummarize = () => {
+    if (ask.isPending) return
+    if (messages.length === 0) {
+      toast.info('Nothing in this thread to summarize yet')
+      return
+    }
+    const payload = buildSummarizePayload(messages)
+    setMessages((prev) => [
+      ...prev,
+      { id: Date.now(), role: 'user', text: '/summarize — Digest the thread so far' },
+    ])
+    setInput('')
+    ask.mutate({ text: payload, modelId: model, reasoningEffort: effort })
+  }
+
+  const send = (raw?: string, meta?: PromptSendMeta) => {
+    const trimmed = (raw ?? input).trim()
+    const files = raw !== undefined && meta === undefined ? [] : pendingFiles
+    if ((!trimmed && files.length === 0) || ask.isPending) return
+
+    if (trimmed === '/summarize' || trimmed.startsWith('/summarize ')) {
+      triggerSummarize()
+      return
+    }
+
+    let displayText = trimmed
+    let requestText = trimmed
+
+    if (trimmed.startsWith('/alpha ')) {
+      const rest = trimmed.slice('/alpha '.length).trim()
+      displayText = trimmed
+      requestText = `Generate a concrete WorldQuant BRAIN FastExpr alpha formula (with recommended settings) for: ${rest}`
+    } else if (trimmed.startsWith('/improve ')) {
+      const rest = trimmed.slice('/improve '.length).trim()
+      displayText = trimmed
+      requestText = `Optimize turnover, Sharpe ratio, and drawdown for this FastExpr alpha idea: ${rest}`
+    }
+
     const hasDocs = files.some((f) => !f.mimeType.startsWith('image/'))
-    const promptText =
-      text ||
-      (hasDocs
+    if (!displayText) {
+      displayText = hasDocs
         ? 'Read the attached hypothesis document/PDF, extract the core alpha thesis, and create FastExpr alpha formulas with recommended settings.'
-        : 'Analyze the attached image(s) and suggest a FastExpr alpha template.')
+        : 'Analyze the attached image(s) and suggest a FastExpr alpha template.'
+      requestText = displayText
+    }
+
+    const sourcesForSend = meta?.activeSources ?? activeSources
+    if (sourcesForSend.includes('web')) {
+      requestText = `${requestText}\n\n[Web search context enabled: reference relevant market regimes, empirical literature, and cross-asset intuition where helpful.]`
+    }
+
     setMessages((prev) => [
       ...prev,
       files.length > 0
-        ? { id: Date.now(), role: 'user', text: promptText, attachments: files }
-        : { id: Date.now(), role: 'user', text: promptText },
+        ? { id: Date.now(), role: 'user', text: displayText, attachments: files }
+        : { id: Date.now(), role: 'user', text: displayText },
     ])
-    if (!raw) {
+    if (raw === undefined || meta !== undefined) {
       setInput('')
       setPendingFiles([])
     }
-    ask.mutate({ text: promptText, attachments: files })
+    ask.mutate({
+      text: requestText,
+      attachments: files,
+      modelId: meta?.model ?? model,
+      reasoningEffort: meta?.effort ?? effort,
+    })
+  }
+
+  const handleDictate = () => {
+    if (dictating) {
+      recognitionRef.current?.stop()
+      setDictating(false)
+      return
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtor
+      webkitSpeechRecognition?: SpeechRecognitionCtor
+    }
+    const Ctor = win.SpeechRecognition ?? win.webkitSpeechRecognition
+    if (!Ctor) {
+      toast.info('Voice dictation is not supported in this browser')
+      return
+    }
+    const rec = new Ctor()
+    rec.continuous = false
+    rec.interimResults = false
+    rec.lang = 'en-US'
+    rec.onresult = (event) => {
+      const transcript = event.results[0]?.[0]?.transcript?.trim()
+      if (transcript) {
+        setInput((prev) => (prev ? `${prev.trimEnd()} ${transcript}` : transcript))
+      }
+    }
+    rec.onerror = () => {
+      setDictating(false)
+    }
+    rec.onend = () => {
+      setDictating(false)
+      recognitionRef.current = null
+    }
+    recognitionRef.current = rec
+    setDictating(true)
+    rec.start()
   }
 
   const openInTemplateLab = (expr: string) => {
@@ -293,7 +478,7 @@ export function SandboxScreen() {
     setMessages([...prefix, { id, role: 'user', text: trimmed }])
     setEditingId(null)
     setEditDraft('')
-    ask.mutate({ text: trimmed })
+    ask.mutate({ text: trimmed, modelId: model, reasoningEffort: effort })
   }
 
   const savedThreads = threads.filter((t) => t.messages.length > 0)
@@ -307,7 +492,7 @@ export function SandboxScreen() {
   }
 
   return (
-    <Page className="flex h-[calc(100svh-4rem)] flex-col overflow-hidden">
+    <Page className="flex h-[calc(100svh-8.25rem)] min-h-[420px] flex-col overflow-hidden">
       <div className="flex min-h-0 flex-1 gap-3">
         {sidebarOpen && (
           <aside className="hidden w-64 shrink-0 flex-col rounded-2xl border border-hairline bg-surface-1 p-3 md:flex">
@@ -346,7 +531,7 @@ export function SandboxScreen() {
                       className={cn(
                         'group flex items-center gap-1 rounded-xl px-2.5 py-2 text-caption transition-colors',
                         isCurrent
-                          ? 'bg-surface-2 text-ink font-medium'
+                          ? 'bg-surface-2 font-medium text-ink'
                           : 'text-ink-muted hover:bg-surface-2/60 hover:text-ink',
                       )}
                     >
@@ -358,14 +543,17 @@ export function SandboxScreen() {
                         }}
                         className="flex min-w-0 flex-1 items-center gap-2 text-left"
                       >
-                        <MessageSquareIcon className="size-3.5 shrink-0 text-ink-subtle" aria-hidden />
+                        <MessageSquareIcon
+                          className="size-3.5 shrink-0 text-ink-subtle"
+                          aria-hidden
+                        />
                         <span className="truncate">{t.title}</span>
                       </button>
                       <button
                         type="button"
                         aria-label="Delete chat"
                         onClick={() => deleteThread(t.id)}
-                        className="opacity-0 transition-opacity group-hover:opacity-100 text-ink-subtle hover:text-ink"
+                        className="text-ink-subtle opacity-0 transition-opacity group-hover:opacity-100 hover:text-ink"
                       >
                         <Trash2Icon className="size-3.5" aria-hidden />
                       </button>
@@ -435,7 +623,8 @@ export function SandboxScreen() {
                       What alpha should we build?
                     </h1>
                     <p className="mt-1.5 text-caption text-ink-subtle">
-                      Ask for FastExpr ideas, factor combinations, or turnover and Sharpe improvements.
+                      Ask for FastExpr ideas, factor combinations, or turnover and Sharpe
+                      improvements.
                     </p>
                   </div>
                   <div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-3">
@@ -546,44 +735,42 @@ export function SandboxScreen() {
                           Edit
                         </button>
                       )}
-                      {m.role === 'assistant' && (() => {
-                        const extracted = extractTemplateFromReply(m.text)
-                        return (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void navigator.clipboard.writeText(m.text)
-                                toast.success('Copied')
-                              }}
-                              className="inline-flex items-center gap-1 text-[11px] text-ink-subtle transition-colors hover:text-ink"
-                            >
-                              <CopyIcon className="size-3" aria-hidden />
-                              Copy
-                            </button>
-                            {extracted && (
+                      {m.role === 'assistant' &&
+                        (() => {
+                          const extracted = extractTemplateFromReply(m.text)
+                          return (
+                            <>
                               <button
                                 type="button"
-                                onClick={() => openInTemplateLab(extracted)}
-                                className="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-primary transition-colors hover:border-hairline-strong"
+                                onClick={() => {
+                                  void navigator.clipboard.writeText(m.text)
+                                  toast.success('Copied')
+                                }}
+                                className="inline-flex items-center gap-1 text-[11px] text-ink-subtle transition-colors hover:text-ink"
                               >
-                                <FlaskConicalIcon className="size-3" aria-hidden />
-                                Open in Template Lab
+                                <CopyIcon className="size-3" aria-hidden />
+                                Copy
                               </button>
-                            )}
-                          </>
-                        )
-                      })()}
+                              {extracted && (
+                                <button
+                                  type="button"
+                                  onClick={() => openInTemplateLab(extracted)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-primary transition-colors hover:border-hairline-strong"
+                                >
+                                  <FlaskConicalIcon className="size-3" aria-hidden />
+                                  Open in Template Lab
+                                </button>
+                              )}
+                            </>
+                          )
+                        })()}
                     </div>
                   </div>
                 ))
               )}
               {ask.isPending && (
                 <div className="flex items-center gap-3">
-                  <span className="flex size-7 shrink-0 items-center justify-center rounded-full border border-hairline bg-surface-2 text-primary">
-                    <SparklesIcon className="size-3.5 animate-pulse" aria-hidden />
-                  </span>
-                  <span className="text-caption text-ink-subtle">Thinking…</span>
+                  <AILoader variant="dots" label="Thinking" showElapsed />
                 </div>
               )}
               <div ref={endRef} />
@@ -591,106 +778,57 @@ export function SandboxScreen() {
           </div>
 
           <div className="mx-auto w-full max-w-3xl px-2 pb-1">
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                send()
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*,application/pdf,.pdf,.txt,.md,.csv,.json"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                void onPickFiles(e.target.files)
+                e.target.value = ''
               }}
-              className="flex flex-col gap-2 rounded-2xl border border-hairline-strong bg-surface-1 px-4 py-3 shadow-sm transition-colors focus-within:border-ink-subtle"
-            >
-              {pendingFiles.length > 0 && (
-                <div className="flex flex-wrap gap-2 pb-1">
-                  {pendingFiles.map((file, i) => (
-                    <div key={i} className="relative">
-                      {file.previewUrl ? (
-                        <img
-                          src={file.previewUrl}
-                          alt={file.name}
-                          className="size-14 rounded-lg border border-hairline object-cover"
-                        />
-                      ) : (
-                        <div className="flex h-10 items-center gap-2 rounded-lg border border-hairline bg-surface-2 px-2.5 pr-6 text-xs text-ink">
-                          <FileTextIcon className="size-4 shrink-0 text-primary" aria-hidden />
-                          <div className="flex min-w-0 flex-col leading-tight">
-                            <span className="max-w-36 truncate font-medium">{file.name}</span>
-                            <span className="text-[10px] text-ink-subtle">
-                              {(file.size / 1024).toFixed(0)} KB
-                            </span>
-                          </div>
-                        </div>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => setPendingFiles((prev) => prev.filter((_, idx) => idx !== i))}
-                        className="absolute -top-1.5 -right-1.5 flex size-4 items-center justify-center rounded-full bg-surface-3 text-ink shadow"
-                        aria-label={`Remove ${file.name}`}
-                      >
-                        <XIcon className="size-3" aria-hidden />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <textarea
-                rows={1}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    send()
-                  }
-                }}
-                placeholder="Upload hypothesis PDF/image, paste fields, or ask Alpha Chatbox..."
-                className="max-h-40 min-h-[28px] w-full resize-none bg-transparent text-body text-ink placeholder:text-ink-subtle focus:outline-none"
-              />
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/*,application/pdf,.pdf,.txt,.md,.csv,.json"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => {
-                      void onPickFiles(e.target.files)
-                      e.target.value = ''
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface-2 px-2.5 py-1 text-[11px] text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
-                  >
-                    <PaperclipIcon className="size-3.5" aria-hidden />
-                    Attach PDF / Image
-                  </button>
-                  <select
-                    aria-label="Select AI Model"
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                    className="rounded-lg border border-hairline bg-surface-2 px-2.5 py-1 text-[11px] font-medium text-ink outline-none transition-colors hover:border-hairline-strong"
-                  >
-                    {MODELS.map((m) => (
-                      <option key={m.id} value={m.id} className="bg-surface-2 text-ink">
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                  <span className="hidden text-[11px] text-ink-subtle sm:inline">
-                    Enter to send · Shift+Enter for new line
-                  </span>
-                </div>
-                <button
-                  type="submit"
-                  disabled={(!input.trim() && pendingFiles.length === 0) || ask.isPending}
-                  aria-label="Send message"
-                  className="flex size-8 items-center justify-center rounded-full bg-primary text-on-primary transition-opacity hover:opacity-90 disabled:opacity-35"
-                >
-                  <ArrowUpIcon className="size-4" aria-hidden />
-                </button>
-              </div>
-            </form>
+            />
+            <PromptBar
+              value={input}
+              onValueChange={setInput}
+              placeholder="Upload hypothesis PDF/image, paste fields, or type / for commands..."
+              sources={sources}
+              commands={COMMANDS}
+              models={MODELS}
+              efforts={EFFORTS}
+              model={model}
+              onModelChange={setModel}
+              effort={effort}
+              onEffortChange={setEffort}
+              activeSources={activeSources}
+              onActiveSourcesChange={setActiveSources}
+              attachments={pendingFiles}
+              onRemoveAttachment={(index) =>
+                setPendingFiles((prev) => prev.filter((_, idx) => idx !== index))
+              }
+              busy={ask.isPending}
+              dictating={dictating}
+              onSend={(text, meta) => send(text, meta)}
+              onStop={() => controllerRef.current?.abort()}
+              onAttach={() => fileInputRef.current?.click()}
+              onDictate={handleDictate}
+              onCommandSelect={(cmd) => {
+                if (cmd.key === 'summarize') {
+                  triggerSummarize()
+                  return true
+                }
+                return false
+              }}
+              sparkColor="#905bff"
+              sparkBoost={1}
+              radius={22}
+              maxRows={5}
+              morphDuration={240}
+              squash={0.12}
+              tilt={8}
+              pressScale={0.96}
+            />
           </div>
         </div>
       </div>

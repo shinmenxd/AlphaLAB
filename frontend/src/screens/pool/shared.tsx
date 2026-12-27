@@ -9,6 +9,7 @@ import { alpha } from '@/screens/alpha/api'
 import { BRAIN_ALPHA_URL, pool } from '@/screens/pool/api'
 import { useAddTask } from '@/screens/research-labs/add-task'
 import { useBrowserChoice } from '@/shell/browser-picker'
+import AILoader from '@/ui/ai-loader'
 import { Button } from '@/ui/kit'
 import { Confirm, Menu } from '@/ui/overlay'
 import { type AstKind, tokenizeBrainAst } from './brain-ast'
@@ -55,15 +56,18 @@ export function RecheckButton({
     },
   })
   return (
-    <Button
-      size="sm"
-      loading={mutation.isPending}
-      disabled={disabled}
-      onClick={() => mutation.mutate()}
-    >
-      {!mutation.isPending && <RefreshCwIcon />}
-      {label}
-    </Button>
+    <span className="inline-flex items-center gap-2">
+      <Button
+        size="sm"
+        loading={mutation.isPending}
+        disabled={disabled}
+        onClick={() => mutation.mutate()}
+      >
+        {!mutation.isPending && <RefreshCwIcon />}
+        {label}
+      </Button>
+      {mutation.isPending && <AILoader variant="dots" label="Checking BRAIN" showElapsed />}
+    </span>
   )
 }
 

@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query'
 import {
   createRootRoute,
   createRoute,
@@ -6,8 +7,10 @@ import {
   lazyRouteComponent,
   redirect,
 } from '@tanstack/react-router'
+import { today } from '@/api/core'
 import { MOD } from '@/shell/desktop'
 import { Shell } from '@/shell/shell'
+import { SignIn } from '@/shell/sign-in'
 import { Button, Empty, ErrorNotice, Page, Panel } from '@/ui/kit'
 
 const root = createRootRoute({ component: Shell })
@@ -167,6 +170,14 @@ const poolTab = createRoute({
   component: lazyRouteComponent(() => import('@/screens/pool'), 'PoolScreen'),
 })
 
+const alphasAlias = createRoute({
+  getParentRoute: () => root,
+  path: '/alphas',
+  beforeLoad: () => {
+    throw redirect({ to: '/pool/$tab', params: { tab: 'stored' } })
+  },
+})
+
 const portfolio = createRoute({
   getParentRoute: () => root,
   path: '/portfolio',
@@ -200,6 +211,12 @@ const competitionsRoute = createRoute({
   component: lazyRouteComponent(() => import('@/screens/competitions'), 'CompetitionsScreen'),
 })
 
+const goalsRoute = createRoute({
+  getParentRoute: () => root,
+  path: '/goals',
+  component: lazyRouteComponent(() => import('@/screens/goals'), 'ResearchGoalsScreen'),
+})
+
 const sync = createRoute({
   getParentRoute: () => root,
   path: '/sync',
@@ -218,6 +235,19 @@ const sandbox = createRoute({
   component: lazyRouteComponent(() => import('@/screens/sandbox'), 'SandboxScreen'),
 })
 
+function SignInRoute() {
+  const day = useQuery({ queryKey: ['today'], queryFn: () => today.get() })
+  const storedEmail = day.data?.you.email ?? null
+  const signedIn = day.data?.step !== undefined && day.data.step !== 'sign-in'
+  return <SignIn storedEmail={storedEmail} signedIn={signedIn} />
+}
+
+const login = createRoute({
+  getParentRoute: () => root,
+  path: '/login',
+  component: SignInRoute,
+})
+
 const routeTree = root.addChildren([
   index,
   dashboard,
@@ -234,14 +264,17 @@ const routeTree = root.addChildren([
   ]),
   tools.addChildren([toolsIndex, settingsSampler, correlationBreaker, fieldsSampler, pasteAlphas]),
   competitionsRoute,
+  goalsRoute,
   tasks.addChildren([tasksIndex, taskResults]),
   pool.addChildren([poolIndex, poolTab]),
+  alphasAlias,
   portfolio,
   alpha,
   ai.addChildren([aiIndex, aiTab, aiThread]),
   pyramids,
   sandbox,
   sync,
+  login,
 ])
 
 function RouteError({ error, reset }: ErrorComponentProps) {

@@ -103,13 +103,13 @@ export function TemplateLabScreen() {
         sessionStorage.removeItem('alphalabs_template_prefill')
         const parsed = JSON.parse(raw) as { text?: string }
         if (parsed.text) {
-          set({ text: parsed.text, templateId: null })
+          useTemplateLab.setState({ text: parsed.text, templateId: null })
         }
       }
     } catch {
       // ignore
     }
-  }, [set])
+  }, [])
 
   const options = useQuery({
     queryKey: ['template-lab', 'options'],
