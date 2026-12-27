@@ -460,6 +460,53 @@ impl BrainClient {
         resp.json::<T>().await.map_err(AppError::Http)
     }
 
+    /// One JSON request with the shared retry/cooldown policy
+    /// (PATCH alpha properties, tag writes).
+    pub async fn request_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, AppError> {
+        let resp = self.request_with_retry(method, path, body).await?;
+        let text = resp.text().await.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({ "raw": text })))
+    }
+
+    /// BRAIN's async endpoints (check, correlations, recordsets,
+    /// before/after) answer with `Retry-After` and an empty body until
+    /// the computation is ready; poll patiently, bounded.
+    pub async fn poll_json(&self, path: &str) -> Result<Value, AppError> {
+        for attempt in 0..15 {
+            let resp = self.raw_request(Method::GET, path, None).await?;
+            let empty = resp.body.is_null()
+                || resp.body.as_object().is_some_and(|o| o.is_empty());
+            if resp.status == 429 {
+                let wait = resp.retry_after_secs.unwrap_or(5).min(30);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                continue;
+            }
+            if !(200..300).contains(&resp.status) {
+                return Err(AppError::Upstream(format!(
+                    "GET {path} returned {}",
+                    resp.status
+                )));
+            }
+            if !empty {
+                return Ok(resp.body);
+            }
+            let wait = resp.retry_after_secs.unwrap_or(2).clamp(1, 10);
+            if attempt == 14 {
+                return Ok(serde_json::json!({}));
+            }
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+        Ok(serde_json::json!({}))
+    }
+
     /// Submit a simulation. The caller reads the id from `Location`.
     pub async fn submit_simulation(
         &self,

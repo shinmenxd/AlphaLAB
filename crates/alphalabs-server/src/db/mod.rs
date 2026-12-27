@@ -8,6 +8,7 @@ use sqlx::{
 
 const INIT_SQL: &str = include_str!("migrations/001_init.sql");
 const SIMULATIONS_SQL: &str = include_str!("migrations/002_simulations.sql");
+const BATCH3_SQL: &str = include_str!("migrations/003_batch3.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -44,6 +45,11 @@ impl Database {
             .execute(&pool)
             .await
             .context("run 002_simulations.sql migration")?;
+
+        sqlx::raw_sql(BATCH3_SQL)
+            .execute(&pool)
+            .await
+            .context("run 003_batch3.sql migration")?;
 
         Ok(Self { pool })
     }
