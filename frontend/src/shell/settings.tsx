@@ -578,8 +578,7 @@ function UpdateRows({ current, change }: Rows) {
       >
         {data && !data.canInstall && data.isRelease && (
           <Status>
-            This copy was not started by the AlphaLAB launcher, so it cannot install updates
-            itself.
+            This copy was not started by the AlphaLAB launcher, so it cannot install updates itself.
           </Status>
         )}
         {current.autoUpdate && current.updateCheckHours === 0 && (

@@ -111,7 +111,9 @@ export function BrowserPreferenceButton() {
     <button
       type="button"
       title="Choose browser for Open in BRAIN"
-      onClick={() => useBrowserChoice.setState({ pendingUrl: 'https://platform.worldquantbrain.com' })}
+      onClick={() =>
+        useBrowserChoice.setState({ pendingUrl: 'https://platform.worldquantbrain.com' })
+      }
       className="flex items-center gap-1.5 rounded-md border border-hairline bg-surface-2 px-2 py-1 text-caption text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
     >
       <GlobeIcon className="size-3.5 text-primary" aria-hidden />

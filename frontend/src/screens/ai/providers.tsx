@@ -139,8 +139,7 @@ function LocalThirdPartyConnect() {
     }
   })()
 
-  const initialPreset =
-    saved?.preset && saved.preset !== 'freemodel' ? saved.preset : 'ollama'
+  const initialPreset = saved?.preset && saved.preset !== 'freemodel' ? saved.preset : 'ollama'
   const initialBaseUrl =
     saved?.baseUrl && !saved.baseUrl.includes('freemodel.in')
       ? saved.baseUrl
@@ -197,9 +196,10 @@ function LocalThirdPartyConnect() {
     return () => {
       cancelled = true
     }
-    // Runs once on mount with the initial (legacy) values.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    // Initial (legacy) values are stable strings read from localStorage;
+    // after a legacy key is migrated and stripped this re-runs once and
+    // simply re-reads the server-side connection status.
+  }, [initialPreset, initialBaseUrl, initialModel, legacyApiKey])
 
   const connect = useMutation({
     mutationFn: () =>
@@ -236,7 +236,8 @@ function LocalThirdPartyConnect() {
               {connected && <Badge>Connected</Badge>}
             </div>
             <p className="text-caption text-ink-subtle">
-              Connect Ollama, LM Studio, or any local OpenAI-compatible endpoint for Alpha generation.
+              Connect Ollama, LM Studio, or any local OpenAI-compatible endpoint for Alpha
+              generation.
             </p>
           </div>
         </div>

@@ -69,8 +69,8 @@ function CompetitionCard({ competition: c }: { competition: Competition }) {
         </div>
         {signUpOpen && (
           <p className="text-body text-ink-subtle">
-            Sign up on BRAIN by {fmt.date(c.signUpEndDate)} for your Alphas to count. AlphaLAB
-            never signs up for you.
+            Sign up on BRAIN by {fmt.date(c.signUpEndDate)} for your Alphas to count. AlphaLAB never
+            signs up for you.
           </p>
         )}
       </div>

@@ -297,8 +297,8 @@ export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
           )}
           {data.canInstall && (
             <p className="text-body-compact text-ink-subtle">
-              AlphaLAB closes, installs the new version and opens again. Simulations already
-              running on BRAIN keep going and are picked up on the way back.
+              AlphaLAB closes, installs the new version and opens again. Simulations already running
+              on BRAIN keep going and are picked up on the way back.
             </p>
           )}
         </div>

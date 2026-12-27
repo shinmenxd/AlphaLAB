@@ -183,7 +183,10 @@ function QuickBadge({ row }: { row: AlphaTableRow }) {
 export function submittableTier(r: AlphaTableRow): 'power-pool' | 'regular' | 'unsubmittable' {
   if ((r.failedChecks?.length ?? 0) > 0) return 'unsubmittable'
   const passes =
-    Boolean(r.submittable) || r.status === 'ACTIVE' || Boolean(r.submitted) || Boolean(r.dateSubmitted)
+    Boolean(r.submittable) ||
+    r.status === 'ACTIVE' ||
+    Boolean(r.submitted) ||
+    Boolean(r.dateSubmitted)
   if (passes) {
     const isPowerPool =
       Boolean(r.isPowerPoolLab) ||
