@@ -7,7 +7,6 @@ import {
   FolderOpenIcon,
   LifeBuoyIcon,
   LogOutIcon,
-  MessageSquareTextIcon,
   PanelLeftIcon,
   PowerIcon,
   SettingsIcon,
@@ -29,8 +28,6 @@ import { AlphaLabLogo, AlphaLabMark } from './logo'
 import { NAV } from './nav'
 import { SETTINGS_SHORTCUT, useSettings } from './settings'
 import { UpdateBadge, useQuitApp, useUpdateStatus } from './update'
-
-const FEEDBACK_URL = 'https://github.com/shinmenxd/AlphaLAB/issues/new/choose'
 
 const ONBOARDING: readonly string[] = ['data', 'ai']
 
@@ -219,7 +216,7 @@ export function Sidebar({
       aria-label="Primary navigation"
       style={{ width: `${effectiveWidth}px` }}
       className={cn(
-        'relative flex h-full shrink-0 flex-col border-r border-hairline bg-surface-1',
+        'relative flex h-full shrink-0 flex-col bg-canvas',
         dragWidth !== null
           ? 'select-none transition-none'
           : 'transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
@@ -227,142 +224,126 @@ export function Sidebar({
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
     >
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Drag to resize or collapse sidebar"
-        title="Drag right to open, drag left to close (double-click to toggle)"
-        onPointerDown={startDrag}
-        onDoubleClick={toggle}
-        className="group/drag absolute inset-y-0 -right-1.5 z-30 flex w-3 cursor-col-resize items-center justify-center touch-none select-none"
-      >
-        <span
-          aria-hidden
-          className={cn(
-            'h-full w-[2px] transition-colors',
-            dragWidth !== null ? 'bg-primary' : 'bg-transparent group-hover/drag:bg-primary/65',
-          )}
-        />
-      </div>
       {effectiveCollapsed ? (
-        <div className="flex h-12 shrink-0 items-center justify-center border-b border-hairline">
+        <div className="flex h-12 shrink-0 items-center justify-center">
           <Tooltip content="Expand sidebar">
             <button
               type="button"
               aria-label="Expand sidebar"
               onClick={toggle}
-              className="flex size-9 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-surface-2"
+              className="flex size-9 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-surface-2/80"
             >
               <AlphaLabMark className="h-[19px] w-[25px] text-ink" />
             </button>
           </Tooltip>
         </div>
       ) : (
-        <div className="flex h-12 shrink-0 items-center overflow-hidden border-b border-hairline px-3.5">
+        <div className="flex h-12 shrink-0 items-center overflow-hidden px-4">
           <Link to="/dashboard" className="flex items-center transition-opacity hover:opacity-90">
             <AlphaLabLogo />
           </Link>
         </div>
       )}
 
-      <nav
-        aria-label="Main"
-        className={cn(
-          'flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden [scrollbar-width:thin]',
-          effectiveCollapsed ? 'items-center gap-1 px-1.5 py-2.5' : 'gap-3 px-2.5 py-2.5',
-        )}
-      >
-        {groups.map((group, groupIndex) => (
+      <div className="flex min-h-0 flex-1 flex-col pt-2 pb-5">
+        <div
+          data-slot="sidebar-dock"
+          className={cn(
+            'relative flex min-h-0 max-h-full flex-col rounded-r-2xl border-y border-r border-hairline bg-surface-1 shadow-custom',
+            effectiveCollapsed ? 'items-center py-2.5' : 'py-2.5',
+          )}
+        >
           <div
-            key={group.name}
-            className={cn('flex flex-col', effectiveCollapsed ? 'items-center gap-1' : 'gap-0.5')}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Drag to resize or collapse sidebar"
+            title="Drag right to open, drag left to close (double-click to toggle)"
+            onPointerDown={startDrag}
+            onDoubleClick={toggle}
+            className="group/drag absolute inset-y-3 -right-1.5 z-30 flex w-3 cursor-col-resize items-center justify-center touch-none select-none"
           >
-            {effectiveCollapsed
-              ? groupIndex > 0 && <div className="my-1 h-px w-6 bg-hairline" aria-hidden />
-              : group.name !== 'Core' && (
-                  <span className="truncate px-2.5 pb-0.5 text-[11px] font-medium tracking-wider text-ink-tertiary uppercase">
-                    {group.name}
-                  </span>
-                )}
-            {group.items.map((item) => {
-              const needsAttention =
-                ONBOARDING.includes(item.to.slice(1)) && !visited.includes(item.to.slice(1))
-              const link = effectiveCollapsed ? (
-                <Tooltip key={item.to} content={item.label}>
-                  <Link
-                    to={item.to}
-                    aria-label={item.label}
-                    className="group relative flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
-                  >
-                    <item.icon
-                      className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
-                      aria-hidden
-                    />
-                    {needsAttention && (
-                      <span
-                        aria-hidden
-                        className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-status-warning"
-                      />
-                    )}
-                  </Link>
-                </Tooltip>
-              ) : (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  className="group flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <item.icon
-                      className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
-                      aria-hidden
-                    />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {needsAttention && (
-                    <span
-                      aria-hidden
-                      className="size-1.5 shrink-0 rounded-full bg-status-warning"
-                    />
-                  )}
-                </Link>
-              )
-              return link
-            })}
+            <span
+              aria-hidden
+              className={cn(
+                'h-full w-[2px] rounded-full transition-colors',
+                dragWidth !== null ? 'bg-primary' : 'bg-transparent group-hover/drag:bg-primary/65',
+              )}
+            />
           </div>
-        ))}
-      </nav>
 
-      <div
-        className={cn(
-          'flex shrink-0 flex-col gap-1.5 border-t border-hairline',
-          effectiveCollapsed ? 'items-center p-2' : 'p-2.5',
-        )}
-      >
-        <UpdateBadge collapsed={effectiveCollapsed} />
-        {effectiveCollapsed ? (
-          <Tooltip content="Give Feedback">
-            <a
-              href={FEEDBACK_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Give Feedback"
-              className="flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
-            >
-              <MessageSquareTextIcon className="size-4 shrink-0 text-ink-subtle" aria-hidden />
-            </a>
-          </Tooltip>
-        ) : (
-          <a
-            href={FEEDBACK_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink"
+          <nav
+            aria-label="Main"
+            className={cn(
+              'flex min-h-0 flex-col overflow-y-auto overflow-x-hidden [scrollbar-width:thin]',
+              effectiveCollapsed ? 'items-center gap-1 px-1.5' : 'gap-2.5 px-2.5',
+            )}
           >
-            <MessageSquareTextIcon className="size-4 shrink-0 text-ink-subtle" aria-hidden />
-            <span className="truncate">Give Feedback</span>
-          </a>
-        )}
+            {groups.map((group, groupIndex) => (
+              <div
+                key={group.name}
+                className={cn(
+                  'flex flex-col',
+                  effectiveCollapsed ? 'items-center gap-1' : 'gap-0.5',
+                )}
+              >
+                {effectiveCollapsed
+                  ? groupIndex > 0 && <div className="my-1 h-px w-6 bg-hairline" aria-hidden />
+                  : group.name !== 'Core' && (
+                      <span className="truncate px-2.5 pb-0.5 text-[11px] font-medium tracking-wider text-ink-tertiary uppercase">
+                        {group.name}
+                      </span>
+                    )}
+                {group.items.map((item) => {
+                  const needsAttention =
+                    ONBOARDING.includes(item.to.slice(1)) && !visited.includes(item.to.slice(1))
+                  const link = effectiveCollapsed ? (
+                    <Tooltip key={item.to} content={item.label}>
+                      <Link
+                        to={item.to}
+                        aria-label={item.label}
+                        className="group relative flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
+                      >
+                        <item.icon
+                          className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
+                          aria-hidden
+                        />
+                        {needsAttention && (
+                          <span
+                            aria-hidden
+                            className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-status-warning"
+                          />
+                        )}
+                      </Link>
+                    </Tooltip>
+                  ) : (
+                    <Link
+                      key={item.to}
+                      to={item.to}
+                      className="group flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-surface-3 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_var(--color-hairline)]"
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <item.icon
+                          className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
+                          aria-hidden
+                        />
+                        <span className="truncate">{item.label}</span>
+                      </span>
+                      {needsAttention && (
+                        <span
+                          aria-hidden
+                          className="size-1.5 shrink-0 rounded-full bg-status-warning"
+                        />
+                      )}
+                    </Link>
+                  )
+                  return link
+                })}
+              </div>
+            ))}
+          </nav>
+
+          <UpdateBadge collapsed={effectiveCollapsed} />
+        </div>
       </div>
     </aside>
   )
