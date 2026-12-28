@@ -59,27 +59,27 @@ export const NAV = [
   },
   {
     to: '/data',
-    group: 'Research',
+    group: 'Laboratory',
     label: 'Data Explorer',
     icon: DatabaseIcon,
   },
   {
     to: '/labs',
-    group: 'Research',
+    group: 'Laboratory',
     label: 'Research Labs',
     icon: FlaskConicalIcon,
     tabs: LAB_TABS,
   },
   {
     to: '/tools',
-    group: 'Research',
+    group: 'Laboratory',
     label: 'Tools',
     icon: WrenchIcon,
     tabs: TOOL_TABS,
   },
   {
     to: '/sandbox',
-    group: 'Research',
+    group: 'Laboratory',
     label: 'Alpha Chatbox',
     icon: BotMessageSquareIcon,
   },
@@ -117,7 +117,7 @@ export const NAV = [
   {
     to: '/sync',
     group: 'BRAIN',
-    label: 'Sync',
+    label: 'Sync Datasets',
     icon: RefreshCwIcon,
   },
   {

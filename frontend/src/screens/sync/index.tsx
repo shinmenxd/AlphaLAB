@@ -13,7 +13,7 @@ export function SyncScreen() {
   }
   return (
     <Page>
-      <PageHeader title="Sync" description="Download Data Fields from BRAIN" />
+      <PageHeader title="Sync Datasets" description="Download Data Fields from BRAIN" />
       <SyncHero scope={scope} onPick={open} />
       <RegionAgnosticHero scope={scope} onPick={open} />
     </Page>
