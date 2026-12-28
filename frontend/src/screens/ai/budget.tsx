@@ -13,6 +13,7 @@ interface KeyModelRow {
   model: LLMModel
   allowed: number
   remaining: number
+  remainingMinute: number
   tokens: number
 }
 
@@ -46,6 +47,7 @@ export function Budget() {
             model: m,
             allowed: k.dailyLimit === null ? m.rpd : Math.min(k.dailyLimit, m.rpd),
             remaining: k.remainingToday[m.id] ?? 0,
+            remainingMinute: k.remainingMinute?.[m.id] ?? m.rpm,
             tokens: usage.reduce((s, u) => s + u.tokens, 0),
           }
         }),
@@ -74,7 +76,7 @@ export function Budget() {
         <div className="flex w-full items-center gap-2">
           <Progress
             className="flex-1"
-            value={r.remaining / r.allowed}
+            value={r.allowed ? r.remaining / r.allowed : null}
             label={`${r.model.id} requests left`}
           />
           <span className="num shrink-0 text-body-compact text-ink-muted">
@@ -85,10 +87,10 @@ export function Budget() {
     },
     {
       key: 'rpm',
-      header: 'Per Minute',
-      width: '90px',
+      header: 'Left this minute',
+      width: '130px',
       align: 'right',
-      cell: (r) => fmt.int(r.model.rpm),
+      cell: (r) => `${fmt.int(r.remainingMinute)} / ${fmt.int(r.model.rpm)}`,
     },
     {
       key: 'tokens',

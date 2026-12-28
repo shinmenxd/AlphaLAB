@@ -48,6 +48,7 @@ export function Providers() {
           <div className="flex min-w-0 flex-col gap-1.5">
             <span className="text-title text-ink">{p.label}</span>
             {p.id === data.default && <Badge className="w-fit">Recommended</Badge>}
+            {!p.requiresKey && <Badge className="w-fit">No key needed</Badge>}
             {p.paid && (
               <Badge tone="outline" className="w-fit">
                 Billed to you
@@ -61,10 +62,18 @@ export function Providers() {
         <div className="flex flex-wrap items-center gap-2 text-body-compact">
           {keys.isPending ? null : keyCount > 0 ? (
             <Badge>
-              <span className="num">{fmt.int(keyCount)}</span> {keyCount === 1 ? 'Key' : 'Keys'}
+              {p.requiresKey ? (
+                <>
+                  <span className="num">{fmt.int(keyCount)}</span> {keyCount === 1 ? 'Key' : 'Keys'}
+                </>
+              ) : (
+                'Connected'
+              )}
             </Badge>
           ) : (
-            <span className="text-ink-subtle">No key yet</span>
+            <span className="text-ink-subtle">
+              {p.requiresKey ? 'No key yet' : 'Not connected'}
+            </span>
           )}
           {modelCount > 0 ? (
             <span className="text-ink-subtle">
@@ -103,7 +112,7 @@ const PRESET_ENDPOINTS = [
   {
     id: 'ollama',
     label: 'Ollama (Local)',
-    baseUrl: 'http://localhost:11434/v1',
+    baseUrl: 'http://127.0.0.1:11434/v1',
     model: 'qwen2.5-coder:14b',
   },
   {
@@ -121,6 +130,7 @@ const PRESET_ENDPOINTS = [
 ] as const
 
 function LocalThirdPartyConnect() {
+  const invalidate = useInvalidateKeys()
   // Only non-secret connection details may live in localStorage. The API
   // key itself is stored server-side, encrypted at rest; older versions
   // kept it in localStorage, so a legacy value is migrated to the server
@@ -143,7 +153,7 @@ function LocalThirdPartyConnect() {
   const initialBaseUrl =
     saved?.baseUrl && !saved.baseUrl.includes('freemodel.in')
       ? saved.baseUrl
-      : 'http://localhost:11434/v1'
+      : 'http://127.0.0.1:11434/v1'
   const initialModel = saved?.model ?? 'qwen2.5-coder:14b'
   const legacyApiKey = saved?.apiKey ?? ''
 
@@ -212,6 +222,7 @@ function LocalThirdPartyConnect() {
       if (apiKey) setHasSavedKey(true)
       setApiKey('')
       setConnected(true)
+      invalidate()
       toast.success('Connected to Local / 3rd-Party AI Provider', {
         description: `${baseUrl} (${model || 'default'})`,
       })
@@ -263,7 +274,7 @@ function LocalThirdPartyConnect() {
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         <Field label="Base URL">
           <Input
-            placeholder="http://localhost:11434/v1"
+            placeholder="http://127.0.0.1:11434/v1"
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
           />
@@ -312,12 +323,20 @@ function AddKeyDialog({
   const models = useModels()
   const [key, setKey] = useState('')
   const [label, setLabel] = useState('')
+  const [baseUrl, setBaseUrl] = useState('')
   const [cap, setCap] = useState(DEFAULT_CAP)
   const [added, setAdded] = useState<LLMKey | null>(null)
   const [saves, setSaves] = useState(0)
   const setUp = (models.data?.models ?? []).filter((m) => m.provider === provider?.id)
 
+  useEffect(() => {
+    setBaseUrl(provider?.baseUrl ?? '')
+  }, [provider?.baseUrl])
+
   const paid = provider?.paid ?? false
+  const keyless = provider !== null && !provider.requiresKey
+  const keyReady = keyless || key.trim().length > 0
+  const baseReady = provider?.id !== 'custom' || baseUrl.trim().length > 0
   const capped = Number.parseInt(cap, 10)
   const capReady = !paid || (Number.isFinite(capped) && capped >= 1)
 
@@ -328,12 +347,14 @@ function AddKeyDialog({
         label: label.trim() || null,
         provider: p.id,
         daily_limit: p.paid ? capped : null,
+        base_url: baseUrl.trim() && baseUrl.trim() !== p.baseUrl ? baseUrl.trim() : null,
+        model: !p.requiresKey && p.models.length > 0 ? (p.models[0] ?? null) : null,
       }),
     onSuccess: (result, p) => {
       setAdded(result)
       setKey('')
       setLabel('')
-      toast.success(`Added ${p.label} Key ${result.hint}`)
+      toast.success(p.requiresKey ? `Added ${p.label} Key ${result.hint}` : `Connected ${p.label}`)
       invalidate()
     },
   })
@@ -341,6 +362,7 @@ function AddKeyDialog({
   const reset = () => {
     setKey('')
     setLabel('')
+    setBaseUrl(provider?.baseUrl ?? '')
     setCap(DEFAULT_CAP)
     setAdded(null)
     setSaves(0)
@@ -356,7 +378,13 @@ function AddKeyDialog({
       open={provider !== null}
       onOpenChange={(open) => !open && close()}
       className="max-w-2xl"
-      title={provider ? `Add a ${provider.label} Key` : 'Add a Key'}
+      title={
+        provider
+          ? provider.requiresKey
+            ? `Add a ${provider.label} Key`
+            : `Connect ${provider.label}`
+          : 'Add a Key'
+      }
       footer={
         added ? (
           <>
@@ -377,9 +405,9 @@ function AddKeyDialog({
               type="submit"
               form="llm-add-key"
               loading={add.isPending}
-              disabled={!key.trim() || !capReady}
+              disabled={!keyReady || !baseReady || !capReady}
             >
-              Add Key
+              {keyless ? 'Connect' : 'Add Key'}
             </Button>
           </>
         )
@@ -388,9 +416,15 @@ function AddKeyDialog({
       {provider &&
         (added ? (
           <div className="flex flex-col gap-4">
-            <Notice title="Key added">
-              {provider.label} Key <span className="num text-ink">{added.hint}</span>
-              {added.label && <> labelled “{added.label}”</>} is in the pool.{' '}
+            <Notice title={provider.requiresKey ? 'Key added' : 'Connected'}>
+              {provider.requiresKey ? (
+                <>
+                  {provider.label} Key <span className="num text-ink">{added.hint}</span>
+                  {added.label && <> labelled “{added.label}”</>} is in the pool.{' '}
+                </>
+              ) : (
+                <>{provider.label} is connected. </>
+              )}
               {setUp.length > 0 ? (
                 <>
                   Set up for {provider.label}:{' '}
@@ -414,19 +448,42 @@ function AddKeyDialog({
             className="flex flex-col gap-4"
             onSubmit={(e) => {
               e.preventDefault()
-              if (key.trim()) add.mutate(provider)
+              if (keyReady && baseReady) add.mutate(provider)
             }}
           >
-            {provider.paid && <Notice tone="warn">{provider.tierNote}</Notice>}
-            <Button
-              variant="secondary"
-              className="w-fit"
-              render={<a href={provider.onboardingUrl} target="_blank" rel="noopener noreferrer" />}
+            {(provider.paid || keyless) && (
+              <Notice tone={provider.paid ? 'warn' : 'info'}>{provider.tierNote}</Notice>
+            )}
+            {provider.onboardingUrl && (
+              <Button
+                variant="secondary"
+                className="w-fit"
+                render={
+                  <a href={provider.onboardingUrl} target="_blank" rel="noopener noreferrer" />
+                }
+              >
+                {keyless
+                  ? `Get ${provider.label}`
+                  : provider.paid
+                    ? `Get a ${provider.label} Key`
+                    : `Get a free ${provider.label} Key`}
+                <ExternalLinkIcon />
+              </Button>
+            )}
+            <Field
+              label="Base URL"
+              hint="The provider's endpoint. Change it only for a proxy or a self-hosted server."
             >
-              {provider.paid ? `Get a ${provider.label} Key` : `Get a free ${provider.label} Key`}
-              <ExternalLinkIcon />
-            </Button>
-            <Field label="API Key">
+              <Input
+                className="num"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={provider.baseUrl || 'https://…/v1'}
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+              />
+            </Field>
+            <Field label={keyless ? 'API Key (optional)' : 'API Key'}>
               <Input
                 type="password"
                 autoComplete="off"

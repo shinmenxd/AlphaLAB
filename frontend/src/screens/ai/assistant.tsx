@@ -139,8 +139,8 @@ export function Assistant({ threadId }: { threadId: number | null }) {
     return (
       <Panel>
         <Empty title="The assistant needs a Key">
-          Add a free Key from any provider. It takes a minute, needs no card, and lets you describe
-          an idea in your own words and get back real data fields.{' '}
+          Add a free Key from any provider, or connect a local Ollama with no key at all. It lets
+          you describe an idea in your own words and get back real data fields.{' '}
           <Link to="/ai/$tab" params={{ tab: 'providers' }} className={LINK}>
             Choose a provider
           </Link>

@@ -59,12 +59,13 @@ export function ModelSetupForm({
     staleTime: 5 * 60 * 1000,
   })
   const [id, setId] = useState(model?.id ?? '')
-  const [rpm, setRpm] = useState(model ? String(model.rpm) : '')
-  const [rpd, setRpd] = useState(model ? String(model.rpd) : '')
+  const [rpm, setRpm] = useState(model ? String(model.rpm) : String(provider.defaultRpm))
+  const [rpd, setRpd] = useState(model ? String(model.rpd) : String(provider.defaultRpd))
   const [maxTokens, setMaxTokens] = useState(model?.maxPromptTokens?.toString() ?? '')
   const [timeZone, setTimeZone] = useState(
     model?.resetTimezone ??
       models.data?.models.find((m) => m.provider === provider.id)?.resetTimezone ??
+      provider.resetTimezone ??
       DEFAULT_TIME_ZONE,
   )
 
@@ -174,17 +175,20 @@ export function ModelSetupForm({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <p className="min-w-60 flex-1 text-body-compact text-pretty text-ink-muted">
             Copy this model's limits from your {provider.label} account. AlphaLAB stops each Key at
-            them, so it never walks into the provider's own wall.
+            them, so it never walks into the provider's own wall. The prefilled values are local
+            guardrails until you replace them.
           </p>
-          <Button
-            variant="secondary"
-            size="sm"
-            className="shrink-0"
-            render={<a href={provider.limitsUrl} target="_blank" rel="noopener noreferrer" />}
-          >
-            {provider.label} Rate Limits
-            <ExternalLinkIcon />
-          </Button>
+          {provider.limitsUrl && (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="shrink-0"
+              render={<a href={provider.limitsUrl} target="_blank" rel="noopener noreferrer" />}
+            >
+              {provider.label} Rate Limits
+              <ExternalLinkIcon />
+            </Button>
+          )}
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field

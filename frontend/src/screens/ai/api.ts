@@ -7,16 +7,36 @@ type Schemas = components['schemas']
 
 export type LLMModel = Schemas['ModelInfo']
 export type LLMModels = Schemas['LLMModels']
-export type LLMProvider = Schemas['LLMProvider']
-export type LLMProvidersResponse = Schemas['LLMProviders']
-export type LLMKey = Schemas['LLMKey']
-export type LLMKeyStatus = Schemas['LLMKeyStatus']
+export type LLMProvider = Schemas['LLMProvider'] & {
+  baseUrl: string
+  models: string[]
+  requiresKey: boolean
+  kind: string
+  defaultRpm: number
+  defaultRpd: number
+  resetTimezone: string
+}
+export type LLMProvidersResponse = Omit<Schemas['LLMProviders'], 'providers'> & {
+  providers: LLMProvider[]
+}
+export type LLMKey = Schemas['LLMKey'] & {
+  baseUrl?: string | null
+  model?: string | null
+  remainingMinute?: Record<string, number>
+}
+export type LLMBudget = Schemas['LLMBudget'] & { remainingMinute?: number; usedToday?: number }
+export type LLMKeyStatus = Omit<Schemas['LLMKeyStatus'], 'keys' | 'budget'> & {
+  keys: LLMKey[]
+  budget: LLMBudget[]
+}
 
 export interface AddKeyRequest {
   key: string
   label?: string | null
   provider?: string
   daily_limit?: number | null
+  base_url?: string | null
+  model?: string | null
 }
 
 export type OfferedModels = Schemas['OfferedModels']
