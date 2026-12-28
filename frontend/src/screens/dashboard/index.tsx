@@ -9,7 +9,6 @@ import {
   LayersIcon,
   SendIcon,
 } from 'lucide-react'
-import { motion } from 'motion/react'
 import { type ReactNode, useMemo } from 'react'
 import { catalog } from '@/api/catalog'
 import { simulations, today } from '@/api/core'
@@ -418,84 +417,6 @@ export function DashboardScreen() {
   )
 }
 
-function PeekingMascot({ signedIn }: { signedIn: boolean }) {
-  return (
-    <motion.div
-      initial={{ y: 8, opacity: 0 }}
-      animate={{ y: 0, opacity: 1 }}
-      transition={{ duration: 0.25 }}
-      className="relative flex shrink-0 items-end select-none"
-      title={signedIn ? 'Cat waves Hi!' : 'AlphaLAB Cat'}
-    >
-      <svg viewBox="0 0 64 46" className="h-11 w-14 overflow-visible text-ink" aria-hidden>
-        <path
-          d="M15 45 C15 26, 20 18, 32 18 C44 18, 49 26, 49 45 Z"
-          fill="var(--color-surface-2)"
-          stroke="var(--color-hairline-strong)"
-          strokeWidth="1.6"
-        />
-        <path
-          d="M18 23 L14 8 L26 16 Z"
-          fill="var(--color-surface-2)"
-          stroke="var(--color-hairline-strong)"
-          strokeWidth="1.5"
-          strokeLinejoin="round"
-        />
-        <path
-          d="M46 23 L50 8 L38 16 Z"
-          fill="var(--color-surface-2)"
-          stroke="var(--color-hairline-strong)"
-          strokeWidth="1.5"
-          strokeLinejoin="round"
-        />
-        <path d="M18 20 L16 12 L23 16 Z" fill="var(--color-primary)" opacity="0.45" />
-        <path d="M46 20 L48 12 L41 16 Z" fill="var(--color-primary)" opacity="0.45" />
-        <circle cx="26" cy="27" r="2" fill="currentColor" />
-        <circle cx="38" cy="27" r="2" fill="currentColor" />
-        <polygon points="32,30 30,32.5 34,32.5" fill="var(--color-primary)" />
-        <path
-          d="M29 34 Q32 36.5 35 34"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.3"
-          strokeLinecap="round"
-          opacity="0.7"
-        />
-        <motion.g
-          style={{ transformOrigin: '51px 40px' }}
-          animate={signedIn ? { rotate: [0, -18, 12, -14, 0] } : { rotate: 0 }}
-          transition={
-            signedIn
-              ? { duration: 1.4, repeat: 2, repeatDelay: 4, ease: 'easeInOut' }
-              : { duration: 0.2 }
-          }
-        >
-          <ellipse
-            cx="54"
-            cy="33"
-            rx="5.2"
-            ry="6.5"
-            fill="var(--color-surface-3)"
-            stroke="var(--color-hairline-strong)"
-            strokeWidth="1.4"
-          />
-          <circle cx="54" cy="30" r="1.4" fill="var(--color-primary)" opacity="0.75" />
-        </motion.g>
-      </svg>
-      {signedIn && (
-        <motion.span
-          initial={{ opacity: 0, scale: 0.85 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.2, delay: 0.15 }}
-          className="-ml-2 mb-6 rounded-full border border-hairline bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-primary shadow-xs"
-        >
-          Hi!
-        </motion.span>
-      )}
-    </motion.div>
-  )
-}
-
 function WorkInFlight() {
   const liveSims = useLive((s) => s.simulations)
   const liveSync = useLive((s) => s.sync)
@@ -652,17 +573,14 @@ function Hero({ name, text }: { name?: string | null | undefined; text?: string 
 
   return (
     <header className="flex flex-wrap items-end justify-between gap-4 px-1 pt-2 pb-1">
-      <div className="flex items-end gap-3">
-        <PeekingMascot signedIn={Boolean(name)} />
-        <div className="flex flex-col gap-1 pb-0.5">
-          <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
-            {name ? `Welcome, ${name}` : 'Welcome'}
-          </h1>
-          <p className="text-pretty text-sm text-ink-subtle">
-            {cleanText ||
-              'WorldQuant BRAIN quarter standing · Live simulation quota & Genius metrics'}
-          </p>
-        </div>
+      <div className="flex flex-col gap-1">
+        <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
+          {name ? `Welcome, ${name}` : 'Welcome'}
+        </h1>
+        <p className="text-pretty text-sm text-ink-subtle">
+          {cleanText ||
+            'WorldQuant BRAIN quarter standing · Live simulation quota & Genius metrics'}
+        </p>
       </div>
       <div className="flex items-center gap-2.5 rounded-full border border-hairline bg-surface-1 px-3.5 py-1.5 text-caption text-ink-muted shadow-xs">
         <span className="size-2 shrink-0 rounded-full bg-pnl-positive" aria-hidden />

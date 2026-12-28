@@ -5,6 +5,11 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## [1.2.6] - 2026-12-28
+
+### Changed
+- Removed the cat mascot from the Dashboard header while keeping all smooth UI transitions, `NumberTicker`, `ActivityRibbon`, and loader animations intact.
+
 ## [1.2.5] - 2026-12-28
 
 ### Fixed
