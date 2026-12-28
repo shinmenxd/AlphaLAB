@@ -201,6 +201,7 @@ pub enum ApplyOutcome {
     RestartNeeded,
     /// An external silent installer was spawned to update and relaunch after
     /// this process exits.
+    #[cfg(windows)]
     ExternalInstallerLaunched,
 }
 
@@ -436,6 +437,7 @@ pub fn apply_pending_update_on_startup() -> bool {
                 false
             }
         },
+        #[cfg(windows)]
         Ok(ApplyOutcome::ExternalInstallerLaunched) => true,
         Ok(ApplyOutcome::NothingToDo) => false,
         Err(err) => {
