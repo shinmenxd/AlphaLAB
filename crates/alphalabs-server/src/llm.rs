@@ -28,6 +28,8 @@ pub enum ProviderKind {
     GeminiNative,
     /// `POST {base}/chat/completions` with a bearer key (or none, locally).
     OpenAiCompat,
+    /// Anthropic's `/v1/messages` API (`x-api-key` + `anthropic-version`).
+    Anthropic,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -50,13 +52,14 @@ pub struct ProviderPreset {
     /// real limits — the user copies those from the provider.
     pub default_rpm: i64,
     pub default_rpd: i64,
+    pub default_tpd: Option<i64>,
     pub reset_timezone: &'static str,
 }
 
 pub const PROVIDERS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "gemini",
-        label: "Google Gemini",
+        label: "Google AI Studio",
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         kind: ProviderKind::GeminiNative,
         paid: false,
@@ -66,13 +69,14 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         onboarding_url: "https://aistudio.google.com/apikey",
         tier_note: "Free tier available; no card needed.",
         models: &[
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
             "gemini-3-flash-preview",
-            "gemini-3.1-flash-lite-preview",
-            "gemini-flash-lite-latest",
-            "gemini-3.1-pro-preview",
+            "gemini-2.5-pro",
         ],
         default_rpm: 15,
         default_rpd: 1500,
+        default_tpd: Some(1_000_000),
         reset_timezone: "America/Los_Angeles",
     },
     ProviderPreset {
@@ -92,7 +96,25 @@ pub const PROVIDERS: &[ProviderPreset] = &[
             "openai/gpt-oss-120b",
         ],
         default_rpm: 30,
-        default_rpd: 1000,
+        default_rpd: 14400,
+        default_tpd: Some(500_000),
+        reset_timezone: "UTC",
+    },
+    ProviderPreset {
+        id: "cerebras",
+        label: "Cerebras",
+        base_url: "https://api.cerebras.ai/v1",
+        kind: ProviderKind::OpenAiCompat,
+        paid: false,
+        requires_key: true,
+        key_hint: "csk-...",
+        limits_url: "https://inference-docs.cerebras.ai/support/rate-limits",
+        onboarding_url: "https://cloud.cerebras.ai/",
+        tier_note: "Free tier available; fast inference.",
+        models: &["llama-3.3-70b", "qwen-3-32b", "llama3.1-8b"],
+        default_rpm: 30,
+        default_rpd: 14400,
+        default_tpd: Some(1_000_000),
         reset_timezone: "UTC",
     },
     ProviderPreset {
@@ -112,7 +134,70 @@ pub const PROVIDERS: &[ProviderPreset] = &[
             "deepseek/deepseek-chat-v3-0324:free",
         ],
         default_rpm: 20,
-        default_rpd: 50,
+        default_rpd: 200,
+        default_tpd: Some(500_000),
+        reset_timezone: "UTC",
+    },
+    ProviderPreset {
+        id: "nvidia",
+        label: "NVIDIA NIM",
+        base_url: "https://integrate.api.nvidia.com/v1",
+        kind: ProviderKind::OpenAiCompat,
+        paid: false,
+        requires_key: true,
+        key_hint: "nvapi-...",
+        limits_url: "https://build.nvidia.com/",
+        onboarding_url: "https://build.nvidia.com/settings/api-keys",
+        tier_note: "Free developer credits available.",
+        models: &[
+            "meta/llama-3.3-70b-instruct",
+            "qwen/qwen2.5-coder-32b-instruct",
+            "deepseek-ai/deepseek-r1",
+        ],
+        default_rpm: 40,
+        default_rpd: 1000,
+        default_tpd: Some(1_000_000),
+        reset_timezone: "UTC",
+    },
+    ProviderPreset {
+        id: "mistral",
+        label: "Mistral",
+        base_url: "https://api.mistral.ai/v1",
+        kind: ProviderKind::OpenAiCompat,
+        paid: false,
+        requires_key: true,
+        key_hint: "...",
+        limits_url: "https://docs.mistral.ai/deployment/laplateforme/tier/",
+        onboarding_url: "https://console.mistral.ai/api-keys/",
+        tier_note: "Free Experiment tier available.",
+        models: &[
+            "mistral-small-latest",
+            "codestral-latest",
+            "mistral-large-latest",
+        ],
+        default_rpm: 30,
+        default_rpd: 1000,
+        default_tpd: Some(1_000_000),
+        reset_timezone: "UTC",
+    },
+    ProviderPreset {
+        id: "huggingface",
+        label: "Hugging Face",
+        base_url: "https://router.huggingface.co/v1",
+        kind: ProviderKind::OpenAiCompat,
+        paid: false,
+        requires_key: true,
+        key_hint: "hf_...",
+        limits_url: "https://huggingface.co/docs/inference-providers/pricing",
+        onboarding_url: "https://huggingface.co/settings/tokens",
+        tier_note: "Free monthly inference credits available.",
+        models: &[
+            "Qwen/Qwen2.5-Coder-32B-Instruct",
+            "meta-llama/Llama-3.3-70B-Instruct",
+        ],
+        default_rpm: 30,
+        default_rpd: 1000,
+        default_tpd: Some(500_000),
         reset_timezone: "UTC",
     },
     ProviderPreset {
@@ -132,6 +217,7 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         // guardrails the user can lower or raise per model.
         default_rpm: 600,
         default_rpd: 100_000,
+        default_tpd: None,
         reset_timezone: "UTC",
     },
     ProviderPreset {
@@ -149,6 +235,25 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         models: &["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
         default_rpm: 60,
         default_rpd: 1000,
+        default_tpd: Some(2_000_000),
+        reset_timezone: "UTC",
+    },
+    ProviderPreset {
+        id: "anthropic",
+        label: "Anthropic Claude",
+        base_url: "https://api.anthropic.com/v1",
+        kind: ProviderKind::Anthropic,
+        paid: true,
+        requires_key: true,
+        key_hint: "sk-ant-...",
+        limits_url: "https://docs.anthropic.com/en/api/rate-limits",
+        onboarding_url: "https://console.anthropic.com/settings/keys",
+        tier_note: "Billed per use to your Anthropic account. AlphaLAB stops at the daily cap \
+                    you set for the key.",
+        models: &["claude-sonnet-4-20250514", "claude-3-5-haiku-latest"],
+        default_rpm: 50,
+        default_rpd: 1000,
+        default_tpd: Some(2_000_000),
         reset_timezone: "UTC",
     },
     ProviderPreset {
@@ -170,6 +275,7 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         ],
         default_rpm: 60,
         default_rpd: 1000,
+        default_tpd: Some(2_000_000),
         reset_timezone: "UTC",
     },
     ProviderPreset {
@@ -187,11 +293,12 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         models: &["deepseek-chat", "deepseek-reasoner"],
         default_rpm: 60,
         default_rpd: 1000,
+        default_tpd: Some(2_000_000),
         reset_timezone: "UTC",
     },
     ProviderPreset {
         id: "custom",
-        label: "Custom / local provider",
+        label: "Third-Party Provider",
         base_url: "",
         kind: ProviderKind::OpenAiCompat,
         paid: false,
@@ -200,10 +307,11 @@ pub const PROVIDERS: &[ProviderPreset] = &[
         limits_url: "",
         onboarding_url: "",
         tier_note: "Any OpenAI-compatible endpoint: LM Studio, a self-hosted server, or \
-                    another provider's compatible API. Set its base URL when you connect.",
+                    a third-party provider's compatible API. Set its base URL and API key to fetch models.",
         models: &[],
         default_rpm: 60,
         default_rpd: 10_000,
+        default_tpd: None,
         reset_timezone: "UTC",
     },
 ];
@@ -241,9 +349,11 @@ pub fn provider_json(p: &ProviderPreset) -> Value {
         "kind": match p.kind {
             ProviderKind::GeminiNative => "gemini",
             ProviderKind::OpenAiCompat => "openai-compatible",
+            ProviderKind::Anthropic => "anthropic",
         },
         "defaultRpm": p.default_rpm,
         "defaultRpd": p.default_rpd,
+        "defaultTokensPerDay": p.default_tpd,
         "resetTimezone": p.reset_timezone,
     })
 }
@@ -608,6 +718,21 @@ pub fn parse_gemini(value: &Value) -> Option<(String, i64)> {
         .as_i64()
         .unwrap_or(0);
     Some((text, tokens))
+}
+
+pub fn parse_anthropic(value: &Value) -> Option<(String, i64)> {
+    let text = value["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    if text.trim().is_empty() {
+        return None;
+    }
+    let in_tok = value["usage"]["input_tokens"].as_i64().unwrap_or(0);
+    let out_tok = value["usage"]["output_tokens"].as_i64().unwrap_or(0);
+    Some((text, in_tok + out_tok))
 }
 
 /// Model IDs from an OpenAI-compatible `GET /models` reply.

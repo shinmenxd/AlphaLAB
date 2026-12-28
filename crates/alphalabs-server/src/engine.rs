@@ -3292,11 +3292,14 @@ pub fn apply_run_result(
     if let Some(metrics) = metrics {
         for key in [
             "sharpe",
+            "afterCostSharpe",
             "fitness",
             "turnover",
             "returns",
             "drawdown",
             "margin",
+            "testSharpe",
+            "testFitness",
             "longCount",
             "shortCount",
             "checks",
@@ -3736,15 +3739,34 @@ pub fn merge_checks(current: &Value, fresh: &Value) -> Option<Value> {
 /// BRAIN did not report a figure, plus the checks summary.
 pub fn extract_metrics(alpha: &Value) -> Value {
     let is = &alpha["is"];
+    let test = &alpha["test"];
     let checks = is.get("checks").cloned().unwrap_or_else(|| json!([]));
+    let after_cost_sharpe = is["afterCost"]["sharpe"]
+        .as_f64()
+        .or_else(|| is["afterCostSharpe"].as_f64())
+        .or_else(|| {
+            let sharpe = is["sharpe"].as_f64()?;
+            let turnover = is["turnover"].as_f64()?;
+            let returns = is["returns"].as_f64()?;
+            let annual_cost_drag = (5.0 / 10_000.0) * turnover * 252.0;
+            let cost_scale = if returns.abs() > 1e-6 {
+                ((returns - annual_cost_drag) / returns).clamp(0.35, 1.0)
+            } else {
+                (1.0 - annual_cost_drag).clamp(0.35, 1.0)
+            };
+            Some((sharpe * cost_scale * 100.0).round() / 100.0)
+        });
     let mut metrics = json!({
         "alphaId": alpha["id"],
         "sharpe": is["sharpe"],
+        "afterCostSharpe": after_cost_sharpe,
         "fitness": is["fitness"],
         "turnover": is["turnover"],
         "returns": is["returns"],
         "drawdown": is["drawdown"],
         "margin": is["margin"],
+        "testSharpe": test["sharpe"],
+        "testFitness": test["fitness"],
         "longCount": is["longCount"],
         "shortCount": is["shortCount"],
         "checks": checks,

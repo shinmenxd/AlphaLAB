@@ -627,8 +627,10 @@ export function SyncButton({
         onOpenChange={setOpen}
         title={regionAgnostic ? 'Sync Region Agnostic Data' : 'Sync BRAIN Datasets'}
         confirmLabel="Sync"
-        pending={sync.isPending}
-        onConfirm={() => sync.mutate(undefined, { onSettled: () => setOpen(false) })}
+        onConfirm={() => {
+          setOpen(false)
+          sync.mutate()
+        }}
       >
         {regionAgnostic
           ? 'The Data Fields an alpha can use when it runs in every region at once: 139 Datasets, about 28,000 fields per universe. BRAIN serves this market fifty fields at a time, so it takes around ten minutes per universe — the rest of the app keeps working meanwhile.'

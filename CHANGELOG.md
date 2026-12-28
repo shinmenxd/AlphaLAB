@@ -5,6 +5,20 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## [1.2.5] - 2026-12-28
+
+### Fixed
+- **Quarterly Pyramid Distribution**: Computed current-quarter (`2026-Q4`) pyramid alpha counts directly from active quarter submissions so counts match BRAIN cell-for-cell, and added region filtering, metric sorting, After-Cost Sharpe, and Margin columns in the Submitted Alphas table.
+- **Persona Identity Verification Window**: Added a dedicated Tauri `open_persona` verification window (`540x780`) with cookie injection and WebView2 media permissions so camera checks succeed natively.
+- **Sync Matrix & Region-Agnostic Sync**: Pre-populated offered BRAIN markets immediately upon login, added real `ALL` (`LARGE`, `MEDIUM`, `SMALL`) catalog syncing, and dismissed sync confirmation modals immediately with live elapsed time and ETA progress.
+- **Live Session TTL & Value Factor**: Parsed BRAIN `token.expiry` for live session countdowns, expanded Consultant `valueFactor` / `leaderboard` probing, and filtered expired competitions with a 5-minute cache TTL.
+- **Lab Preview & Metrics**: Fixed Power Pool LLM call estimation (`ceil(simulations / 20)`), `afterCostSharpe`/`testSharpe`/`testFitness` propagation on simulation results, and default Tasks columns (`After-Cost Sharpe`, `Margin`, `Prod Correlation`, `Power Pool Correlation`).
+
+### Changed
+- **Pure Black Interface**: Set the canvas to pure black (`#000000`) with electric blue accents, removed light-mode toggles, combined Session/Simulations/Reset into one rounded header capsule, collapsed the Portfolio Fields filter by default, and added a peeking waving cat mascot alongside a **Work in Flight** panel on the Dashboard.
+- **Text & UI Scale Settings**: Added live Text Size (`85%`–`125%`) and UI Scale (`85%`–`120%`) controls with presets and a live preview inside Settings.
+- **Data Explorer & LLM Providers**: Added the `Underutilized` availability filter, daily token/request limits on provider cards, and a **Configure Third-Party Provider** workflow with live `/models` discovery.
+
 ## [1.2.4] - 2026-12-28
 
 ### Added

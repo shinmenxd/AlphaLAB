@@ -1,0 +1,1 @@
+export{t as PyramidsScreen}from"./pyramids-BOLRlrqP.js";

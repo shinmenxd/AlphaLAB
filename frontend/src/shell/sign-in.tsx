@@ -8,7 +8,6 @@ import { ApiError, errorMessage } from '@/api/http'
 import { cn } from '@/lib/cn'
 import { inDesktop, onMac, WindowControls } from '@/shell/desktop'
 import { AlphaLabLogo, AlphaLabMark } from '@/shell/logo'
-import { ThemePicker } from '@/shell/theme'
 import { UpdateBadge } from '@/shell/update'
 import AILoader from '@/ui/ai-loader'
 import { Button, Checkbox, ErrorNotice, Notice } from '@/ui/kit'
@@ -110,7 +109,6 @@ export function SignIn({
           )}
         >
           <UpdateBadge compact />
-          <ThemePicker />
           {inDesktop && !onMac && <WindowControls />}
         </header>
       )}

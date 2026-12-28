@@ -1,5 +1,5 @@
 import { useMutation } from '@tanstack/react-query'
-import { ExternalLinkIcon, PlugZapIcon, PlusIcon, ServerIcon } from 'lucide-react'
+import { ExternalLinkIcon, PlugZapIcon, PlusIcon, RefreshCwIcon, ServerIcon } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { toast } from 'sonner'
 import { http } from '@/api/http'
@@ -60,6 +60,11 @@ export function Providers() {
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-body-compact">
+          {p.defaultTokensPerDay != null ? (
+            <Badge tone="outline">~{fmt.compact(p.defaultTokensPerDay)} tok/day</Badge>
+          ) : p.defaultRpd > 0 ? (
+            <Badge tone="outline">{fmt.int(p.defaultRpd)} req/day</Badge>
+          ) : null}
           {keys.isPending ? null : keyCount > 0 ? (
             <Badge>
               {p.requiresKey ? (
@@ -163,6 +168,7 @@ function LocalThirdPartyConnect() {
   const [apiKey, setApiKey] = useState('')
   const [hasSavedKey, setHasSavedKey] = useState(false)
   const [connected, setConnected] = useState(saved?.connected ?? false)
+  const [fetchedModels, setFetchedModels] = useState<string[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -211,10 +217,40 @@ function LocalThirdPartyConnect() {
     // simply re-reads the server-side connection status.
   }, [initialPreset, initialBaseUrl, initialModel, legacyApiKey])
 
+  const fetchModels = useMutation({
+    mutationFn: () =>
+      llm.offered('custom', {
+        baseUrl: baseUrl.trim(),
+        ...(apiKey.trim() ? { key: apiKey.trim() } : {}),
+      }),
+    onSuccess: (res) => {
+      setFetchedModels(res.models)
+      if (!model.trim() && res.models[0]) {
+        setModel(res.models[0])
+      }
+      if (res.models.length > 0) {
+        toast.success(`Fetched ${res.models.length} models`)
+      } else {
+        toast.info('Endpoint responded with no model list; type a model ID manually.')
+      }
+    },
+    onError: () => {
+      toast.error('Could not fetch models from endpoint')
+    },
+  })
+
   const connect = useMutation({
     mutationFn: () =>
-      http.post<{ ok: boolean }>('/api/llm/custom-connect', { preset, baseUrl, model, apiKey }),
-    onSuccess: () => {
+      http.post<{ ok: boolean; models?: string[] }>('/api/llm/custom-connect', {
+        preset,
+        baseUrl,
+        model,
+        apiKey,
+      }),
+    onSuccess: (res) => {
+      if (Array.isArray(res.models) && res.models.length > 0) {
+        setFetchedModels(res.models)
+      }
       localStorage.setItem(
         'alpha-lab-custom-llm',
         JSON.stringify({ preset, baseUrl, model, connected: true }),
@@ -223,8 +259,8 @@ function LocalThirdPartyConnect() {
       setApiKey('')
       setConnected(true)
       invalidate()
-      toast.success('Connected to Local / 3rd-Party AI Provider', {
-        description: `${baseUrl} (${model || 'default'})`,
+      toast.success('Connected Third-Party Provider', {
+        description: `${baseUrl} (${model || 'auto'})`,
       })
     },
     onError: () => {
@@ -241,14 +277,12 @@ function LocalThirdPartyConnect() {
           </span>
           <div>
             <div className="flex items-center gap-2">
-              <h3 className="text-body font-semibold text-ink">
-                Kibo AI · Local &amp; 3rd-Party API Connect
-              </h3>
+              <h3 className="text-body font-semibold text-ink">Configure Third-Party Provider</h3>
               {connected && <Badge>Connected</Badge>}
             </div>
             <p className="text-caption text-ink-subtle">
-              Connect Ollama, LM Studio, or any local OpenAI-compatible endpoint for Alpha
-              generation.
+              Enter any OpenAI-compatible Base URL and API Key to fetch available models
+              automatically.
             </p>
           </div>
         </div>
@@ -274,16 +308,9 @@ function LocalThirdPartyConnect() {
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         <Field label="Base URL">
           <Input
-            placeholder="http://127.0.0.1:11434/v1"
+            placeholder="https://api.example.com/v1"
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
-          />
-        </Field>
-        <Field label="Model ID">
-          <Input
-            placeholder="qwen2.5-coder:14b"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
           />
         </Field>
         <Field label="API Key (optional for local)">
@@ -294,9 +321,53 @@ function LocalThirdPartyConnect() {
             onChange={(e) => setApiKey(e.target.value)}
           />
         </Field>
+        <Field label="Model ID">
+          <div className="flex items-center gap-2">
+            <Input
+              list="custom-provider-models"
+              placeholder="Fetch or enter model ID"
+              value={model}
+              onChange={(e) => setModel(e.target.value)}
+            />
+            <datalist id="custom-provider-models">
+              {fetchedModels.map((m) => (
+                <option key={m} value={m} />
+              ))}
+            </datalist>
+          </div>
+        </Field>
       </div>
 
+      {fetchedModels.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {fetchedModels.slice(0, 12).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => setModel(m)}
+              className={
+                model === m
+                  ? 'rounded-pill border border-primary bg-primary-subtle px-2.5 py-0.5 font-mono text-caption text-ink'
+                  : 'rounded-pill border border-hairline bg-surface-2 px-2.5 py-0.5 font-mono text-caption text-ink-muted hover:border-hairline-strong hover:text-ink'
+              }
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      )}
+
       <div className="flex items-center justify-end gap-2">
+        <Button
+          size="sm"
+          variant="secondary"
+          loading={fetchModels.isPending}
+          disabled={!baseUrl.trim()}
+          onClick={() => fetchModels.mutate()}
+        >
+          {!fetchModels.isPending && <RefreshCwIcon className="size-3.5" aria-hidden />}
+          Fetch Models
+        </Button>
         <Button
           size="sm"
           variant="primary"
@@ -305,7 +376,7 @@ function LocalThirdPartyConnect() {
           onClick={() => connect.mutate()}
         >
           <PlugZapIcon className="size-3.5" aria-hidden />
-          Connect Provider
+          Save &amp; Connect
         </Button>
       </div>
     </Panel>

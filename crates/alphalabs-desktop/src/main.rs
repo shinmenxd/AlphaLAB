@@ -44,6 +44,53 @@ async fn open_brain(app: tauri::AppHandle, url: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn open_persona(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let parsed: tauri::Url = url.parse().map_err(|e| format!("Invalid URL: {e}"))?;
+    let host = parsed.host_str().unwrap_or("");
+    let trusted = parsed.scheme() == "https"
+        && (host == "platform.worldquantbrain.com"
+            || host == "api.worldquantbrain.com"
+            || host == "withpersona.com"
+            || host.ends_with(".withpersona.com"));
+    if !trusted {
+        return Err("Only WorldQuant BRAIN or Persona verification URLs can open here".into());
+    }
+    if let Some(win) = app.get_webview_window("persona-view") {
+        let _ = win.navigate(parsed);
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    let cookie_script = alphalabs_server::brain_cookies_for_desktop()
+        .into_iter()
+        .filter(|(name, _)| !name.is_empty())
+        .map(|(name, value)| {
+            let n = serde_json::to_string(&format!(
+                "{name}={value}; path=/; domain=.worldquantbrain.com"
+            ))
+            .unwrap_or_else(|_| "\"\"".to_string());
+            format!("if (location.hostname.endsWith('worldquantbrain.com')) document.cookie = {n};")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut builder = WebviewWindowBuilder::new(&app, "persona-view", WebviewUrl::External(parsed))
+        .title("Persona Verification")
+        .inner_size(540.0, 780.0)
+        .min_inner_size(420.0, 620.0)
+        .center();
+    #[cfg(windows)]
+    {
+        builder = builder.additional_browser_args("--use-fake-ui-for-media-stream");
+    }
+    if !cookie_script.is_empty() {
+        builder = builder.initialization_script(&cookie_script);
+    }
+    builder.build().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn main() {
     // Apply a staged self-update before anything else starts; when one was
     // installed the new binary has already been relaunched, so exit here.
@@ -57,7 +104,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![open_brain])
+        .invoke_handler(tauri::generate_handler![open_brain, open_persona])
         .setup(|app| {
             let (tx, rx) = mpsc::channel::<Result<std::net::SocketAddr, String>>();
             std::thread::Builder::new()
@@ -97,7 +144,7 @@ fn main() {
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(960.0, 640.0)
                 .center()
-                .background_color(tauri::window::Color(9, 9, 13, 255));
+                .background_color(tauri::window::Color(0, 0, 0, 255));
 
             #[cfg(not(target_os = "macos"))]
             {

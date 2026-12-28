@@ -40,8 +40,10 @@ export function SyncAlphasButton() {
         onOpenChange={setOpen}
         title="Sync Alphas from BRAIN?"
         confirmLabel="Sync"
-        pending={sync.isPending}
-        onConfirm={() => sync.mutate()}
+        onConfirm={() => {
+          setOpen(false)
+          sync.mutate()
+        }}
       >
         Imports the Alphas created since the last sync, reading only the Alpha list. Runs in the
         background and spends no simulations.
@@ -130,6 +132,9 @@ export function AlphaCounts() {
                   </span>
                   <span className={cn(STAT, 'num shrink-0 text-ink')}>
                     {fmt.duration(t.elapsedSeconds)}
+                    {t.progress && t.progress > 0.03 && t.progress < 0.99 && t.elapsedSeconds > 0
+                      ? ` · ETA ~${fmt.duration((t.elapsedSeconds * (1 - t.progress)) / t.progress)}`
+                      : ''}
                   </span>
                 </span>
               </div>

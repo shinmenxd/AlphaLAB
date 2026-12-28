@@ -1,7 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useRouter, useRouterState } from '@tanstack/react-router'
 import { ArrowLeftIcon, ArrowRightIcon, ClockIcon, PauseIcon, ZapIcon } from 'lucide-react'
-import { type ReactNode, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { simulations, today } from '@/api/core'
 import type { Today } from '@/api/types'
 import { cn } from '@/lib/cn'
@@ -10,13 +10,11 @@ import { useCores, useLive } from '@/lib/live'
 import { coreBlocks } from '@/lib/matrix'
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
-import { STATUS } from '@/ui/kit'
 import { Tooltip } from '@/ui/overlay'
 import { inDesktop, onMac, WindowControls } from './desktop'
 import { NAV } from './nav'
 import { pausesOf } from './pause'
 import { AccountMenu } from './sidebar'
-import { ThemePicker } from './theme'
 import { UpdateBadge } from './update'
 
 function HistoryNav() {
@@ -111,7 +109,6 @@ export function Header({ you }: { you: Today['you'] }) {
         <PauseChip />
         <ConnectionNotice />
         <UpdateBadge compact />
-        <ThemePicker />
         <AccountMenu you={you} />
         {inDesktop && !onMac && <WindowControls />}
       </div>
@@ -317,75 +314,42 @@ function Clocks() {
   const { remaining, exact } = bar.data.simulations
 
   return (
-    <div className="flex items-center gap-2 text-body-compact text-ink-subtle">
-      <Clock
-        icon={<ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />}
-        label="Session"
-        hint="BRAIN Session Time To Live"
-        wide
-      >
-        <span
-          className={cn(
-            'num',
-            session !== null && session < 1800 ? 'text-status-warning' : 'text-ink',
-          )}
-        >
-          {fmt.countdown(session)}
+    <div className="flex h-7 items-center gap-2 rounded-full border border-hairline bg-surface-1 px-3 text-body-compact text-ink-subtle transition-colors hover:border-hairline-strong">
+      <Tooltip content="BRAIN Session Time To Live">
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />
+          <span className="max-sm:sr-only">Session</span>
+          <span
+            className={cn(
+              'num font-medium',
+              session !== null && session < 1800 ? 'text-status-warning' : 'text-ink',
+            )}
+          >
+            {fmt.countdown(session)}
+          </span>
         </span>
-      </Clock>
-      <Clock
-        icon={<ZapIcon className="size-3.5 text-primary" aria-hidden />}
-        label="left"
-        hint="Simulations Left in Today's Quota"
-        valueFirst
-      >
-        <span className="num font-medium text-ink">
-          {exact ? '' : '~'}
-          {fmt.int(remaining)}
+      </Tooltip>
+      <span className="h-3 w-px bg-hairline-strong" aria-hidden />
+      <Tooltip content="Simulations Left in Today's Quota">
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+          <ZapIcon className="size-3.5 text-primary" aria-hidden />
+          <span className="num font-semibold text-ink">
+            {exact ? '' : '~'}
+            {fmt.int(remaining)}
+          </span>
+          <span className="max-sm:sr-only">left</span>
         </span>
-      </Clock>
-      <Clock
-        icon={<ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />}
-        label="Reset"
-        hint="Simulation Quota Reset in"
-        wide
-      >
-        <span className="num text-ink">
-          {fmt.countdown(Math.max(0, bar.data.resetsInSeconds - elapsed))}
+      </Tooltip>
+      <span className="max-lg:hidden h-3 w-px bg-hairline-strong" aria-hidden />
+      <Tooltip content="Simulation Quota Reset in">
+        <span className="max-lg:hidden inline-flex items-center gap-1.5 whitespace-nowrap">
+          <ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />
+          <span>Reset</span>
+          <span className="num font-medium text-ink">
+            {fmt.countdown(Math.max(0, bar.data.resetsInSeconds - elapsed))}
+          </span>
         </span>
-      </Clock>
+      </Tooltip>
     </div>
   )
-}
-
-function Clock({
-  icon,
-  label,
-  hint,
-  valueFirst,
-  wide,
-  children,
-}: {
-  icon?: ReactNode
-  label: string
-  hint?: string
-  valueFirst?: boolean
-  wide?: boolean
-  children: ReactNode
-}) {
-  const name = <span className="max-sm:sr-only">{label}</span>
-  const body = (
-    <span
-      className={cn(
-        STATUS,
-        'bg-surface-1 transition-colors hover:border-hairline-strong',
-        wide && 'max-lg:hidden',
-      )}
-    >
-      {icon}
-      {valueFirst ? children : name}
-      {valueFirst ? name : children}
-    </span>
-  )
-  return hint ? <Tooltip content={hint}>{body}</Tooltip> : body
 }

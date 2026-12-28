@@ -14,6 +14,7 @@ export type LLMProvider = Schemas['LLMProvider'] & {
   kind: string
   defaultRpm: number
   defaultRpd: number
+  defaultTokensPerDay?: number | null
   resetTimezone: string
 }
 export type LLMProvidersResponse = Omit<Schemas['LLMProviders'], 'providers'> & {
@@ -93,8 +94,15 @@ export const llm = {
   setModel: (body: SetModelRequest) => http.put<LLMModel>('/api/llm/models', body),
   removeModel: (provider: string, model: string) =>
     http.del<void>(`/api/llm/models${qs({ provider, model })}`),
-  offered: (provider: string) =>
-    http.get<OfferedModels>(`/api/llm/providers/${encodeURIComponent(provider)}/models`),
+  offered: (provider: string, opts?: { baseUrl?: string; key?: string }) => {
+    const query = qs({
+      baseUrl: opts?.baseUrl || undefined,
+      key: opts?.key || undefined,
+    })
+    return http.get<OfferedModels>(
+      `/api/llm/providers/${encodeURIComponent(provider)}/models${query}`,
+    )
+  },
   keys: () => http.get<LLMKeyStatus>('/api/llm/keys'),
   addKey: (body: AddKeyRequest) => http.post<LLMKey>('/api/llm/keys', body),
   setEnabled: (id: number, enabled: boolean, dailyLimit?: number | null) =>

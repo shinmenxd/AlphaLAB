@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { GlobeIcon, MapPinIcon, SunriseIcon } from 'lucide-react'
+import { GlobeIcon, LeafIcon, MapPinIcon, SunriseIcon } from 'lucide-react'
 import { type ReactNode, useEffect } from 'react'
 import { type CatalogFacets, catalog } from '@/api/catalog'
 import { REGION_AGNOSTIC_REGION } from '@/api/platform'
@@ -92,6 +92,14 @@ export function AvailabilityFilters({
   return (
     <div role="group" aria-label="Availability" className="flex flex-wrap items-center gap-2">
       <span className="text-body-compact text-ink-subtle">Availability</span>
+      <Toggle
+        on={Boolean(filter.underutilized)}
+        icon={<LeafIcon />}
+        label="Underutilized"
+        count={counts?.underutilized}
+        title="Only Underutilized Fields in this market"
+        onClick={() => set({ underutilized: !filter.underutilized })}
+      />
       {offersAgnostic && (
         <Toggle
           on={Boolean(filter.region_agnostic)}

@@ -9,9 +9,10 @@ import {
   LoaderCircleIcon,
   type LucideIcon,
   RefreshCwIcon,
+  TypeIcon,
   XIcon,
 } from 'lucide-react'
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { type CSSProperties, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { create } from 'zustand'
 import { type Preferences, simulations, today, update } from '@/api/core'
@@ -26,6 +27,7 @@ import { Button, Chips, ErrorNotice, Input, Segmented, Skeleton, Switch } from '
 import { BACKDROP, Select } from '@/ui/overlay'
 import { MOD } from './desktop'
 import { HeaderCores } from './header'
+import { useUiScale } from './theme'
 import { useApplyUpdate, useUpdateStatus } from './update'
 
 export const useSettings = create<{
@@ -38,12 +40,13 @@ export const useSettings = create<{
 
 export const SETTINGS_SHORTCUT = `${MOD},`
 
-type SectionId = 'simulations' | 'tasks' | 'alphas' | 'updates'
+type SectionId = 'simulations' | 'tasks' | 'alphas' | 'appearance' | 'updates'
 
 const SECTIONS: { id: SectionId; label: string; icon: LucideIcon }[] = [
   { id: 'simulations', label: 'Simulations', icon: CpuIcon },
   { id: 'tasks', label: 'Tasks', icon: ListChecksIcon },
   { id: 'alphas', label: 'Alphas', icon: LayersIcon },
+  { id: 'appearance', label: 'Text & UI Scale', icon: TypeIcon },
   { id: 'updates', label: 'Updates', icon: RefreshCwIcon },
 ]
 
@@ -146,6 +149,7 @@ const ABOUT: Record<SectionId, string> = {
   tasks: 'What a new task in any lab or tool starts with.',
   alphas:
     'What is kept on this computer as Alphas come back from BRAIN, and which model writes their descriptions.',
+  appearance: 'Adjust text size and interface density across AlphaLAB with a live preview.',
   updates: 'How AlphaLAB finds and installs new versions.',
 }
 
@@ -161,7 +165,9 @@ function Section({ id }: { id: SectionId }) {
       <h2 className="pr-10 text-title font-medium text-ink">{title}</h2>
       <p className="text-body-compact text-ink-subtle">{ABOUT[id]}</p>
       <div className="mt-3 flex flex-col">
-        {saved.isError ? (
+        {id === 'appearance' ? (
+          <AppearanceRows />
+        ) : saved.isError ? (
           <ErrorNotice error={saved.error} title="Settings could not load" />
         ) : !current ? (
           <Skeleton className="h-14" label="Loading settings" />
@@ -176,6 +182,135 @@ function Section({ id }: { id: SectionId }) {
         )}
       </div>
     </section>
+  )
+}
+
+function AppearanceRows() {
+  const textScale = useUiScale((s) => s.textScale)
+  const uiScale = useUiScale((s) => s.uiScale)
+  const setTextScale = useUiScale((s) => s.setTextScale)
+  const setUiScale = useUiScale((s) => s.setUiScale)
+  const reset = useUiScale((s) => s.reset)
+  const presets = [
+    { label: 'Compact', text: 0.9, ui: 0.9 },
+    { label: 'Default', text: 1, ui: 1 },
+    { label: 'Comfortable', text: 1.1, ui: 1.05 },
+    { label: 'Large', text: 1.2, ui: 1.1 },
+  ]
+
+  return (
+    <>
+      <SettingRow
+        title="Presets"
+        description="Quickly switch text size and spacing density, or fine-tune with the sliders below."
+        control={() => (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {presets.map((p) => {
+              const active = Math.abs(textScale - p.text) < 0.02 && Math.abs(uiScale - p.ui) < 0.02
+              return (
+                <Button
+                  key={p.label}
+                  size="sm"
+                  variant={active ? 'primary' : 'secondary'}
+                  onClick={() => {
+                    setTextScale(p.text)
+                    setUiScale(p.ui)
+                  }}
+                >
+                  {p.label}
+                </Button>
+              )
+            })}
+            <Button size="sm" variant="ghost" onClick={reset}>
+              Reset
+            </Button>
+          </div>
+        )}
+      />
+      <SettingRow
+        title={`Text Size (${Math.round(textScale * 100)}%)`}
+        description="Controls font sizes across tables, sidebars, formulas, and KPI cards."
+        control={() => (
+          <div className="flex items-center gap-3">
+            <span className="num text-caption text-ink-subtle">85%</span>
+            <input
+              type="range"
+              aria-label="Text Size"
+              min={0.85}
+              max={1.25}
+              step={0.05}
+              value={textScale}
+              onChange={(e) => setTextScale(Number(e.currentTarget.value))}
+              className="w-40 cursor-pointer"
+            />
+            <span className="num text-caption text-ink-subtle">125%</span>
+          </div>
+        )}
+      />
+      <SettingRow
+        title={`UI Scale (${Math.round(uiScale * 100)}%)`}
+        description="Controls overall layout spacing, panel padding, and button density."
+        control={() => (
+          <div className="flex items-center gap-3">
+            <span className="num text-caption text-ink-subtle">85%</span>
+            <input
+              type="range"
+              aria-label="UI Scale"
+              min={0.85}
+              max={1.2}
+              step={0.05}
+              value={uiScale}
+              onChange={(e) => setUiScale(Number(e.currentTarget.value))}
+              className="w-40 cursor-pointer"
+            />
+            <span className="num text-caption text-ink-subtle">120%</span>
+          </div>
+        )}
+      />
+      <SettingRow
+        stacked
+        title="Live Preview"
+        description="Reflects your chosen Text Size and UI Scale immediately."
+        control={() => null}
+      >
+        <div
+          className="rounded-xl border border-hairline bg-canvas p-4"
+          style={
+            {
+              '--text-scale': String(textScale),
+              fontSize: `${13 * textScale * uiScale}px`,
+            } as CSSProperties
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div
+                className="font-semibold text-ink"
+                style={{ fontSize: `${15 * textScale * uiScale}px` }}
+              >
+                rank(ts_delta(close, 5))
+              </div>
+              <div
+                className="text-ink-subtle"
+                style={{ fontSize: `${12 * textScale * uiScale}px` }}
+              >
+                USA · Delay 1 · TOP3000 · Power Pool Candidate
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <div className="rounded-lg border border-hairline bg-surface-1 px-3 py-1.5 text-right">
+                <div className="text-[11px] text-ink-subtle">After-Cost Sharpe</div>
+                <div className="num font-semibold text-pnl-positive-text">2.14</div>
+              </div>
+              <div className="rounded-lg border border-hairline bg-surface-1 px-3 py-1.5 text-right">
+                <div className="text-[11px] text-ink-subtle">Margin</div>
+                <div className="num font-semibold text-ink">16.4 bps</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </SettingRow>
+    </>
   )
 }
 

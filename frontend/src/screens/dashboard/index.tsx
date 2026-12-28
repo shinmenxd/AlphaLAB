@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import {
+  ActivityIcon,
   ArrowUpRightIcon,
   AwardIcon,
   CalendarClockIcon,
@@ -8,17 +9,32 @@ import {
   LayersIcon,
   SendIcon,
 } from 'lucide-react'
+import { motion } from 'motion/react'
 import { type ReactNode, useMemo } from 'react'
-import { today } from '@/api/core'
+import { catalog } from '@/api/catalog'
+import { simulations, today } from '@/api/core'
 import type { components } from '@/api/generated'
 import { http } from '@/api/http'
 import { cn } from '@/lib/cn'
 import { fmt } from '@/lib/format'
+import { useLive } from '@/lib/live'
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
 import { PyramidsScreen } from '@/screens/pyramids'
+import { labTasks } from '@/screens/tasks/api'
 import { ActivityRibbon, sampleRibbonPoints } from '@/ui/activity-ribbon'
-import { ErrorNotice, LINK, Page, Panel, Progress, Skeleton, TEXT_TONE, type Tone } from '@/ui/kit'
+import AILoader from '@/ui/ai-loader'
+import {
+  Badge,
+  ErrorNotice,
+  LINK,
+  Page,
+  Panel,
+  Progress,
+  Skeleton,
+  TEXT_TONE,
+  type Tone,
+} from '@/ui/kit'
 import { NumberTicker } from '@/ui/number-ticker'
 import { GettingStarted } from './getting-started'
 import { LevelSection } from './level-section'
@@ -121,6 +137,7 @@ export function DashboardScreen() {
         level={genius.data?.geniusLevel ?? genius.data?.level}
         loading={genius.isPending}
       />
+      <WorkInFlight />
       {day.isError && <ErrorNotice error={day.error} title="Today's figures could not load" />}
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
@@ -401,6 +418,219 @@ export function DashboardScreen() {
   )
 }
 
+function PeekingMascot({ signedIn }: { signedIn: boolean }) {
+  return (
+    <motion.div
+      initial={{ y: 8, opacity: 0 }}
+      animate={{ y: 0, opacity: 1 }}
+      transition={{ duration: 0.25 }}
+      className="relative flex shrink-0 items-end select-none"
+      title={signedIn ? 'Cat waves Hi!' : 'AlphaLAB Cat'}
+    >
+      <svg viewBox="0 0 64 46" className="h-11 w-14 overflow-visible text-ink" aria-hidden>
+        <path
+          d="M15 45 C15 26, 20 18, 32 18 C44 18, 49 26, 49 45 Z"
+          fill="var(--color-surface-2)"
+          stroke="var(--color-hairline-strong)"
+          strokeWidth="1.6"
+        />
+        <path
+          d="M18 23 L14 8 L26 16 Z"
+          fill="var(--color-surface-2)"
+          stroke="var(--color-hairline-strong)"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M46 23 L50 8 L38 16 Z"
+          fill="var(--color-surface-2)"
+          stroke="var(--color-hairline-strong)"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+        <path d="M18 20 L16 12 L23 16 Z" fill="var(--color-primary)" opacity="0.45" />
+        <path d="M46 20 L48 12 L41 16 Z" fill="var(--color-primary)" opacity="0.45" />
+        <circle cx="26" cy="27" r="2" fill="currentColor" />
+        <circle cx="38" cy="27" r="2" fill="currentColor" />
+        <polygon points="32,30 30,32.5 34,32.5" fill="var(--color-primary)" />
+        <path
+          d="M29 34 Q32 36.5 35 34"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinecap="round"
+          opacity="0.7"
+        />
+        <motion.g
+          style={{ transformOrigin: '51px 40px' }}
+          animate={signedIn ? { rotate: [0, -18, 12, -14, 0] } : { rotate: 0 }}
+          transition={
+            signedIn
+              ? { duration: 1.4, repeat: 2, repeatDelay: 4, ease: 'easeInOut' }
+              : { duration: 0.2 }
+          }
+        >
+          <ellipse
+            cx="54"
+            cy="33"
+            rx="5.2"
+            ry="6.5"
+            fill="var(--color-surface-3)"
+            stroke="var(--color-hairline-strong)"
+            strokeWidth="1.4"
+          />
+          <circle cx="54" cy="30" r="1.4" fill="var(--color-primary)" opacity="0.75" />
+        </motion.g>
+      </svg>
+      {signedIn && (
+        <motion.span
+          initial={{ opacity: 0, scale: 0.85 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.2, delay: 0.15 }}
+          className="-ml-2 mb-6 rounded-full border border-hairline bg-surface-2 px-1.5 py-0.5 text-[10px] font-medium text-primary shadow-xs"
+        >
+          Hi!
+        </motion.span>
+      )}
+    </motion.div>
+  )
+}
+
+function WorkInFlight() {
+  const liveSims = useLive((s) => s.simulations)
+  const liveSync = useLive((s) => s.sync)
+  const simsQuery = useQuery({
+    queryKey: ['simulations', 'active'],
+    queryFn: () => simulations.active(),
+    enabled: liveSims === null,
+    refetchInterval: 4000,
+  })
+  const tasksQuery = useQuery({
+    queryKey: ['lab-tasks'],
+    queryFn: labTasks.list,
+    refetchInterval: 5000,
+  })
+  const syncProgress = useQuery({
+    queryKey: ['catalog', 'sync-progress'],
+    queryFn: () =>
+      http.get<{
+        status: string
+        totalMarkets: number
+        doneMarkets: number
+        currentMarket: string | null
+        elapsedSeconds: number
+        etaSeconds: number | null
+        percent: number
+      }>('/api/catalog/sync-progress'),
+    refetchInterval: 2500,
+  })
+  const scopes = useQuery({ queryKey: ['catalog', 'scopes'], queryFn: catalog.scopes })
+
+  const simRows = liveSims ?? simsQuery.data ?? []
+  const runningSlots = simRows.filter((s) => s.status === 'RUNNING').length
+  const queuedSims = simRows.filter((s) => s.status !== 'RUNNING').length
+  const runningTasks = (tasksQuery.data?.tasks ?? []).filter(
+    (t) => t.status === 'RUNNING' || t.status === 'QUEUED',
+  )
+  const sp = syncProgress.data
+  const syncing = sp?.status === 'RUNNING' || liveSync?.status === 'RUNNING'
+  const syncedMarketsCount = scopes.data?.length ?? 0
+
+  return (
+    <Panel
+      title="Work in Flight"
+      description="Live simulations, background research tasks, and catalog syncs currently active."
+      className="rounded-2xl"
+      actions={
+        <div className="flex items-center gap-2">
+          <Badge
+            tone={runningSlots > 0 || runningTasks.length > 0 || syncing ? 'profit' : 'neutral'}
+          >
+            {runningSlots > 0 || runningTasks.length > 0 || syncing ? 'Active' : 'Idle'}
+          </Badge>
+          <Link to="/matrix" className={TILE_LINK}>
+            Simulation Matrix
+          </Link>
+        </div>
+      }
+      bodyClassName="grid grid-cols-1 gap-3 p-4 sm:grid-cols-3 sm:p-5"
+    >
+      <div className="flex flex-col justify-between gap-2 rounded-xl border border-hairline bg-surface-2 px-3.5 py-3">
+        <div className="flex items-center justify-between gap-2 text-caption font-medium text-ink-subtle">
+          <span>BRAIN Simulations</span>
+          <ActivityIcon className="size-3.5 text-primary" aria-hidden />
+        </div>
+        <div className="flex items-baseline gap-2">
+          <span className="num text-xl font-semibold text-ink">{fmt.int(runningSlots)}</span>
+          <span className="text-caption text-ink-subtle">
+            running · <span className="num text-ink">{fmt.int(queuedSims)}</span> queued
+          </span>
+        </div>
+        <Link to="/matrix" className={cn(TILE_LINK, 'w-fit text-[11px]')}>
+          Inspect slots
+        </Link>
+      </div>
+
+      <div className="flex flex-col justify-between gap-2 rounded-xl border border-hairline bg-surface-2 px-3.5 py-3">
+        <div className="flex items-center justify-between gap-2 text-caption font-medium text-ink-subtle">
+          <span>Lab Tasks</span>
+          <CpuIcon className="size-3.5 text-primary" aria-hidden />
+        </div>
+        {runningTasks.length > 0 ? (
+          <div className="flex flex-col gap-1">
+            <AILoader
+              variant="dots"
+              label={`${runningTasks.length} ${runningTasks.length === 1 ? 'task' : 'tasks'} in queue`}
+              showElapsed
+            />
+            <span className="truncate text-[11px] text-ink-subtle">
+              {runningTasks[0]?.expression ?? runningTasks[0]?.lab ?? 'Running task'}
+            </span>
+          </div>
+        ) : (
+          <div className="flex items-baseline gap-2">
+            <span className="num text-xl font-semibold text-ink">0</span>
+            <span className="text-caption text-ink-subtle">tasks running</span>
+          </div>
+        )}
+        <Link to="/tasks" className={cn(TILE_LINK, 'w-fit text-[11px]')}>
+          Open Tasks
+        </Link>
+      </div>
+
+      <div className="flex flex-col justify-between gap-2 rounded-xl border border-hairline bg-surface-2 px-3.5 py-3">
+        <div className="flex items-center justify-between gap-2 text-caption font-medium text-ink-subtle">
+          <span>Catalog &amp; Alpha Sync</span>
+          <LayersIcon className="size-3.5 text-primary" aria-hidden />
+        </div>
+        {syncing && sp ? (
+          <div className="flex flex-col gap-1.5">
+            <AILoader
+              variant="bar"
+              label={`Syncing ${sp.currentMarket ?? 'catalog'}`}
+              showElapsed
+            />
+            <span className="num text-[11px] text-ink-subtle">
+              {sp.doneMarkets}/{sp.totalMarkets} markets · {sp.percent}%
+              {sp.etaSeconds != null ? ` · ETA ~${fmt.duration(sp.etaSeconds)}` : ''}
+            </span>
+          </div>
+        ) : (
+          <div className="flex items-baseline gap-2">
+            <span className="num text-xl font-semibold text-ink">
+              {fmt.int(syncedMarketsCount)}
+            </span>
+            <span className="text-caption text-ink-subtle">markets synced</span>
+          </div>
+        )}
+        <Link to="/sync" className={cn(TILE_LINK, 'w-fit text-[11px]')}>
+          Open Sync
+        </Link>
+      </div>
+    </Panel>
+  )
+}
+
 function Hero({ name, text }: { name?: string | null | undefined; text?: string }) {
   const now = useNow(1000)
   const dt = new Date(now)
@@ -415,16 +645,24 @@ function Hero({ name, text }: { name?: string | null | undefined; text?: string 
     minute: '2-digit',
     second: '2-digit',
   })
+  const cleanText = (text ?? '')
+    .replace(/\s*on the pure[- ]?rust engine\.?/gi, '')
+    .replace(/\s*Pure[- ]?Rust Axum backend active\.?/gi, '')
+    .trim()
 
   return (
     <header className="flex flex-wrap items-end justify-between gap-4 px-1 pt-2 pb-1">
-      <div className="flex flex-col gap-1">
-        <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
-          {name ? `Welcome, ${name}` : 'Welcome'}
-        </h1>
-        <p className="text-pretty text-sm text-ink-subtle">
-          {text || 'WorldQuant BRAIN quarter standing · Live simulation quota & Genius metrics'}
-        </p>
+      <div className="flex items-end gap-3">
+        <PeekingMascot signedIn={Boolean(name)} />
+        <div className="flex flex-col gap-1 pb-0.5">
+          <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
+            {name ? `Welcome, ${name}` : 'Welcome'}
+          </h1>
+          <p className="text-pretty text-sm text-ink-subtle">
+            {cleanText ||
+              'WorldQuant BRAIN quarter standing · Live simulation quota & Genius metrics'}
+          </p>
+        </div>
       </div>
       <div className="flex items-center gap-2.5 rounded-full border border-hairline bg-surface-1 px-3.5 py-1.5 text-caption text-ink-muted shadow-xs">
         <span className="size-2 shrink-0 rounded-full bg-pnl-positive" aria-hidden />

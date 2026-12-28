@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { ExternalLinkIcon, XIcon } from 'lucide-react'
+import { ArrowUpDownIcon, ExternalLinkIcon, XIcon } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { ALL_TIME, catalog, type PyramidSubmittedAlpha } from '@/api/catalog'
 import type { Scope } from '@/api/types'
@@ -68,6 +68,24 @@ const TOTAL_CELL = 'num h-8 text-center font-medium text-ink-muted'
 const SWATCH = 'h-4 w-6 shrink-0 rounded-xs border border-hairline-strong bg-pyramid-5'
 
 type View = 'multiplier' | 'alphas'
+type AlphaSortKey =
+  | 'dateSubmitted'
+  | 'sharpe'
+  | 'afterCostSharpe'
+  | 'fitness'
+  | 'turnover'
+  | 'returns'
+  | 'margin'
+
+const ALPHA_SORTS: { value: AlphaSortKey; label: string }[] = [
+  { value: 'dateSubmitted', label: 'Submitted Date' },
+  { value: 'sharpe', label: 'Sharpe' },
+  { value: 'afterCostSharpe', label: 'After-Cost Sharpe' },
+  { value: 'fitness', label: 'Fitness' },
+  { value: 'turnover', label: 'Turnover' },
+  { value: 'returns', label: 'Returns' },
+  { value: 'margin', label: 'Margin' },
+]
 
 const VIEWS: { value: View; label: string }[] = [
   { value: 'multiplier', label: 'Multiplier' },
@@ -244,6 +262,9 @@ export function PyramidsScreen() {
     delay: number
   } | null>(null)
   const [alphaSearch, setAlphaSearch] = useState('')
+  const [regionFilter, setRegionFilter] = useState<string>('ALL')
+  const [alphaSortKey, setAlphaSortKey] = useState<AlphaSortKey>('dateSubmitted')
+  const [alphaSortDesc, setAlphaSortDesc] = useState(true)
   const totalled = view === 'alphas'
   const needed = data?.alphasPerPyramid ?? 3
 
@@ -269,11 +290,25 @@ export function PyramidsScreen() {
     open({ region, delay, universe: market.universe, instrumentType: market.instrumentType })
   }
 
+  const regionChoices = useMemo(() => {
+    const regions = new Set<string>()
+    for (const a of data?.submittedAlphas ?? []) {
+      if (a.region) regions.add(a.region)
+    }
+    return [
+      { value: 'ALL', label: 'All Regions' },
+      ...[...regions].sort().map((r) => ({ value: r, label: r })),
+    ]
+  }, [data?.submittedAlphas])
+
   const visibleSubmittedAlphas = useMemo<PyramidSubmittedAlpha[]>(() => {
     const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '')
     const list = data?.submittedAlphas ?? []
     const q = alphaSearch.trim().toLowerCase()
-    return list.filter((alpha) => {
+    const filtered = list.filter((alpha) => {
+      if (regionFilter !== 'ALL' && alpha.region.toUpperCase() !== regionFilter.toUpperCase()) {
+        return false
+      }
       if (selectedCell) {
         const wantedCat = norm(selectedCell.categoryId)
         const wantedTag = `${selectedCell.region.toUpperCase()}/D${selectedCell.delay}`
@@ -302,7 +337,18 @@ export function PyramidsScreen() {
         (alpha.pyramids ?? []).some((p) => p.toLowerCase().includes(q))
       )
     })
-  }, [data?.submittedAlphas, selectedCell, alphaSearch])
+    return [...filtered].sort((a, b) => {
+      let cmp = 0
+      if (alphaSortKey === 'dateSubmitted') {
+        cmp = (a.dateSubmitted ?? '').localeCompare(b.dateSubmitted ?? '')
+      } else {
+        const va = a[alphaSortKey] ?? Number.NEGATIVE_INFINITY
+        const vb = b[alphaSortKey] ?? Number.NEGATIVE_INFINITY
+        cmp = va - vb
+      }
+      return alphaSortDesc ? -cmp : cmp
+    })
+  }, [data?.submittedAlphas, selectedCell, alphaSearch, regionFilter, alphaSortKey, alphaSortDesc])
 
   return (
     <Page>
@@ -561,13 +607,39 @@ export function PyramidsScreen() {
                   </span>
                 )}
               </div>
-              <Input
-                type="search"
-                value={alphaSearch}
-                onChange={(e) => setAlphaSearch(e.currentTarget.value)}
-                placeholder="Search ID, expression, region, pyramid..."
-                className="w-full sm:w-72"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                {regionChoices.length > 2 && (
+                  <Select
+                    label="Region"
+                    items={regionChoices}
+                    value={regionFilter}
+                    onChange={setRegionFilter}
+                  />
+                )}
+                <Select
+                  label="Sort by"
+                  items={ALPHA_SORTS}
+                  value={alphaSortKey}
+                  onChange={(next) => setAlphaSortKey(next as AlphaSortKey)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setAlphaSortDesc((d) => !d)}
+                  aria-label={alphaSortDesc ? 'Sort ascending' : 'Sort descending'}
+                  title={alphaSortDesc ? 'Descending (high to low)' : 'Ascending (low to high)'}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-md border border-hairline bg-surface-2 px-2.5 text-caption font-medium text-ink-muted transition-colors hover:border-hairline-strong hover:text-ink"
+                >
+                  <ArrowUpDownIcon className="size-3.5" aria-hidden />
+                  {alphaSortDesc ? 'Desc' : 'Asc'}
+                </button>
+                <Input
+                  type="search"
+                  value={alphaSearch}
+                  onChange={(e) => setAlphaSearch(e.currentTarget.value)}
+                  placeholder="Search ID, expression, region, pyramid..."
+                  className="w-full sm:w-64"
+                />
+              </div>
             </div>
 
             {visibleSubmittedAlphas.length === 0 ? (
@@ -585,9 +657,11 @@ export function PyramidsScreen() {
                       <th className="px-3 py-2">Market</th>
                       <th className="px-3 py-2">Pyramids</th>
                       <th className="px-3 py-2 text-right">Sharpe</th>
+                      <th className="px-3 py-2 text-right">After-Cost</th>
                       <th className="px-3 py-2 text-right">Fitness</th>
                       <th className="px-3 py-2 text-right">Turnover</th>
                       <th className="px-3 py-2 text-right">Returns</th>
+                      <th className="px-3 py-2 text-right">Margin</th>
                       <th className="px-3 py-2 text-right">Submitted</th>
                     </tr>
                   </thead>
@@ -631,6 +705,9 @@ export function PyramidsScreen() {
                         <td className="num px-3 py-2 text-right align-top">
                           {a.sharpe != null ? fmt.ratio(a.sharpe) : DASH}
                         </td>
+                        <td className="num px-3 py-2 text-right align-top text-pnl-positive-text">
+                          {a.afterCostSharpe != null ? fmt.ratio(a.afterCostSharpe) : DASH}
+                        </td>
                         <td className="num px-3 py-2 text-right align-top">
                           {a.fitness != null ? fmt.ratio(a.fitness) : DASH}
                         </td>
@@ -639,6 +716,9 @@ export function PyramidsScreen() {
                         </td>
                         <td className="num px-3 py-2 text-right align-top">
                           {a.returns != null ? fmt.pct(a.returns, 2) : DASH}
+                        </td>
+                        <td className="num px-3 py-2 text-right align-top">
+                          {a.margin != null ? fmt.bps(a.margin, 1) : DASH}
                         </td>
                         <td className="num px-3 py-2 text-right align-top whitespace-nowrap text-ink-subtle">
                           {a.dateSubmitted ? fmt.date(a.dateSubmitted) : DASH}

@@ -9,7 +9,9 @@ export type CatalogScopeRow = Schemas['CatalogScopeRow']
 export type CatalogSize = Schemas['CatalogSize']
 export type CatalogCounts = Schemas['CatalogCounts']
 export type CatalogStats = Schemas['CatalogStats']
-export type CatalogFacets = Schemas['CatalogFacets']
+export type CatalogFacets = Omit<Schemas['CatalogFacets'], 'availability'> & {
+  availability: Schemas['CatalogFacets']['availability'] & { underutilized?: number }
+}
 export type DataFieldRow = Schemas['DataFieldRow']
 export type FieldPage = Schemas['FieldPage']
 export type DataFieldDetail = Schemas['DataFieldDetail']
@@ -25,6 +27,8 @@ export interface PyramidSubmittedAlpha {
   type: string
   dateSubmitted: string | null
   sharpe: number | null
+  afterCostSharpe?: number | null
+  afterCostReturns?: number | null
   fitness: number | null
   turnover: number | null
   returns: number | null
@@ -55,6 +59,7 @@ export type FieldFilter = Omit<Partial<Schemas['FieldFilter']>, 'sort_by'> & {
   sort_by?: FieldSortKey
   /** Theme/tag substrings; every one must match. */
   themes?: string[]
+  underutilized?: boolean
 }
 
 /** One market in the local catalog: stored rows vs what BRAIN

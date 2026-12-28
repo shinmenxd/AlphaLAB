@@ -16,6 +16,12 @@ pub struct BrainAuthBody {
     pub user: Option<BrainUserRef>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    pub token: Option<BrainToken>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrainToken {
+    pub expiry: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

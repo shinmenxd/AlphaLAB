@@ -665,6 +665,12 @@ async fn prepare_server(
     if let Ok(auth_val) = state.brain.get_json::<Value>("/authentication").await
         && auth_val["user"]["id"].as_str().is_some()
     {
+        if let Some(exp) = auth_val["token"]["expiry"].as_f64().filter(|e| *e > 0.0) {
+            state
+                .brain
+                .set_session_expiry_secs(exp.round() as i64)
+                .await;
+        }
         if !saved.email.is_empty()
             && let Some(pw) = saved.password.clone().filter(|p| !p.is_empty())
         {
@@ -690,6 +696,7 @@ async fn prepare_server(
             || st.brain_datasets.read().await.is_empty()
             || st.brain_alphas.read().await.is_empty();
         tokio::spawn(async move {
+            let _ = seed_offered_markets(&st).await;
             if needs_full_catalog {
                 fetch_brain_account_data(&st).await;
             } else {
@@ -861,7 +868,7 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "resetsInSeconds": resets_in,
             "resetsAt": "midnight US Eastern",
             "engine": state.engine.status_json(&state).await,
-            "headline": format!("{sim_remaining} simulations remaining today on the pure-Rust engine.")
+            "headline": format!("{sim_remaining} simulations remaining today")
         },
         "assistant": {
             "keys": total_keys,
@@ -869,7 +876,7 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "requestsRemainingToday": requests_remaining,
             "budget": budget,
             "resetsInSeconds": budget_reset,
-            "headline": "Pure-Rust Axum backend active."
+            "headline": format!("{enabled_keys} enabled keys ready.")
         },
         "catalog": {
             "scope": primary_scope,
@@ -934,7 +941,7 @@ async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
         .into_iter()
         .next()
         .unwrap_or_else(|| quarter_bounds(2026, 4));
-    let submitted = {
+    let quarter_alphas: Vec<Value> = {
         let real = state.brain_alphas.read().await;
         real.iter()
             .filter(|a| {
@@ -944,19 +951,44 @@ async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
                         .and_then(|d| d.get(..10))
                         .is_some_and(|d| d >= start.as_str() && d <= end.as_str())
             })
-            .count()
+            .cloned()
+            .collect()
     };
-    let mut pyramids_formulated = 0usize;
-    let mut pyramids_started = 0usize;
-    let uid = state
-        .user_id
-        .read()
-        .await
-        .clone()
-        .unwrap_or_else(|| "self".into());
-    let cache_key = format!("pyramid_alphas:{uid}");
-    let pyramid_val = if *state.signed_in.read().await {
-        match state
+    let submitted = quarter_alphas.len();
+    let mut quarter_pyramid_counts: std::collections::HashMap<(String, String, i64), usize> =
+        std::collections::HashMap::new();
+    for a in &quarter_alphas {
+        let fallback_r = a["region"].as_str().unwrap_or("");
+        let fallback_d = a["delay"].as_i64().unwrap_or(1);
+        for p in extract_alpha_pyramids(a) {
+            let parts: Vec<&str> = p.split('/').collect();
+            if parts.len() >= 3 {
+                let r = parts[0].to_string();
+                let d = parts[1]
+                    .trim_start_matches('D')
+                    .parse::<i64>()
+                    .unwrap_or(fallback_d);
+                let cat_norm = normalize_pyramid_token(parts[2]);
+                *quarter_pyramid_counts.entry((cat_norm, r, d)).or_insert(0) += 1;
+            } else {
+                let cat_norm = normalize_pyramid_token(&p);
+                *quarter_pyramid_counts
+                    .entry((cat_norm, fallback_r.to_string(), fallback_d))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    let mut pyramids_formulated = quarter_pyramid_counts.values().filter(|&&c| c >= 3).count();
+    let mut pyramids_started = quarter_pyramid_counts.values().filter(|&&c| c >= 1).count();
+    if quarter_pyramid_counts.is_empty() && *state.signed_in.read().await {
+        let uid = state
+            .user_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| "self".into());
+        let cache_key = format!("pyramid_alphas:{uid}");
+        let pyramid_val = match state
             .brain
             .get_json::<Value>("/users/self/activities/pyramid-alphas")
             .await
@@ -966,20 +998,18 @@ async fn api_quarter(State(state): State<Arc<AppState>>) -> Json<Value> {
                 Some(v)
             }
             _ => state.sync.cache_get_json(&cache_key).await,
-        }
-    } else {
-        None
-    };
-    if let Some(v) = pyramid_val
-        && let Some(arr) = v["pyramids"].as_array()
-    {
-        for p in arr {
-            let cnt = p["alphaCount"].as_i64().unwrap_or(0);
-            if cnt >= 1 {
-                pyramids_started += 1;
-            }
-            if cnt >= 3 {
-                pyramids_formulated += 1;
+        };
+        if let Some(v) = pyramid_val
+            && let Some(arr) = v["pyramids"].as_array()
+        {
+            for p in arr {
+                let cnt = p["alphaCount"].as_i64().unwrap_or(0);
+                if cnt >= 1 {
+                    pyramids_started += 1;
+                }
+                if cnt >= 3 {
+                    pyramids_formulated += 1;
+                }
             }
         }
     }
@@ -1399,6 +1429,40 @@ async fn llm_dispatch(
                 .map_err(|e| format!("{label} response was not JSON: {e}"))?;
             let (text, tokens) = llm::parse_openai_compat(&value)
                 .ok_or_else(|| format!("{label} returned no text"))?;
+            let note = gemini_parts.map(|_| {
+                format!(
+                    "{label} was sent the text only; binary attachments need the Gemini \
+                     multimodal path"
+                )
+            });
+            Ok((text, tokens, note))
+        }
+        llm::ProviderKind::Anthropic => {
+            let url = format!("{}/messages", candidate.base_url);
+            let payload = json!({
+                "model": candidate.model.id,
+                "max_tokens": 4096,
+                "messages": [{ "role": "user", "content": prompt }],
+            });
+            let resp = state
+                .http
+                .post(&url)
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+                .timeout(timeout)
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| format!("{label} request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("{label} returned HTTP {}", resp.status()));
+            }
+            let value: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("{label} response was not JSON: {e}"))?;
+            let (text, tokens) =
+                llm::parse_anthropic(&value).ok_or_else(|| format!("{label} returned no text"))?;
             let note = gemini_parts.map(|_| {
                 format!(
                     "{label} was sent the text only; binary attachments need the Gemini \
@@ -2187,6 +2251,17 @@ async fn api_lab_task_top(
 async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
     let signed_in = *state.signed_in.read().await;
     let full_name = state.full_name.read().await.clone();
+    let mut expires_in = state.brain.session_expires_in_secs().await;
+    if signed_in
+        && expires_in.is_none()
+        && !cfg!(test)
+        && let Ok(auth_val) = state.brain.get_json::<Value>("/authentication").await
+        && let Some(exp) = auth_val["token"]["expiry"].as_f64().filter(|e| *e > 0.0)
+    {
+        let secs = exp.round() as i64;
+        state.brain.set_session_expiry_secs(secs).await;
+        expires_in = Some(secs);
+    }
     let (sim_limit, _, sim_remaining, exact, resets_in) = compute_simulation_quota(&state).await;
     let queued_count: u64 = state
         .lab_tasks
@@ -2199,7 +2274,7 @@ async fn api_today_bar(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "signedIn": signed_in,
         "fullName": if full_name.is_empty() { Value::Null } else { json!(full_name) },
-        "expiresInSeconds": null,
+        "expiresInSeconds": expires_in,
         "simulations": {
             "remaining": sim_remaining,
             "limit": sim_limit,
@@ -2484,10 +2559,19 @@ async fn api_llm_keys_check(
         .http
         .get(&url)
         .timeout(std::time::Duration::from_secs(8));
-    if llm::preset(&k.provider).map(|p| p.kind) == Some(llm::ProviderKind::GeminiNative) {
-        request = request.header("x-goog-api-key", &k.key);
-    } else if !k.key.trim().is_empty() {
-        request = request.bearer_auth(&k.key);
+    match llm::preset(&k.provider).map(|p| p.kind) {
+        Some(llm::ProviderKind::GeminiNative) => {
+            request = request.header("x-goog-api-key", &k.key);
+        }
+        Some(llm::ProviderKind::Anthropic) => {
+            request = request
+                .header("x-api-key", &k.key)
+                .header("anthropic-version", "2023-06-01");
+        }
+        _ if !k.key.trim().is_empty() => {
+            request = request.bearer_auth(&k.key);
+        }
+        _ => {}
     }
     match request.send().await {
         Ok(resp) if resp.status().is_success() => {
@@ -2571,7 +2655,6 @@ async fn api_llm_custom_connect(
             "error": "Secure key storage is unavailable (secret key file unreadable); nothing was saved."
         }));
     }
-    // The Ollama preset defaults to its usual local address.
     let base_url = req
         .base_url
         .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -2580,10 +2663,39 @@ async fn api_llm_custom_connect(
             (req.preset.as_deref() == Some("ollama"))
                 .then(|| "http://127.0.0.1:11434/v1".to_string())
         });
-    let model = req
+    let mut model = req
         .model
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty());
+    let mut effective_key = api_key.clone();
+    if effective_key.is_empty() {
+        let keys = state.llm_keys.read().await;
+        if let Some(existing) = keys.iter().find(|k| k.provider == "custom") {
+            effective_key = existing.key.clone();
+        }
+    }
+    let mut fetched_models: Vec<String> = Vec::new();
+    if let Some(ref base) = base_url
+        && !cfg!(test)
+    {
+        let url = format!("{base}/models");
+        let mut request = state
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(6));
+        if !effective_key.trim().is_empty() {
+            request = request.bearer_auth(&effective_key);
+        }
+        if let Ok(resp) = request.send().await
+            && resp.status().is_success()
+            && let Ok(val) = resp.json::<Value>().await
+        {
+            fetched_models = llm::parse_model_list(&val);
+            if model.is_none() {
+                model = fetched_models.first().cloned();
+            }
+        }
+    }
     {
         let mut keys = state.llm_keys.write().await;
         if let Some(existing) = keys.iter_mut().find(|k| k.provider == "custom") {
@@ -2591,8 +2703,6 @@ async fn api_llm_custom_connect(
             existing.base_url = base_url;
             existing.model = model.clone();
             existing.enabled = true;
-            // An empty key field means "keep the saved key" (the frontend no
-            // longer holds it, so it cannot send it back).
             if !api_key.is_empty() {
                 existing.hint = masked_hint(&api_key);
                 existing.key = api_key;
@@ -2602,7 +2712,7 @@ async fn api_llm_custom_connect(
             keys.push(StoredLlmKey {
                 id: next_id,
                 provider: "custom".into(),
-                label: Some("Custom / local provider".into()),
+                label: Some("Third-Party Provider".into()),
                 hint: if api_key.is_empty() {
                     "no key".into()
                 } else {
@@ -2620,10 +2730,13 @@ async fn api_llm_custom_connect(
         }
         save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
     }
+    for m_id in fetched_models.iter().take(8) {
+        ensure_model_config(&state, "custom", m_id).await;
+    }
     if let Some(model_id) = &model {
         ensure_model_config(&state, "custom", model_id).await;
     }
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true, "model": model, "models": fetched_models }))
 }
 
 async fn api_llm_models(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -2737,11 +2850,19 @@ async fn api_llm_models_del(
     StatusCode::NO_CONTENT
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ProviderModelsQuery {
+    base_url: Option<String>,
+    key: Option<String>,
+}
+
 /// Models a provider offers: the live list from a connected key when it
 /// answers, otherwise the preset's starter list (labelled by `source`).
 async fn api_llm_provider_models(
     State(state): State<Arc<AppState>>,
     Path(provider): Path<String>,
+    Query(query): Query<ProviderModelsQuery>,
 ) -> Json<Value> {
     let Some(preset) = llm::preset(&provider) else {
         return Json(json!({
@@ -2750,44 +2871,80 @@ async fn api_llm_provider_models(
             "source": "preset"
         }));
     };
-    let key = {
+    let saved_key = {
         let keys = state.llm_keys.read().await;
         keys.iter()
             .find(|k| k.enabled && k.provider == provider)
             .cloned()
     };
-    if let Some(k) = key {
-        let info = key_infos(std::slice::from_ref(&k)).into_iter().next();
-        if let Some(info) = info.filter(|i| !i.resolved_base_url().is_empty()) {
-            let url = format!("{}/models", info.resolved_base_url());
-            let mut request = state
-                .http
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(6));
-            if preset.kind == llm::ProviderKind::GeminiNative {
-                request = request.header("x-goog-api-key", &k.key);
-            } else if !k.key.trim().is_empty() {
-                request = request.bearer_auth(&k.key);
+    let query_base = query
+        .base_url
+        .as_deref()
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty());
+    let query_key = query
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+
+    let effective_base = query_base
+        .or_else(|| {
+            saved_key.as_ref().and_then(|k| {
+                key_infos(std::slice::from_ref(k))
+                    .into_iter()
+                    .next()
+                    .map(|i| i.resolved_base_url())
+                    .filter(|u| !u.is_empty())
+            })
+        })
+        .unwrap_or_else(|| preset.base_url.to_string());
+
+    let effective_key = query_key
+        .or_else(|| saved_key.map(|k| k.key))
+        .unwrap_or_default();
+
+    if !effective_base.is_empty()
+        && (!effective_key.is_empty() || provider == "ollama" || query.base_url.is_some())
+    {
+        let url = format!("{effective_base}/models");
+        let mut request = state
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(6));
+        match preset.kind {
+            llm::ProviderKind::GeminiNative => {
+                request = request.header("x-goog-api-key", &effective_key);
             }
-            if let Ok(resp) = request.send().await
-                && resp.status().is_success()
-                && let Ok(value) = resp.json::<Value>().await
+            llm::ProviderKind::Anthropic => {
+                request = request
+                    .header("x-api-key", &effective_key)
+                    .header("anthropic-version", "2023-06-01");
+            }
+            llm::ProviderKind::OpenAiCompat if !effective_key.trim().is_empty() => {
+                request = request.bearer_auth(&effective_key);
+            }
+            _ => {}
+        }
+        if let Ok(resp) = request.send().await
+            && resp.status().is_success()
+            && let Ok(value) = resp.json::<Value>().await
+        {
+            let mut listed = llm::parse_model_list(&value);
+            if listed.is_empty()
+                && let Some(rows) = value["models"].as_array()
             {
-                let mut listed = llm::parse_model_list(&value);
-                if listed.is_empty()
-                    && let Some(rows) = value["models"].as_array()
-                {
-                    // Gemini lists `models/{id}` names.
-                    listed = rows
-                        .iter()
-                        .filter_map(|r| r["name"].as_str())
-                        .map(|name| name.trim_start_matches("models/").to_string())
-                        .collect();
-                    listed.sort();
-                }
-                if !listed.is_empty() {
-                    return Json(json!({ "error": null, "models": listed, "source": "live" }));
-                }
+                // Gemini lists `models/{id}` names.
+                listed = rows
+                    .iter()
+                    .filter_map(|r| r["name"].as_str())
+                    .map(|name| name.trim_start_matches("models/").to_string())
+                    .collect();
+                listed.sort();
+            }
+            if !listed.is_empty() {
+                return Json(json!({ "error": null, "models": listed, "source": "live" }));
             }
         }
     }
@@ -3269,7 +3426,7 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
     if *state.signed_in.read().await {
         let mut all_comps: Vec<Value> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for page in 0..3 {
+        for page in 0..6 {
             let offset = page * 50;
             let path = format!("/competitions?limit=50&offset={offset}");
             match state.brain.get_json::<Value>(&path).await {
@@ -3296,12 +3453,23 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
             }
         }
         let mut enrolled_ids = std::collections::HashSet::new();
-        if let Ok(mine) = state
-            .brain
-            .get_json::<Value>("/users/self/competitions?limit=50&offset=0")
-            .await
-            && let Some(results) = mine.get("results").and_then(|v| v.as_array())
-        {
+        for page in 0..3 {
+            let offset = page * 50;
+            let Ok(mine) = state
+                .brain
+                .get_json::<Value>(&format!(
+                    "/users/self/competitions?limit=50&offset={offset}"
+                ))
+                .await
+            else {
+                break;
+            };
+            let Some(results) = mine.get("results").and_then(|v| v.as_array()) else {
+                break;
+            };
+            if results.is_empty() {
+                break;
+            }
             for c in results {
                 if let Some(id) = c["id"].as_str() {
                     enrolled_ids.insert(id.to_string());
@@ -3309,6 +3477,9 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
                         all_comps.push(c.clone());
                     }
                 }
+            }
+            if results.len() < 50 {
+                break;
             }
         }
         let uid = state
@@ -3318,21 +3489,33 @@ async fn api_competitions(State(state): State<Arc<AppState>>) -> Json<Value> {
             .clone()
             .unwrap_or_else(|| "self".into());
         let comp_cache_key = format!("competitions:{uid}");
+        let (today_str, _) = eastern_date_and_reset_secs();
         if !all_comps.is_empty() {
-            let enriched: Vec<Value> = all_comps
+            let mut enriched: Vec<Value> = all_comps
                 .into_iter()
                 .map(|mut c| {
                     let id = c["id"].as_str().unwrap_or("");
                     let status = c["status"].as_str().unwrap_or("");
+                    let end_date = c["endDate"].as_str().and_then(|d| d.get(..10));
+                    let not_expired = end_date.is_none_or(|d| d >= today_str.as_str());
                     let is_enrolled = enrolled_ids.contains(id) || status == "ACCEPTED";
-                    let is_ongoing = status != "COMPLETE" && status != "ENDED";
+                    let is_ongoing = status != "COMPLETE" && status != "ENDED" && not_expired;
                     if let Some(obj) = c.as_object_mut() {
-                        obj.entry("enrolled").or_insert(json!(is_enrolled));
-                        obj.entry("ongoing").or_insert(json!(is_ongoing));
+                        obj.insert("enrolled".into(), json!(is_enrolled));
+                        obj.insert("ongoing".into(), json!(is_ongoing));
                     }
                     c
                 })
                 .collect();
+            enriched.sort_by(|a, b| {
+                let oa = a["ongoing"].as_bool().unwrap_or(false);
+                let ob = b["ongoing"].as_bool().unwrap_or(false);
+                let ea = a["enrolled"].as_bool().unwrap_or(false);
+                let eb = b["enrolled"].as_bool().unwrap_or(false);
+                let da = a["endDate"].as_str().unwrap_or("");
+                let db = b["endDate"].as_str().unwrap_or("");
+                ob.cmp(&oa).then(eb.cmp(&ea)).then(db.cmp(da))
+            });
             state
                 .sync
                 .cache_set_json(&comp_cache_key, &json!(enriched))
@@ -3912,27 +4095,82 @@ fn unix_timestamp_string() -> String {
 }
 
 async fn api_vault_sync(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let job_id = start_job(&state, "alphas-sync", "Syncing alphas from BRAIN").await;
     if *state.signed_in.read().await {
-        fetch_brain_account_data(&state).await;
+        *state.sync_cancelled.write().await = false;
+        let st = state.clone();
+        let id = job_id.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            sync_alphas_only(&st).await;
+            let count = st.brain_alphas.read().await.len();
+            let elapsed = started.elapsed().as_secs();
+            update_job(
+                &st,
+                &id,
+                "done",
+                &format!("Synced {count} alphas in {elapsed}s"),
+                None,
+                Some(1.0),
+            )
+            .await;
+            st.engine
+                .emit("sync", json!({ "status": "COMPLETE", "alphas": count }));
+            tracing::info!(alphas = count, "vault sync completed");
+        });
+    } else {
+        update_job(
+            &state,
+            &job_id,
+            "failed",
+            "",
+            Some("Sign in to BRAIN to sync"),
+            None,
+        )
+        .await;
     }
     let count = state.brain_alphas.read().await.len();
-    state
-        .engine
-        .emit("sync", json!({ "status": "COMPLETE", "alphas": count }));
-    tracing::info!(alphas = count, "vault sync completed");
     Json(json!({
-        "taskId": "vault-sync",
+        "taskId": job_id,
         "since": unix_timestamp_string(),
         "alphas": count
     }))
 }
 
 async fn api_portfolio_sync(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let job_id = start_job(&state, "portfolio-sync", "Syncing submitted alphas").await;
     if *state.signed_in.read().await {
-        fetch_brain_account_data(&state).await;
+        *state.sync_cancelled.write().await = false;
+        let st = state.clone();
+        let id = job_id.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            sync_alphas_only(&st).await;
+            let count = st.brain_alphas.read().await.len();
+            let elapsed = started.elapsed().as_secs();
+            update_job(
+                &st,
+                &id,
+                "done",
+                &format!("Synced {count} alphas in {elapsed}s"),
+                None,
+                Some(1.0),
+            )
+            .await;
+        });
+    } else {
+        update_job(
+            &state,
+            &job_id,
+            "failed",
+            "",
+            Some("Sign in to BRAIN to sync"),
+            None,
+        )
+        .await;
     }
     Json(json!({
-        "taskId": "portfolio-sync"
+        "taskId": job_id
     }))
 }
 
@@ -5019,6 +5257,12 @@ async fn api_catalog_markets(State(state): State<Arc<AppState>>) -> CatalogResul
     let mut markets = catalog::markets(state.db.pool())
         .await
         .map_err(catalog_error)?;
+    if markets.len() < 4 && *state.signed_in.read().await && !cfg!(test) {
+        let _ = seed_offered_markets(&state).await;
+        markets = catalog::markets(state.db.pool())
+            .await
+            .map_err(catalog_error)?;
+    }
     let legacy = state.brain_markets.read().await;
     if markets.is_empty() && !legacy.is_empty() {
         // Synced by an older build: the cache is all we have.
@@ -5138,6 +5382,12 @@ async fn fetch_and_store_brain_session(
     let mut perms: Vec<String> = Vec::new();
 
     if let Some(body) = body_opt {
+        if let Some(exp) = body["token"]["expiry"].as_f64().filter(|e| *e > 0.0) {
+            state
+                .brain
+                .set_session_expiry_secs(exp.round() as i64)
+                .await;
+        }
         if let Some(uid) = body
             .get("user")
             .and_then(|u| u.get("id"))
@@ -5215,10 +5465,12 @@ async fn fetch_and_store_brain_session(
     state.engine.emit("session", json!({ "signedIn": true }));
     state.engine.clone().dispatch(state).await;
 
-    // Fetch real alphas, datasets, and fields from WorldQuant BRAIN in background
+    // Seed offered markets immediately so Sync shows all available markets on login,
+    // then sync account alphas in the background without blocking login.
     let st = state.clone();
     tokio::spawn(async move {
-        fetch_brain_account_data(&st).await;
+        let _ = seed_offered_markets(&st).await;
+        sync_alphas_only(&st).await;
     });
 }
 
@@ -5288,8 +5540,19 @@ fn map_brain_alpha(raw: &Value) -> Value {
     let status = raw["status"].as_str().unwrap_or("UNSUBMITTED");
     let submittable = status == "UNSUBMITTED" && !checks.is_empty() && !has_fail;
     let sharpe = is_stats["sharpe"].as_f64().unwrap_or(0.0);
+    let turnover = is_stats["turnover"].as_f64().unwrap_or(0.0);
     let drawdown = is_stats["drawdown"].as_f64().unwrap_or(0.0);
     let returns = is_stats["returns"].as_f64().unwrap_or(0.0);
+    let annual_cost_drag = (5.0 / 10_000.0) * turnover * 252.0;
+    let cost_scale = if returns.abs() > 1e-6 {
+        ((returns - annual_cost_drag) / returns).clamp(0.35, 1.0)
+    } else {
+        (1.0 - annual_cost_drag).clamp(0.35, 1.0)
+    };
+    let after_cost_sharpe = is_stats["afterCost"]["sharpe"]
+        .as_f64()
+        .unwrap_or_else(|| (sharpe * cost_scale * 100.0).round() / 100.0);
+    let after_cost_returns = (returns - annual_cost_drag).max(-1.0);
     let calmar = if drawdown.abs() > 1e-6 {
         (returns / drawdown * 100.0).round() / 100.0
     } else {
@@ -5334,8 +5597,10 @@ fn map_brain_alpha(raw: &Value) -> Value {
         "tags": raw["tags"],
         "pyramids": [],
         "sharpe": sharpe,
+        "afterCostSharpe": after_cost_sharpe,
+        "afterCostReturns": (after_cost_returns * 10000.0).round() / 10000.0,
         "fitness": is_stats["fitness"].as_f64().unwrap_or(0.0),
-        "turnover": is_stats["turnover"].as_f64().unwrap_or(0.0),
+        "turnover": turnover,
         "returns": returns,
         "drawdown": drawdown,
         "margin": is_stats["margin"].as_f64().unwrap_or(0.0),
@@ -5381,7 +5646,7 @@ fn resolve_choices(node: &Value, settings: &serde_json::Map<String, Value>) -> V
     vec![]
 }
 
-fn extract_offered_markets(opts: &Value) -> Vec<(String, i64, String)> {
+fn extract_offered_markets_all(opts: &Value, include_agnostic: bool) -> Vec<(String, i64, String)> {
     let mut children = opts["actions"]["POST"]["settings"]["children"]
         .as_object()
         .cloned()
@@ -5411,7 +5676,7 @@ fn extract_offered_markets(opts: &Value) -> Vec<(String, i64, String)> {
         let Some(region) = r_choice["value"].as_str().map(str::to_string) else {
             continue;
         };
-        if region == "ALL" {
+        if region == "ALL" && !include_agnostic {
             continue;
         }
         let mut with_region = base.clone();
@@ -5437,13 +5702,42 @@ fn extract_offered_markets(opts: &Value) -> Vec<(String, i64, String)> {
                 .and_then(|n| n.get("choices"))
                 .unwrap_or(&Value::Null);
             for u_choice in resolve_choices(univ_node, &with_delay) {
-                if let Some(univ) = u_choice["value"].as_str().map(str::to_string) {
+                if let Some(univ) = u_choice["value"].as_str().map(str::to_string)
+                    && !markets.contains(&(region.clone(), delay, univ.clone()))
+                {
                     markets.push((region.clone(), delay, univ));
                 }
             }
         }
     }
     markets
+}
+
+fn extract_offered_markets(opts: &Value) -> Vec<(String, i64, String)> {
+    extract_offered_markets_all(opts, false)
+}
+
+async fn seed_offered_markets(state: &Arc<AppState>) -> Vec<(String, i64, String)> {
+    let Ok(opts) = state.brain.options_json::<Value>("/simulations").await else {
+        return vec![];
+    };
+    let all = extract_offered_markets_all(&opts, true);
+    if !all.is_empty() {
+        let rows: Vec<Value> = all
+            .iter()
+            .map(|(r, d, u)| {
+                json!({
+                    "region": r,
+                    "delay": d,
+                    "universe": u,
+                    "instrument_type": "EQUITY",
+                    "state": "waiting",
+                })
+            })
+            .collect();
+        let _ = state.sync.seed_catalog_markets(&rows).await;
+    }
+    all.into_iter().filter(|(r, _, _)| r != "ALL").collect()
 }
 
 async fn refresh_account_snapshot(state: &Arc<AppState>) {
@@ -5521,6 +5815,402 @@ async fn refresh_account_snapshot(state: &Arc<AppState>) {
     }
 }
 
+fn item_has_underutilized(v: &Value) -> bool {
+    if v["underutilized"].as_bool() == Some(true) || v["isUnderutilized"].as_bool() == Some(true) {
+        return true;
+    }
+    for key in ["themes", "tags", "attributes"] {
+        if let Some(arr) = v[key].as_array()
+            && arr.iter().any(|t| {
+                t["name"]
+                    .as_str()
+                    .or_else(|| t["id"].as_str())
+                    .or_else(|| t.as_str())
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("underutil"))
+            })
+        {
+            return true;
+        }
+        if let Some(s) = v[key].as_str()
+            && s.to_ascii_lowercase().contains("underutil")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_theme_string(v: &Value) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["themes", "tags", "attributes"] {
+        if let Some(arr) = v[key].as_array() {
+            for t in arr {
+                if let Some(s) = t["name"]
+                    .as_str()
+                    .or_else(|| t["id"].as_str())
+                    .or_else(|| t.as_str())
+                {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed))
+                    {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+        } else if let Some(s) = v[key].as_str() {
+            for seg in s.split(',') {
+                let trimmed = seg.trim();
+                if !trimmed.is_empty() && !parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+                    parts.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if item_has_underutilized(v)
+        && !parts
+            .iter()
+            .any(|p| p.to_ascii_lowercase().contains("underutil"))
+    {
+        parts.push("Underutilized".to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+async fn sync_alphas_only(state: &Arc<AppState>) {
+    let uid = state
+        .user_id
+        .read()
+        .await
+        .clone()
+        .unwrap_or_else(|| "self".into());
+    if let (Ok(unsub), Ok(sub)) = tokio::join!(
+        state
+            .brain
+            .get_json::<Value>("/users/self/alphas?status=UNSUBMITTED&limit=1&offset=0"),
+        state
+            .brain
+            .get_json::<Value>("/users/self/alphas?status=ACTIVE&limit=1&offset=0"),
+    ) {
+        let u_cnt = unsub["count"].as_u64().unwrap_or(0);
+        let s_cnt = sub["count"].as_u64().unwrap_or(0);
+        if u_cnt > 0 || s_cnt > 0 {
+            state
+                .sync
+                .cache_set_json(
+                    &format!("alphas_counts:{uid}"),
+                    &json!({ "unsubmitted": u_cnt, "submitted": s_cnt }),
+                )
+                .await;
+        }
+    }
+
+    let mut all_alphas = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut had_error = false;
+
+    for query in [
+        "status=ACTIVE&order=-dateSubmitted",
+        "status=ACTIVE&type=SUPER&order=-dateSubmitted",
+        "status=UNSUBMITTED",
+    ] {
+        for page in 0..10 {
+            let offset = page * 100;
+            let path = format!("/users/self/alphas?{query}&limit=100&offset={offset}");
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(v) => {
+                    let Some(arr) = v["results"].as_array() else {
+                        break;
+                    };
+                    if arr.is_empty() {
+                        break;
+                    }
+                    for item in arr {
+                        let mapped = map_brain_alpha(item);
+                        if let Some(id) = mapped["alphaId"].as_str()
+                            && seen_ids.insert(id.to_string())
+                        {
+                            all_alphas.push(mapped);
+                        }
+                    }
+                    if arr.len() < 100 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(query, offset, error = %e, "alpha-only sync pagination stopped");
+                    had_error = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if !all_alphas.is_empty() {
+        let _ = state.sync.persist_alphas(&all_alphas).await;
+        if had_error {
+            let mut merged = all_alphas;
+            let existing = state.brain_alphas.read().await.clone();
+            for a in existing {
+                if let Some(id) = a["alphaId"].as_str()
+                    && seen_ids.insert(id.to_string())
+                {
+                    merged.push(a);
+                }
+            }
+            *state.brain_alphas.write().await = merged;
+        } else {
+            *state.brain_alphas.write().await = all_alphas;
+        }
+    }
+    refresh_account_snapshot(state).await;
+}
+
+async fn sync_region_agnostic_catalog(state: &Arc<AppState>) {
+    let sync_started = std::time::Instant::now();
+    let opts = state.brain.options_json::<Value>("/simulations").await.ok();
+    let mut agnostic_markets: Vec<(String, i64, String)> = opts
+        .as_ref()
+        .map(|o| {
+            extract_offered_markets_all(o, true)
+                .into_iter()
+                .filter(|(r, _, _)| r == "ALL")
+                .collect()
+        })
+        .unwrap_or_default();
+    if agnostic_markets.is_empty() {
+        agnostic_markets = vec![
+            ("ALL".into(), 1, "LARGE".into()),
+            ("ALL".into(), 1, "MEDIUM".into()),
+            ("ALL".into(), 1, "SMALL".into()),
+        ];
+    }
+
+    let total_markets = agnostic_markets.len();
+    *state.sync_progress.write().await = Some(json!({
+        "status": "RUNNING",
+        "totalMarkets": total_markets,
+        "doneMarkets": 0,
+        "currentMarket": "ALL D1 LARGE",
+        "elapsedSeconds": 0,
+        "etaSeconds": (total_markets as u64) * 4,
+        "percent": 0
+    }));
+
+    let mut new_datasets: Vec<Value> = Vec::new();
+    let mut new_fields: Vec<Value> = Vec::new();
+    let mut market_rows: Vec<Value> = Vec::with_capacity(total_markets);
+    let mut seen_ds = std::collections::HashSet::new();
+    let mut seen_f = std::collections::HashSet::new();
+    let mut sync_error: Option<String> = None;
+
+    for (idx, (r, d, u)) in agnostic_markets.iter().enumerate() {
+        if *state.sync_cancelled.read().await {
+            sync_error = Some("Catalog sync cancelled".into());
+            break;
+        }
+        let mut ds_themes_map: std::collections::HashMap<String, (Option<String>, bool)> =
+            std::collections::HashMap::new();
+        let mut market_dataset_total: Option<usize> = None;
+        let mut market_datasets_stored = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let path =
+                format!("/data-sets?region={r}&delay={d}&universe={u}&limit=50&offset={offset}");
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(v) => {
+                    let count = v["count"].as_u64().unwrap_or(0) as usize;
+                    market_dataset_total = Some(count);
+                    let results = v["results"].as_array().cloned().unwrap_or_default();
+                    let got = results.len();
+                    for item in results {
+                        if let Some(ds_id) = item["id"].as_str() {
+                            ds_themes_map.insert(
+                                ds_id.to_string(),
+                                (collect_theme_string(&item), item_has_underutilized(&item)),
+                            );
+                        }
+                        let key = format!("{}|{r}|{d}|{u}", item["id"].as_str().unwrap_or(""));
+                        if seen_ds.insert(key) {
+                            let mut item = item;
+                            item["region"] = json!(r);
+                            item["delay"] = json!(d);
+                            item["universe"] = json!(u);
+                            new_datasets.push(item);
+                            market_datasets_stored += 1;
+                        }
+                    }
+                    offset += got;
+                    if got < 50 || (count > 0 && offset >= count) || offset >= 1000 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    sync_error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+
+        let mut market_total = 0usize;
+        let mut market_field_total: Option<usize> = None;
+        let mut market_stored = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let path = format!(
+                "/data-fields?instrumentType=EQUITY&region={r}&delay={d}&universe={u}&limit=50&offset={offset}&order=-alphaCount"
+            );
+            match state.brain.get_json::<Value>(&path).await {
+                Ok(v) => {
+                    market_total = v["count"].as_u64().unwrap_or(0) as usize;
+                    market_field_total = Some(market_total);
+                    let results = v["results"].as_array().cloned().unwrap_or_default();
+                    let got = results.len();
+                    for f in &results {
+                        let mut mapped = map_brain_field(f);
+                        mapped["region"] = json!(r);
+                        mapped["delay"] = json!(d);
+                        mapped["universe"] = json!(u);
+                        if let Some(ds_id) = mapped["dataset_id"].as_str()
+                            && let Some((ds_theme, ds_underutil)) = ds_themes_map.get(ds_id)
+                        {
+                            if mapped["themes"].is_null() && ds_theme.is_some() {
+                                mapped["themes"] = json!(ds_theme);
+                            }
+                            if *ds_underutil {
+                                mapped["underutilized"] = json!(true);
+                            }
+                        }
+                        let key =
+                            format!("{}|{r}|{d}|{u}", mapped["field_id"].as_str().unwrap_or(""));
+                        if seen_f.insert(key) {
+                            new_fields.push(mapped);
+                            market_stored += 1;
+                        }
+                    }
+                    offset += got;
+                    let elapsed = sync_started.elapsed().as_secs();
+                    let done = idx;
+                    let eta = if done > 0 && done < total_markets {
+                        Some(((elapsed * (total_markets - done) as u64) / done as u64).max(1))
+                    } else {
+                        Some(((total_markets - done) as u64) * 3)
+                    };
+                    *state.sync_progress.write().await = Some(json!({
+                        "status": "RUNNING",
+                        "totalMarkets": total_markets,
+                        "doneMarkets": done,
+                        "currentMarket": format!("{r} D{d} {u}"),
+                        "fieldsSynced": new_fields.len(),
+                        "fieldsTotal": market_total,
+                        "elapsedSeconds": elapsed,
+                        "etaSeconds": eta,
+                        "percent": ((idx * 100) / total_markets.max(1)).min(95)
+                    }));
+                    if got == 0 || (market_total > 0 && offset >= market_total) || offset >= 15000 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    sync_error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        market_rows.push(json!({
+            "region": r,
+            "delay": d,
+            "universe": u,
+            "instrument_type": "EQUITY",
+            "state": if market_stored > 0 || market_datasets_stored > 0 { "done" } else { "waiting" },
+            "fields": market_total.max(market_stored),
+            "fieldsStored": market_stored,
+            "brainFields": market_field_total,
+            "datasets": market_dataset_total
+                .map(|total| total.max(market_datasets_stored))
+                .unwrap_or(market_datasets_stored),
+            "datasetsStored": market_datasets_stored,
+            "brainDatasets": market_dataset_total
+        }));
+    }
+
+    if !new_datasets.is_empty() {
+        let _ = state.sync.persist_datasets(&new_datasets).await;
+        let mut guard = state.brain_datasets.write().await;
+        for d in new_datasets {
+            if !guard.iter().any(|x| {
+                x["id"] == d["id"]
+                    && x["region"] == d["region"]
+                    && x["delay"] == d["delay"]
+                    && x["universe"] == d["universe"]
+            }) {
+                guard.push(d);
+            }
+        }
+    }
+    if !new_fields.is_empty() {
+        let _ = state.sync.persist_fields(&new_fields).await;
+        let mut guard = state.brain_fields.write().await;
+        let mut keys: std::collections::HashSet<String> = guard
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}|{}|{}|{}",
+                    f["field_id"].as_str().unwrap_or(""),
+                    f["region"].as_str().unwrap_or(""),
+                    f["delay"].as_i64().unwrap_or(1),
+                    f["universe"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        for f in new_fields {
+            let key = format!(
+                "{}|{}|{}|{}",
+                f["field_id"].as_str().unwrap_or(""),
+                f["region"].as_str().unwrap_or(""),
+                f["delay"].as_i64().unwrap_or(1),
+                f["universe"].as_str().unwrap_or("")
+            );
+            if keys.insert(key) {
+                guard.push(f);
+            }
+        }
+    }
+    if !market_rows.is_empty() {
+        let _ = state.sync.persist_catalog_markets(&market_rows).await;
+        let mut guard = state.brain_markets.write().await;
+        for row in &market_rows {
+            guard.retain(|m| {
+                !(m["region"] == row["region"]
+                    && m["delay"] == row["delay"]
+                    && m["universe"] == row["universe"])
+            });
+            guard.push(row.clone());
+        }
+        state
+            .sync
+            .cache_set_json("catalog_markets", &json!(*guard))
+            .await;
+    }
+
+    if state.brain_alphas.read().await.is_empty() {
+        sync_alphas_only(state).await;
+    }
+
+    *state.sync_progress.write().await = Some(json!({
+        "status": if *state.sync_cancelled.read().await { "CANCELLED" } else if sync_error.is_some() { "PARTIAL" } else { "COMPLETE" },
+        "totalMarkets": total_markets,
+        "doneMarkets": market_rows.len(),
+        "currentMarket": null,
+        "elapsedSeconds": sync_started.elapsed().as_secs(),
+        "etaSeconds": 0,
+        "percent": 100
+    }));
+}
+
 async fn fetch_brain_account_data(state: &Arc<AppState>) {
     let uid = state
         .user_id
@@ -5556,8 +6246,8 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
     // Fetch all submitted alphas (ACTIVE) first, then up to 1,000 recent UNSUBMITTED alphas
     // without exceeding BRAIN's 1,000-offset window.
     for query in [
-        "status=ACTIVE",
-        "status=ACTIVE&type=SUPER",
+        "status=ACTIVE&order=-dateSubmitted",
+        "status=ACTIVE&type=SUPER&order=-dateSubmitted",
         "status=UNSUBMITTED",
     ] {
         for page in 0..10 {
@@ -5659,6 +6349,8 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         // unknown (None) when no page ever succeeded.
         let mut market_dataset_total: Option<usize> = None;
         let mut market_datasets_stored = 0usize;
+        let mut ds_themes_map: std::collections::HashMap<String, (Option<String>, bool)> =
+            std::collections::HashMap::new();
         let mut offset = 0usize;
         loop {
             let path =
@@ -5670,6 +6362,12 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                     let results = v["results"].as_array().cloned().unwrap_or_default();
                     let got = results.len();
                     for item in results {
+                        if let Some(ds_id) = item["id"].as_str() {
+                            ds_themes_map.insert(
+                                ds_id.to_string(),
+                                (collect_theme_string(&item), item_has_underutilized(&item)),
+                            );
+                        }
                         let key = format!("{}|{r}|{d}|{u}", item["id"].as_str().unwrap_or(""));
                         if seen_datasets.insert(key) {
                             let mut item = item;
@@ -5721,6 +6419,16 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                         if mapped["universe"].is_null() {
                             mapped["universe"] = json!(u);
                         }
+                        if let Some(ds_id) = mapped["dataset_id"].as_str()
+                            && let Some((ds_theme, ds_underutil)) = ds_themes_map.get(ds_id)
+                        {
+                            if mapped["themes"].is_null() && ds_theme.is_some() {
+                                mapped["themes"] = json!(ds_theme);
+                            }
+                            if *ds_underutil {
+                                mapped["underutilized"] = json!(true);
+                            }
+                        }
                         let key =
                             format!("{}|{r}|{d}|{u}", mapped["field_id"].as_str().unwrap_or(""));
                         if seen_fields.insert(key) {
@@ -5729,16 +6437,30 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                         }
                     }
                     offset += got;
+                    let elapsed = sync_started.elapsed().as_secs();
+                    let done = market_rows.len();
+                    let eta_seconds = if done > 0 && done < total_markets {
+                        Some(((elapsed * (total_markets - done) as u64) / done as u64).max(1))
+                    } else if market_total > 0 && got > 0 {
+                        let frac = (offset as f64 / market_total as f64).clamp(0.05, 1.0);
+                        Some(
+                            (((elapsed.max(1) as f64) / frac)
+                                * (total_markets.saturating_sub(done) as f64))
+                                .round() as u64,
+                        )
+                    } else {
+                        Some((total_markets.saturating_sub(done) as u64) * 4)
+                    };
                     *state.sync_progress.write().await = Some(json!({
                         "status": "RUNNING",
                         "totalMarkets": total_markets,
-                        "doneMarkets": market_rows.len(),
+                        "doneMarkets": done,
                         "currentMarket": format!("{r} D{d} {u}"),
                         "fieldsSynced": all_fields.len(),
                         "fieldsTotal": total_fields_sum + market_total,
-                        "elapsedSeconds": sync_started.elapsed().as_secs(),
-                        "etaSeconds": null,
-                        "percent": (market_rows.len() * 100).checked_div(total_markets).unwrap_or(100)
+                        "elapsedSeconds": elapsed,
+                        "etaSeconds": eta_seconds,
+                        "percent": (done * 100).checked_div(total_markets).unwrap_or(100)
                     }));
                     if got == 0 || (market_total > 0 && offset >= market_total) || offset >= 20000 {
                         break;
@@ -6212,15 +6934,8 @@ fn map_brain_field(f: &Value) -> Value {
         .as_f64()
         .or_else(|| f["pyramid_multiplier"].as_f64())
         .or_else(|| f["pyramid"]["multiplier"].as_f64());
-    let themes = f["themes"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| t["name"].as_str().or_else(|| t.as_str()))
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .filter(|s| !s.is_empty());
+    let themes = collect_theme_string(f);
+    let underutilized = item_has_underutilized(f);
     json!({
         "field_id": f["id"],
         "description": f["description"],
@@ -6236,6 +6951,7 @@ fn map_brain_field(f: &Value) -> Value {
         "date_created": f["dateCreated"],
         "pyramid_multiplier": pyramid_mult,
         "themes": themes,
+        "underutilized": underutilized,
         "user_count": f["userCount"],
         "alpha_count": f["alphaCount"],
         "region": f["region"],
@@ -6409,9 +7125,9 @@ async fn api_catalog_pyramids(
         };
         if !has_active_alphas {
             let mut fetched = Vec::new();
-            for page in 0..5 {
+            for page in 0..8 {
                 let path = format!(
-                    "/users/self/alphas?status=ACTIVE&limit=100&offset={}",
+                    "/users/self/alphas?status=ACTIVE&order=-dateSubmitted&limit=100&offset={}",
                     page * 100
                 );
                 let Ok(v) = state.brain.get_json::<Value>(&path).await else {
@@ -6516,6 +7232,8 @@ async fn api_catalog_pyramids(
                     "type": a["type"],
                     "dateSubmitted": a["dateSubmitted"],
                     "sharpe": a["sharpe"],
+                    "afterCostSharpe": a["afterCostSharpe"],
+                    "afterCostReturns": a["afterCostReturns"],
                     "fitness": a["fitness"],
                     "turnover": a["turnover"],
                     "returns": a["returns"],
@@ -6616,19 +7334,14 @@ async fn api_catalog_pyramids(
                 let r = m["region"].as_str().unwrap_or("");
                 let d = m["delay"].as_i64().unwrap_or(1);
                 let mult = m["multiplier"].as_f64().unwrap_or(1.0);
-                let cnt = if period == current_q {
-                    alpha_map
-                        .get(&(c.to_string(), r.to_string(), d))
-                        .copied()
-                        .unwrap_or_else(|| {
-                            derived_counts
-                                .get(&(normalize_pyramid_token(c), r.to_string(), d))
-                                .copied()
-                                .unwrap_or(0)
-                        })
-                } else {
+                let cnt = if !period_alphas.is_empty() || period != current_q {
                     derived_counts
                         .get(&(normalize_pyramid_token(c), r.to_string(), d))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    alpha_map
+                        .get(&(c.to_string(), r.to_string(), d))
                         .copied()
                         .unwrap_or(0)
                 };
@@ -7978,6 +8691,7 @@ async fn api_power_pool_lab_preview(
         &dataset_ids,
         body["field_filter"]["search"].as_str(),
     );
+    let sims = body["simulations"].as_u64().unwrap_or(100).max(1);
     let generated = labs::power_pool_generate(&body, &fields, &operators, 5);
     let mut problems = match &generated {
         Ok(_) => vec![],
@@ -7987,8 +8701,9 @@ async fn api_power_pool_lab_preview(
         problems.push("Only-model Power Pool needs a connected AI provider; add a key or connect Ollama in AI settings, or turn only-model off for local generation".to_string());
     }
     Json(json!({
+        "datasets": dataset_ids.len(),
         "fields": pool.len(),
-        "llmCalls": if has_llm_access(&state).await && body["model"].is_string() { 1 } else { 0 },
+        "llmCalls": if has_llm_access(&state).await && body["model"].is_string() { sims.div_ceil(20) } else { 0 },
         "neutralizations": body["neutralizations"].as_array().cloned().unwrap_or_else(|| vec![json!("SUBINDUSTRY")]),
         "problems": problems,
         "prompt": null,
@@ -8306,38 +9021,83 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
         Err(_) => state.sync.cache_get_json(&cons_key).await,
     };
 
+    let as_num = |val: &Value| -> Option<f64> {
+        val.as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))
+    };
     if let Some(v) = cons_val {
         consultant_eligible = true;
         let cur = &v["performance"]["current"];
-        value_factor = cur["valueFactor"]
-            .as_f64()
-            .or_else(|| v["valueFactor"].as_f64());
-        osmosis = cur["combinedOsmosisPerformance"]
-            .as_f64()
-            .or_else(|| v["combinedOsmosisPerformance"].as_f64())
-            .or_else(|| v["osmosis"].as_f64());
-        combined_alpha = cur["combinedAlphaPerformance"]
-            .as_f64()
-            .or_else(|| v["combinedAlphaPerformance"].as_f64());
-        combined_selected = cur["combinedSelectedAlphaPerformance"]
-            .as_f64()
-            .or_else(|| v["combinedSelectedAlphaPerformance"].as_f64());
-        combined_pp = cur["combinedPowerPoolAlphaPerformance"]
-            .as_f64()
-            .or_else(|| v["combinedPowerPoolAlphaPerformance"].as_f64());
-        community_points = cur["communityActivity"]
-            .as_f64()
-            .or_else(|| v["communityActivity"].as_f64());
+        let lb = &v["leaderboard"];
+        value_factor = as_num(&cur["valueFactor"])
+            .or_else(|| as_num(&lb["valueFactor"]))
+            .or_else(|| as_num(&v["valueFactor"]));
+        osmosis = as_num(&cur["combinedOsmosisPerformance"])
+            .or_else(|| as_num(&lb["combinedOsmosisPerformance"]))
+            .or_else(|| as_num(&v["combinedOsmosisPerformance"]))
+            .or_else(|| as_num(&v["osmosis"]));
+        combined_alpha = as_num(&cur["combinedAlphaPerformance"])
+            .or_else(|| as_num(&lb["combinedAlphaPerformance"]))
+            .or_else(|| as_num(&v["combinedAlphaPerformance"]));
+        combined_selected = as_num(&cur["combinedSelectedAlphaPerformance"])
+            .or_else(|| as_num(&lb["combinedSelectedAlphaPerformance"]))
+            .or_else(|| as_num(&v["combinedSelectedAlphaPerformance"]));
+        combined_pp = as_num(&cur["combinedPowerPoolAlphaPerformance"])
+            .or_else(|| as_num(&lb["combinedPowerPoolAlphaPerformance"]))
+            .or_else(|| as_num(&v["combinedPowerPoolAlphaPerformance"]));
+        community_points = as_num(&cur["communityActivity"])
+            .or_else(|| as_num(&lb["communityActivity"]))
+            .or_else(|| as_num(&v["communityActivity"]));
         if let Some(gl) = v["geniusLevel"]
             .as_str()
+            .or_else(|| lb["geniusLevel"].as_str())
             .or_else(|| cur["geniusLevel"].as_str())
         {
             genius_level = Some(gl.to_string());
         }
-    } else if has_consultant_perm {
+    }
+    if value_factor.is_none() && (consultant_eligible || has_consultant_perm) {
+        let vf_key = format!("value_factor:{uid}");
+        for endpoint in [
+            "/users/self/consultant",
+            "/users/self/consultant/value-factor",
+            "/users/self/activities/value-factor",
+            "/users/self/value-factor",
+        ] {
+            if let Ok(vf) = state.brain.get_json::<Value>(endpoint).await {
+                let candidate = as_num(&vf["valueFactor"])
+                    .or_else(|| as_num(&vf["value"]))
+                    .or_else(|| as_num(&vf["performance"]["current"]["valueFactor"]))
+                    .or_else(|| as_num(&vf["leaderboard"]["valueFactor"]))
+                    .or_else(|| {
+                        as_num(
+                            vf["records"]
+                                .as_array()
+                                .and_then(|a| a.last())
+                                .and_then(|r| r.get(1))
+                                .unwrap_or(&Value::Null),
+                        )
+                    });
+                if candidate.is_some() {
+                    value_factor = candidate;
+                    state
+                        .sync
+                        .cache_set_json(&vf_key, &json!({ "valueFactor": candidate }))
+                        .await;
+                    break;
+                }
+            }
+        }
+        if value_factor.is_none()
+            && let Some(cached_vf) = state.sync.cache_get_json(&vf_key).await
+        {
+            value_factor = as_num(&cached_vf["valueFactor"]);
+        }
+    }
+    if !consultant_eligible && has_consultant_perm {
         consultant_eligible = true;
         note = Some("BRAIN Consultant summary temporarily unavailable (showing cached tie-breaker & activity metrics).".to_string());
-    } else {
+    } else if !consultant_eligible {
         let lvl = level.as_deref().unwrap_or("BRONZE");
         note = Some(format!(
             "WorldQuant BRAIN Consultant tier required for Value Factor, Osmosis, Combined Alpha, and Community Points (current account level: {lvl}). Tie-breaker & activity metrics below are live from your {lvl} account."
@@ -9139,16 +9899,22 @@ async fn api_catalog_fields_outline(
 }
 
 async fn api_catalog_sync_region_agnostic(State(state): State<Arc<AppState>>) -> Json<Value> {
-    // Region-agnostic alphas ride along with the normal account sync;
-    // there is no separate catalog to fetch.
-    let job_id = start_job(&state, "catalog-sync", "Syncing catalog").await;
+    let job_id = start_job(&state, "catalog-sync", "Syncing region-agnostic catalog").await;
     if *state.signed_in.read().await {
         *state.sync_cancelled.write().await = false;
         let st = state.clone();
         let id = job_id.clone();
         tokio::spawn(async move {
-            fetch_brain_account_data(&st).await;
-            update_job(&st, &id, "done", "Catalog synced", None, Some(1.0)).await;
+            sync_region_agnostic_catalog(&st).await;
+            update_job(
+                &st,
+                &id,
+                "done",
+                "Region-agnostic catalog synced",
+                None,
+                Some(1.0),
+            )
+            .await;
         });
     } else {
         update_job(
@@ -10922,7 +11688,11 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let val: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
-        assert_eq!(val["taskId"], "vault-sync");
+        assert!(
+            val["taskId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("alphas-sync"))
+        );
         assert!(val["since"].is_string());
     }
 

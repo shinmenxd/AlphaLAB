@@ -22,7 +22,6 @@ import {
   Chips,
   Disclosure,
   ErrorNotice,
-  Fieldset,
   Notice,
   Page,
   PageHeader,
@@ -330,7 +329,13 @@ export function PortfolioScreen() {
               onChange={(v) => choose('pyramid', v)}
             />
           </div>
-          <Fieldset legend="Fields" className="rounded-md border border-hairline bg-surface-2 p-3">
+          <Disclosure
+            summary={
+              fieldsAll
+                ? `Filter by Fields (${fmt.int(fieldOptions.length)})`
+                : `Filter by Fields (${fmt.int(selectedFields.length)} of ${fmt.int(fieldOptions.length)} selected)`
+            }
+          >
             <FieldFilter
               options={fieldOptions}
               selected={selectedFields}
@@ -341,7 +346,7 @@ export function PortfolioScreen() {
                 setOverrides(new Map())
               }}
             />
-          </Fieldset>
+          </Disclosure>
           <Disclosure
             summary={
               rule?.conditions

@@ -227,6 +227,49 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Seed offered markets discovered from BRAIN OPTIONS /simulations so
+    /// Sync displays every offered box as Not Synced immediately on login
+    /// without overwriting markets that are already synced.
+    pub async fn seed_catalog_markets(&self, markets: &[Value]) -> Result<(), sqlx::Error> {
+        let now = unix_now();
+        let mut tx = self.db.pool().begin().await?;
+        for m in markets {
+            let (Some(region), Some(universe)) = (m["region"].as_str(), m["universe"].as_str())
+            else {
+                continue;
+            };
+            sqlx::query(
+                r#"
+                INSERT INTO catalog_markets (
+                    region, delay, universe, instrument_type,
+                    brain_datasets, brain_fields, state, synced_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+                ON CONFLICT(region, delay, universe, instrument_type) DO NOTHING
+                "#,
+            )
+            .bind(region)
+            .bind(m["delay"].as_i64().unwrap_or(1))
+            .bind(universe)
+            .bind(m["instrument_type"].as_str().unwrap_or("EQUITY"))
+            .bind(
+                m["brainDatasets"]
+                    .as_i64()
+                    .or_else(|| m["brain_datasets"].as_i64()),
+            )
+            .bind(
+                m["brainFields"]
+                    .as_i64()
+                    .or_else(|| m["brain_fields"].as_i64()),
+            )
+            .bind(m["state"].as_str().unwrap_or("waiting"))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn load_cached_datasets(&self) -> Vec<Value> {
         let rows: Result<Vec<(String,)>, _> =
             sqlx::query_as("SELECT raw_json FROM datasets ORDER BY updated_at DESC")
@@ -374,8 +417,10 @@ impl SyncEngine {
             || key.starts_with("performance:")
         {
             Some(7 * 24 * 3600)
-        } else if key == "update_status" || key.starts_with("competitions") {
+        } else if key == "update_status" {
             Some(6 * 3600)
+        } else if key.starts_with("competitions") {
+            Some(300)
         } else {
             Some(3600)
         }

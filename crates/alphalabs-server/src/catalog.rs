@@ -60,6 +60,7 @@ pub struct FieldFilter {
     pub date_created_to: Option<String>,
     pub region_agnostic: bool,
     pub region_exclusive: bool,
+    pub underutilized: bool,
     pub fast_d1: bool,
     pub sort_by: String,
     pub sort_desc: bool,
@@ -132,6 +133,7 @@ impl FieldFilter {
             date_created_to: string_of("date_created_to"),
             region_agnostic: body["region_agnostic"].as_bool().unwrap_or(false),
             region_exclusive: body["region_exclusive"].as_bool().unwrap_or(false),
+            underutilized: body["underutilized"].as_bool().unwrap_or(false),
             fast_d1: body["fast_d1"].as_bool().unwrap_or(false),
             sort_by: string_of("sort_by").unwrap_or_else(|| "alpha_count".into()),
             sort_desc: body["sort_desc"].as_bool().unwrap_or(true),
@@ -317,6 +319,7 @@ enum Exclude {
     Type,
     DateAdded,
     FastD1,
+    Underutilized,
     RegionAgnostic,
     RegionExclusive,
 }
@@ -423,6 +426,12 @@ fn push_filter(
                 like_contains(FAST_D1_SUFFIX).trim_matches('%')
             ))
             .push(" ESCAPE '\\'");
+    }
+    if filter.underutilized && exclude != Exclude::Underutilized {
+        qb.push(
+            " AND (LOWER(COALESCE(f.themes, '')) LIKE '%underutilized%'
+              OR COALESCE(json_extract(f.raw_json, '$.underutilized'), 0) = 1)",
+        );
     }
     if filter.region_agnostic
         && exclude != Exclude::RegionAgnostic
@@ -593,6 +602,7 @@ async fn availability_count(
     let mut narrowed = filter.clone();
     match toggle {
         Exclude::FastD1 => narrowed.fast_d1 = true,
+        Exclude::Underutilized => narrowed.underutilized = true,
         Exclude::RegionAgnostic => narrowed.region_agnostic = true,
         Exclude::RegionExclusive => narrowed.region_exclusive = true,
         _ => {}
@@ -686,6 +696,7 @@ pub async fn facets(
     Ok(json!({
         "availability": {
             "fast_d1": availability_count(pool, scope, filter, &search, Exclude::FastD1).await?,
+            "underutilized": availability_count(pool, scope, filter, &search, Exclude::Underutilized).await?,
             "region_agnostic": availability_count(pool, scope, filter, &search, Exclude::RegionAgnostic).await?,
             "region_exclusive": availability_count(pool, scope, filter, &search, Exclude::RegionExclusive).await?,
         },

@@ -226,6 +226,7 @@ pub struct BrainClient {
     request_sem: Arc<Semaphore>,
     cooldown_until: Arc<RwLock<Option<tokio::time::Instant>>>,
     biometrics_required: Arc<RwLock<bool>>,
+    session_expires_at: Arc<RwLock<Option<i64>>>,
 }
 
 impl BrainClient {
@@ -241,6 +242,7 @@ impl BrainClient {
             request_sem: Arc::new(Semaphore::new(2)),
             cooldown_until: Arc::new(RwLock::new(None)),
             biometrics_required: Arc::new(RwLock::new(false)),
+            session_expires_at: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -254,6 +256,7 @@ impl BrainClient {
             request_sem: Arc::new(Semaphore::new(2)),
             cooldown_until: Arc::new(RwLock::new(None)),
             biometrics_required: Arc::new(RwLock::new(false)),
+            session_expires_at: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -309,8 +312,28 @@ impl BrainClient {
         }
     }
 
+    pub async fn set_session_expiry_secs(&self, ttl_secs: i64) {
+        if ttl_secs > 0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            *self.session_expires_at.write().await = Some(now + ttl_secs);
+        }
+    }
+
+    pub async fn session_expires_in_secs(&self) -> Option<i64> {
+        let exp = (*self.session_expires_at.read().await)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Some((exp - now).max(0))
+    }
+
     pub async fn clear_credentials(&self) {
         *self.credentials.write().await = None;
+        *self.session_expires_at.write().await = None;
         if let Some(ref jar) = self.jar {
             jar.clear();
         }
@@ -365,6 +388,14 @@ impl BrainClient {
             self.set_credentials(email.to_string(), password.to_string())
                 .await;
             let body = resp.json::<BrainAuthBody>().await.ok();
+            if let Some(expiry) = body
+                .as_ref()
+                .and_then(|b| b.token.as_ref())
+                .and_then(|t| t.expiry)
+                .filter(|e| *e > 0.0)
+            {
+                self.set_session_expiry_secs(expiry.round() as i64).await;
+            }
             let mut user_id = body.as_ref().and_then(|b| b.user.as_ref()?.id.clone());
             let permissions = body.map(|b| b.permissions).unwrap_or_default();
 

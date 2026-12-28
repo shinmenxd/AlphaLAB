@@ -95,8 +95,12 @@ const TOP_DEFAULTS = [
   'universe',
   'neutralization',
   'sharpe',
+  'afterCostSharpe',
   'fitness',
   'turnover',
+  'margin',
+  'prodCorrelation',
+  'powerPoolCorrelation',
   'testSharpe',
 ]
 

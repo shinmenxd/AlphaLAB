@@ -1,25 +1,10 @@
 import { useEffect } from 'react'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
-import { ThemeToggle } from '@/ui/theme-toggle'
 
-export const THEMES = [
-  { id: 'quizvio-dark', label: 'Quizvio Dark' },
-  { id: 'quizvio-light', label: 'Quizvio Light' },
-  { id: 'dusk', label: 'Hallmark Dusk' },
-  { id: 'nothing-dark', label: 'Nothing × Apple Dark' },
-  { id: 'nothing-light', label: 'Nothing × Apple Ceramic' },
-  { id: 'cupertino', label: 'Cupertino Pro' },
-  { id: 'console', label: 'Hallmark Console' },
-  { id: 'vantage', label: 'Hallmark Vantage' },
-  { id: 'ultraviolet', label: 'Hallmark Ultraviolet' },
-  { id: 'daylight', label: 'Daylight Apple' },
-  { id: 'copper', label: 'Midnight Copper' },
-] as const
+export const THEMES = [{ id: 'pure-black', label: 'Pure Black' }] as const
 
 export type ThemeId = (typeof THEMES)[number]['id']
-
-const LIGHT_THEMES = new Set<ThemeId>(['quizvio-light', 'nothing-light', 'daylight'])
 
 export const useThemeStore = create<{
   theme: ThemeId
@@ -27,33 +12,49 @@ export const useThemeStore = create<{
 }>()(
   persist(
     (set) => ({
-      theme: 'quizvio-dark',
-      setTheme: (theme) => set({ theme }),
+      theme: 'pure-black',
+      setTheme: () => set({ theme: 'pure-black' }),
     }),
-    { name: 'alpha-labs-theme-v2' },
+    { name: 'alpha-labs-theme-v3' },
   ),
 )
 
-export function ThemePicker() {
-  const theme = useThemeStore((s) => s.theme)
-  const setTheme = useThemeStore((s) => s.setTheme)
-  const isLight = LIGHT_THEMES.has(theme)
+export const useUiScale = create<{
+  textScale: number
+  uiScale: number
+  setTextScale: (scale: number) => void
+  setUiScale: (scale: number) => void
+  reset: () => void
+}>()(
+  persist(
+    (set) => ({
+      textScale: 1,
+      uiScale: 1,
+      setTextScale: (textScale) =>
+        set({ textScale: Math.min(1.3, Math.max(0.8, Number(textScale.toFixed(2)))) }),
+      setUiScale: (uiScale) =>
+        set({ uiScale: Math.min(1.25, Math.max(0.8, Number(uiScale.toFixed(2)))) }),
+      reset: () => set({ textScale: 1, uiScale: 1 }),
+    }),
+    { name: 'alpha-labs-ui-scale-v1' },
+  ),
+)
+
+export function useApplyAppearance() {
+  const textScale = useUiScale((s) => s.textScale)
+  const uiScale = useUiScale((s) => s.uiScale)
 
   useEffect(() => {
     const root = document.documentElement
-    root.dataset['theme'] = theme
-    root.classList.toggle('dark', !isLight)
-    root.style.colorScheme = isLight ? 'light' : 'dark'
-  }, [theme, isLight])
+    delete root.dataset['theme']
+    root.classList.add('dark')
+    root.style.colorScheme = 'dark'
+    root.style.setProperty('--text-scale', String(textScale))
+    root.style.setProperty('--ui-scale', String(uiScale))
+  }, [textScale, uiScale])
+}
 
-  return (
-    <ThemeToggle
-      variant="sun-moon"
-      size="sm"
-      showSystem={false}
-      value={isLight ? 'light' : 'dark'}
-      onChange={(next) => setTheme(next === 'light' ? 'quizvio-light' : 'quizvio-dark')}
-      aria-label={isLight ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
-    />
-  )
+export function ThemePicker() {
+  useApplyAppearance()
+  return null
 }

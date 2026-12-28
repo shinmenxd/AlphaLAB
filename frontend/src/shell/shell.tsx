@@ -15,6 +15,7 @@ import { PauseAlerts } from './pause'
 import { SettingsDialog } from './settings'
 import { Sidebar, useSidebarHidden } from './sidebar'
 import { SignIn, Verification } from './sign-in'
+import { useApplyAppearance } from './theme'
 import { AutoUpdateWatcher, InstallingOverlay } from './update'
 
 function StandaloneDesktopBar() {
@@ -30,6 +31,7 @@ function StandaloneDesktopBar() {
 }
 
 export function Shell() {
+  useApplyAppearance()
   const query = useQuery({
     queryKey: ['today'],
     queryFn: () => today.get(),

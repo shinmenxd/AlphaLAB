@@ -38,13 +38,20 @@ if (inDesktop) {
       })
     }
   }
+  const openPersona = async (url: string) => {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core')
+      await invoke('open_persona', { url })
+    } catch {
+      const opened = open(url, 'brain-identity-check', 'width=540,height=780')
+      if (!opened) browse(url)
+    }
+  }
   const visit = (url: string) => (onBrain(url) ? void openBrain(url) : browse(url))
   const open = window.open.bind(window)
   window.open = (url, target, features) => {
     if (target === 'brain-identity-check' && url) {
-      const opened = open(url, target, features)
-      if (opened) return opened
-      browse(String(url))
+      void openPersona(String(url))
       return { close: () => {} } as Window
     }
     if (!external(url)) return open(url, target, features)

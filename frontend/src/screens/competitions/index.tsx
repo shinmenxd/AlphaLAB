@@ -1,5 +1,5 @@
-import { useQuery } from '@tanstack/react-query'
-import { ExternalLinkIcon, TrophyIcon } from 'lucide-react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { ExternalLinkIcon, RefreshCwIcon, TrophyIcon } from 'lucide-react'
 import { type Competition, competitions } from '@/api/core'
 import { PLATFORM_COMPETITIONS_URL } from '@/api/platform'
 import { fmt } from '@/lib/format'
@@ -79,6 +79,7 @@ function CompetitionCard({ competition: c }: { competition: Competition }) {
 }
 
 export function CompetitionsScreen() {
+  const queryClient = useQueryClient()
   const list = useQuery({ queryKey: ['competitions'], queryFn: competitions.list })
   const all = list.data?.competitions ?? []
   const live = all.filter((c) => c.ongoing)
@@ -89,6 +90,17 @@ export function CompetitionsScreen() {
       <PageHeader
         title="Competitions"
         description="What BRAIN is running now, and where you stand. Joining and submitting happen on BRAIN."
+        actions={
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={list.isFetching}
+            onClick={() => void queryClient.invalidateQueries({ queryKey: ['competitions'] })}
+          >
+            {!list.isFetching && <RefreshCwIcon className="size-3.5" aria-hidden />}
+            Refresh
+          </Button>
+        }
       />
       {list.isError && <ErrorNotice error={list.error} title="Could not read competitions" />}
       {list.isPending ? (
