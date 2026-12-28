@@ -11,6 +11,7 @@ mod labs;
 mod llm;
 mod secrets;
 mod sync;
+mod updater;
 
 use std::{
     path::PathBuf,
@@ -51,6 +52,8 @@ use crate::{
 
 /// BRAIN session cookies for the desktop shell's own BRAIN window.
 /// In-process only: cookie values are never served over the local HTTP API.
+pub use updater::apply_pending_update_on_startup;
+
 pub fn brain_cookies_for_desktop() -> Vec<(String, String)> {
     brain::load_persisted_cookies(&config::default_data_dir())
 }
@@ -1529,7 +1532,7 @@ fn iso_from_epoch(secs: i64) -> String {
     )
 }
 
-fn now_iso_utc() -> String {
+pub(crate) fn now_iso_utc() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -9246,13 +9249,25 @@ async fn api_diagnostics_open_logs(
     }
 }
 
-fn version_tuple(version: &str) -> Vec<u64> {
-    version
-        .trim()
-        .trim_start_matches('v')
-        .split(['.', '-'])
-        .filter_map(|part| part.parse::<u64>().ok())
-        .collect()
+async fn fetch_latest_release(state: &AppState) -> Result<Value, String> {
+    let resp = state
+        .http
+        .get("https://api.github.com/repos/shinmenxd/AlphaLAB/releases/latest")
+        .header("User-Agent", "AlphaLAB")
+        .header("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|err| format!("Update check failed: {err}"))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Update check failed: GitHub returned HTTP {}",
+            resp.status()
+        ));
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|_| "GitHub release response could not be read".to_string())
 }
 
 async fn api_update_status(
@@ -9263,13 +9278,16 @@ async fn api_update_status(
     let launcher = std::env::var("ALPHALAB_LAUNCHER")
         .ok()
         .filter(|v| !v.is_empty());
+    let pending = updater::pending_update(&state.data_dir);
     let mut out = json!({
         "current": current,
         "isRelease": launcher.is_some(),
         "latest": null,
         "available": false,
-        "canInstall": false,
-        "pending": null,
+        // Self-install needs the desktop launcher (it swaps the binary on
+        // restart) and a release asset for this platform.
+        "canInstall": launcher.is_some() && updater::current_platform_asset().is_some(),
+        "pending": pending.as_ref().and_then(|p| p["version"].as_str()),
         "notes": "",
         "url": "",
         "publishedAt": null,
@@ -9281,50 +9299,35 @@ async fn api_update_status(
         "releasesUrl": "https://github.com/shinmenxd/AlphaLAB/releases",
     });
     let refresh = query.get("refresh").is_some_and(|v| v == "true");
-    if !refresh && let Some(cached) = state.sync.cache_get_json("update_status").await {
+    if !refresh && let Some(mut cached) = state.sync.cache_get_json("update_status").await {
+        // Pending/canInstall reflect this process, not the cached check.
+        cached["pending"] = out["pending"].clone();
+        cached["canInstall"] = out["canInstall"].clone();
+        cached["isRelease"] = out["isRelease"].clone();
         return Json(cached);
     }
     if !refresh {
         return Json(out);
     }
     // Real check against the public GitHub releases API.
-    let request = state
-        .http
-        .get("https://api.github.com/repos/shinmenxd/AlphaLAB/releases/latest")
-        .header("User-Agent", "AlphaLAB")
-        .header("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(10));
-    match request.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(release) = resp.json::<Value>().await {
-                let latest = release["tag_name"]
-                    .as_str()
-                    .unwrap_or("")
-                    .trim_start_matches('v')
-                    .to_string();
-                let available =
-                    !latest.is_empty() && version_tuple(&latest) > version_tuple(current);
-                out["latest"] = json!(latest);
-                out["available"] = json!(available);
-                out["canInstall"] = json!(false);
-                out["notes"] = release["body"].clone();
-                out["url"] = release["html_url"].clone();
-                out["publishedAt"] = release["published_at"].clone();
-                out["checkedAt"] = json!(now_iso_utc());
-            } else {
-                out["problem"] = json!("GitHub release response could not be read");
-                out["checkedAt"] = json!(now_iso_utc());
-            }
-        }
-        Ok(resp) => {
-            out["problem"] = json!(format!(
-                "Update check failed: GitHub returned HTTP {}",
-                resp.status()
-            ));
+    match fetch_latest_release(&state).await {
+        Ok(release) => {
+            let latest = release["tag_name"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches('v')
+                .to_string();
+            let available = !latest.is_empty()
+                && updater::version_tuple(&latest) > updater::version_tuple(current);
+            out["latest"] = json!(latest);
+            out["available"] = json!(available);
+            out["notes"] = release["body"].clone();
+            out["url"] = release["html_url"].clone();
+            out["publishedAt"] = release["published_at"].clone();
             out["checkedAt"] = json!(now_iso_utc());
         }
-        Err(err) => {
-            out["problem"] = json!(format!("Update check failed: {err}"));
+        Err(problem) => {
+            out["problem"] = json!(problem);
             out["checkedAt"] = json!(now_iso_utc());
         }
     }
@@ -9333,30 +9336,74 @@ async fn api_update_status(
 }
 
 async fn api_update_apply(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
-    let status = api_update_status(
-        State(state),
-        Query(std::collections::HashMap::from([(
-            "refresh".to_string(),
-            "true".to_string(),
-        )])),
-    )
-    .await
-    .0;
-    if status["available"].as_bool() == Some(true) {
-        api_error(
+    if std::env::var("ALPHALAB_LAUNCHER").is_err() {
+        return api_error(
             StatusCode::CONFLICT,
-            format!(
-                "AlphaLAB {} is available, but this build cannot install updates itself. Download it from {}",
-                status["latest"].as_str().unwrap_or(""),
-                status["url"]
-                    .as_str()
-                    .unwrap_or("https://github.com/shinmenxd/AlphaLAB/releases")
-            ),
-        )
-    } else if let Some(problem) = status["problem"].as_str() {
-        api_error(StatusCode::BAD_GATEWAY, problem.to_string())
-    } else {
-        api_error(StatusCode::CONFLICT, "No update is available")
+            "This copy was not started by the AlphaLAB desktop launcher, so it cannot install updates itself. Download the new version from https://github.com/shinmenxd/AlphaLAB/releases",
+        );
+    }
+    // Never cut a simulation run short for an update.
+    if state.engine.has_active_work().await {
+        return api_error(
+            StatusCode::CONFLICT,
+            "Simulations are still running; the update will wait until they finish",
+        );
+    }
+    let release = match fetch_latest_release(&state).await {
+        Ok(release) => release,
+        Err(problem) => return api_error(StatusCode::BAD_GATEWAY, problem),
+    };
+    let latest = release["tag_name"]
+        .as_str()
+        .unwrap_or("")
+        .trim_start_matches('v')
+        .to_string();
+    if latest.is_empty()
+        || updater::version_tuple(&latest) <= updater::version_tuple(env!("CARGO_PKG_VERSION"))
+    {
+        return api_error(StatusCode::CONFLICT, "No update is available");
+    }
+    match updater::stage_update(&state.http, &state.data_dir, &release).await {
+        Ok(pending) => {
+            let version = pending["version"].as_str().unwrap_or(&latest).to_string();
+            // Restart into the staged update: a detached helper relaunches
+            // this executable after we exit, and the desktop startup path
+            // swaps the binary (with rollback) before serving.
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                if let Ok(exe) = std::env::current_exe() {
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new("cmd")
+                        .args([
+                            "/C",
+                            "timeout",
+                            "/t",
+                            "1",
+                            "/nobreak",
+                            ">nul",
+                            "&",
+                            "start",
+                            "",
+                            &exe.to_string_lossy(),
+                        ])
+                        .spawn();
+                    #[cfg(not(windows))]
+                    let _ = std::process::Command::new("sh")
+                        .args(["-c", "sleep 1; exec \"$0\"", &exe.to_string_lossy()])
+                        .spawn();
+                }
+                std::process::exit(0);
+            });
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "version": version,
+                    "staged": true,
+                    "restartRequired": true,
+                })),
+            )
+        }
+        Err(problem) => api_error(StatusCode::BAD_GATEWAY, problem),
     }
 }
 

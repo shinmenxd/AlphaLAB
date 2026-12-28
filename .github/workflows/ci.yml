@@ -54,6 +54,9 @@ jobs:
           test -f frontend/src/lib/fastexpr.wasm
           grep -q "fastexpr.wasm?url" frontend/src/lib/fastexpr.ts
           echo "9bb8294067ea0bd52ebfe804096cc6d4fb1b6239b0bd3c74fd2a2482e19cbde2  frontend/src/lib/fastexpr.wasm" | sha256sum -c -
+      - name: API contract (frontend calls vs Rust routes)
+        working-directory: .
+        run: node scripts/check-api-contract.mjs
       - name: Build
         run: npm run build
       - name: Committed web/ matches a fresh build

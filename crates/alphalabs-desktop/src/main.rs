@@ -45,6 +45,14 @@ async fn open_brain(app: tauri::AppHandle, url: String) -> Result<(), String> {
 }
 
 fn main() {
+    // Apply a staged self-update before anything else starts; when one was
+    // installed the new binary has already been relaunched, so exit here.
+    if alphalabs_server::apply_pending_update_on_startup() {
+        return;
+    }
+    // Mark this as a launcher-started copy so the server knows it may
+    // stage updates and restart itself to apply them.
+    std::env::set_var("ALPHALAB_LAUNCHER", "desktop");
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())

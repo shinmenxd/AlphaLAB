@@ -2825,6 +2825,12 @@ impl Engine {
     // Status / rows for the Matrix screen
     // ------------------------------------------------------------------
 
+    /// Whether any simulation is in flight right now. Self-update waits
+    /// for this to clear so a restart never cuts a run short.
+    pub async fn has_active_work(&self) -> bool {
+        !self.active.lock().await.is_empty()
+    }
+
     pub async fn status_json(&self, state: &AppState) -> Value {
         let in_flight = self.in_flight.lock().await.clone();
         let tasks = state.lab_tasks.read().await;
