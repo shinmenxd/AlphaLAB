@@ -7,7 +7,7 @@ config, the Android `versionName`, and the macOS `Info.plist`.
 
 ## [1.2.0] - 2026-12-28
 
-Unreleased (not yet tagged). This release unifies the version number:
+This release unifies the version number:
 previous releases shipped as v1.0.0/v1.1.0 while the workspace reported
 0.1.0, the desktop/Android packages 1.0.0, and the frontend 0.0.0.
 
