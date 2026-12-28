@@ -31,9 +31,6 @@ previous releases shipped as v1.0.0/v1.1.0 while the workspace reported
   time zone); exhausted candidates are skipped and the remaining
   budget is shown in AI settings. Chat, Remix, Power Pool, Paste
   Alphas and alpha descriptions use the selected provider/model.
-- Simulation engine: queued lab tasks submit single and multi
-  simulations to BRAIN, poll for completion, and record real task
-  states and results instead of staying "running" forever.
 - Research labs generate expressions (Search, Template, Evolution,
   Power Pool, Remix, Super, Settings Sampler, Fields Sampler,
   Correlation Breaker, Paste Alphas) and queue them for simulation.
@@ -42,8 +39,20 @@ previous releases shipped as v1.0.0/v1.1.0 while the workspace reported
 - Full catalog pagination: every dataset and data field for a market
   is paginated into the local SQLite cache, with per-key TTLs on the
   API cache.
-- CI workflow (tests, clippy, frontend typecheck/lint/build, and a
-  stale-`web/` check) on every push and pull request.
+- Offline-first Data Explorer: field/dataset search, filtering,
+  sorting, facets and detail are served from the local SQLite catalog
+  (FTS5 full-text search with a LIKE fallback), with per-market sync
+  completeness reported against BRAIN's own totals — unknown stays
+  unknown, never guessed.
+- Verified self-update on desktop: the platform release asset is
+  downloaded, checked against the release `SHA256SUMS.txt`, staged, and
+  swapped in on restart with the previous binary kept as a backup and
+  automatic rollback on failure. Updates never interrupt running
+  simulations. See `docs/UPDATES.md`.
+- CI workflow (tests, clippy, frontend typecheck/lint/build, a
+  stale-`web/` check, and a frontend↔Rust API contract check) on every
+  push and pull request. Release builds publish `SHA256SUMS.txt` and
+  sign the Android APK from CI secrets when configured.
 - `LICENSE` (MIT) and this changelog.
 - Graceful degradation if `fastexpr.wasm` fails to load (see
   `docs/fastexpr-wasm.md`).

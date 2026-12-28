@@ -1,1 +1,0 @@
-import{g as e}from"./state-Du2ha_Ec.js";var t=e(`alpha-labs-seed-pick`,`/labs/evolution`);export{t};

@@ -48,20 +48,12 @@ impl Database {
             ("001_init.sql", INIT_SQL),
             ("002_simulations.sql", SIMULATIONS_SQL),
             ("003_batch3.sql", BATCH3_SQL),
-            ("006_catalog.sql", CATALOG_SQL),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&pool)
                 .await
                 .with_context(|| format!("run {name} migration"))?;
         }
-
-        let fts_available = ensure_catalog_schema(&pool).await?;
-
-        sqlx::raw_sql(BATCH3_SQL)
-            .execute(&pool)
-            .await
-            .context("run 003_batch3.sql migration")?;
 
         // 004 adds columns, and SQLite has no ADD COLUMN IF NOT EXISTS,
         // so it runs only when the batch columns are not there yet.
@@ -77,12 +69,16 @@ impl Database {
                 .await
                 .context("run 004_engine_batches.sql migration")?;
         }
-        sqlx::raw_sql(LLM_SQL)
-            .execute(&pool)
-            .await
-            .context("run 005_llm.sql migration")?;
 
-        Ok(Self { pool })
+        for (name, sql) in [("005_llm.sql", LLM_SQL), ("006_catalog.sql", CATALOG_SQL)] {
+            sqlx::raw_sql(sql)
+                .execute(&pool)
+                .await
+                .with_context(|| format!("run {name} migration"))?;
+        }
+
+        let fts_available = ensure_catalog_schema(&pool).await?;
+
         Ok(Self {
             pool,
             fts_available,
@@ -322,7 +318,6 @@ mod tests {
         .await
         .expect("query llm tables");
         assert_eq!(llm_count.0, 3);
-        let _ = tokio::fs::remove_dir_all(&dir).await;
         let catalog_count: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = 'catalog_markets'",
         )

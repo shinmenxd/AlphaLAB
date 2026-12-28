@@ -14,7 +14,7 @@ Installers and standalone binaries for every supported platform are published un
 | macOS (Apple Silicon) | `AlphaLAB-macos-arm64.dmg` | Open and drag `AlphaLAB.app` into `/Applications` |
 | macOS (Intel x64) | `AlphaLAB-macos-x64.dmg` | Open and drag `AlphaLAB.app` into `/Applications` |
 | Linux (amd64) | `AlphaLAB-linux-amd64.deb` / `.tar.gz` | `sudo apt install ./AlphaLAB-linux-amd64.deb` |
-| Android (arm64-v8a) | `AlphaLAB-android-arm64.apk` | Runs the native Rust backend inside an in-app Android WebView. **The release APK is currently debug-signed** until a release keystore is configured, so Android may warn on install and updates must keep the same signature |
+| Android (arm64-v8a) | `AlphaLAB-android-arm64.apk` | Runs the native Rust backend inside an in-app Android WebView. Signed with the release keystore when CI secrets are configured (see [docs/UPDATES.md](docs/UPDATES.md)); otherwise debug-signed, so Android may warn on install |
 
 ## Features
 
@@ -24,6 +24,7 @@ Installers and standalone binaries for every supported platform are published un
 - **Alphas & Portfolio Analysis**: Separates `Submitted` and `Unsubmitted` alphas with `Regular` and `Power Pool` pass highlights, submission-tier filters, and a `Category -> Dataset -> Field` tree filter. Computes combined portfolio after-cost Sharpe, drawdown, and correlation checks.
 - **Data Explorer**: Browse and filter the BRAIN data-field catalog across regions, delays, universes, and availability tags. Catalog sync paginates every dataset and field for a market into the local SQLite cache (BRAIN's catalog runs to tens of thousands of fields across markets), so exploration works from the local copy.
 - **Research Labs, Task Queue & Simulation Engine**: Search Lab, Template Lab, Evolution Lab, Power Pool Lab, Remix Lab, Super Lab, Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas generate FastExpr expressions and queue them as tasks. The local simulation engine submits single and multi-simulations to BRAIN, polls for completion, and records real task states and results.
+- **Self-update**: The desktop app checks GitHub releases, downloads the new version, verifies its SHA-256 checksum against the release `SHA256SUMS.txt`, and installs it on restart with rollback if anything fails — never interrupting running simulations.
 - **Alpha Chatbox**: Draft and refine FastExpr expressions with Gemini, Groq, OpenRouter, OpenAI, Together or DeepSeek keys, a keyless local Ollama, a custom OpenAI-compatible endpoint, or the local FastExpr fallback — with per-model request budgets tracked locally; keep chat threads stored locally, attach images or research PDFs, and send generated expressions straight to Template Lab.
 
 ## Screenshots

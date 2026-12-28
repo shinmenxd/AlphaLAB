@@ -1,1 +1,0 @@
-import{n as e}from"./useMatch-Pg_uOCxv.js";function t(t){return e(t,t.strict===!1?`params`:`_strictParams`)}export{t};
