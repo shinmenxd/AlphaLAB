@@ -23,6 +23,17 @@ previous releases shipped as v1.0.0/v1.1.0 while the workspace reported
   submitted batches instead of resubmitting them. Finished alphas
   store BRAIN's checks and measured correlation figures, refreshed
   once when correlation checks arrive pending.
+- Multi-provider AI: Gemini, Groq, OpenRouter, OpenAI, Together,
+  DeepSeek, a keyless local Ollama, and custom OpenAI-compatible
+  endpoints, each with an editable base URL and model list. Set-up
+  models persist in SQLite with per-key, per-model requests-per-minute
+  and requests-per-day budgets (day resets at midnight in the model's
+  time zone); exhausted candidates are skipped and the remaining
+  budget is shown in AI settings. Chat, Remix, Power Pool, Paste
+  Alphas and alpha descriptions use the selected provider/model.
+- Simulation engine: queued lab tasks submit single and multi
+  simulations to BRAIN, poll for completion, and record real task
+  states and results instead of staying "running" forever.
 - Research labs generate expressions (Search, Template, Evolution,
   Power Pool, Remix, Super, Settings Sampler, Fields Sampler,
   Correlation Breaker, Paste Alphas) and queue them for simulation.

@@ -10,6 +10,7 @@ const INIT_SQL: &str = include_str!("migrations/001_init.sql");
 const SIMULATIONS_SQL: &str = include_str!("migrations/002_simulations.sql");
 const BATCH3_SQL: &str = include_str!("migrations/003_batch3.sql");
 const ENGINE_BATCHES_SQL: &str = include_str!("migrations/004_engine_batches.sql");
+const LLM_SQL: &str = include_str!("migrations/005_llm.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -66,6 +67,10 @@ impl Database {
                 .await
                 .context("run 004_engine_batches.sql migration")?;
         }
+        sqlx::raw_sql(LLM_SQL)
+            .execute(&pool)
+            .await
+            .context("run 005_llm.sql migration")?;
 
         Ok(Self { pool })
     }
@@ -101,6 +106,14 @@ mod tests {
         .await
         .expect("query simulation tables");
         assert_eq!(sim_count.0, 2);
+
+        let llm_count: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('llm_models','llm_usage','llm_request_events')",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("query llm tables");
+        assert_eq!(llm_count.0, 3);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

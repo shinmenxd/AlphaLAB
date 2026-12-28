@@ -7,6 +7,7 @@ mod db;
 mod engine;
 mod error;
 mod labs;
+mod llm;
 mod secrets;
 mod sync;
 
@@ -75,7 +76,7 @@ struct AppState {
     permissions: RwLock<Vec<String>>,
     verification_url: RwLock<Option<String>>,
     llm_keys: RwLock<Vec<StoredLlmKey>>,
-    llm_models: RwLock<Vec<Value>>,
+    llm_models: RwLock<Vec<llm::ModelConfig>>,
     brain_alphas: RwLock<Vec<Value>>,
     brain_datasets: RwLock<Vec<Value>>,
     brain_fields: RwLock<Vec<Value>>,
@@ -546,21 +547,42 @@ async fn prepare_server(
 
     let saved = load_saved_session(&config.data_dir, secrets.as_deref()).unwrap_or_default();
     let saved_keys = load_llm_keys(&config.data_dir, secrets.as_deref());
-    let initial_models = if saved_keys
+    // Set-up models persist in SQLite. Seed the connections that predate
+    // model setup (a Gemini key, a custom/local endpoint with a model)
+    // once, so they show up with real budgets instead of running unseen.
+    let mut initial_models = llm::load_models(db.pool()).await;
+    let seed_model = |model: llm::ModelConfig, initial: &mut Vec<llm::ModelConfig>| {
+        if !initial
+            .iter()
+            .any(|m| m.provider == model.provider && m.id == model.id)
+        {
+            initial.push(model);
+        }
+    };
+    if saved_keys
         .iter()
         .any(|k| k.enabled && k.provider == "gemini")
     {
-        vec![json!({
-            "id": "gemini-3-flash-preview",
-            "provider": "gemini",
-            "requestsPerMinute": 15,
-            "requestsPerDay": 1500,
-            "resetTimezone": "America/Los_Angeles",
-            "maxPromptTokens": 40000
-        })]
-    } else {
-        vec![]
-    };
+        let mut model = llm::ModelConfig::synthesized("gemini", "gemini-3-flash-preview");
+        model.max_prompt_tokens = Some(40000);
+        seed_model(model, &mut initial_models);
+    }
+    for key in saved_keys.iter().filter(|k| k.enabled) {
+        if let Some(model_id) = key
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            seed_model(
+                llm::ModelConfig::synthesized(&key.provider, model_id),
+                &mut initial_models,
+            );
+        }
+    }
+    for model in &initial_models {
+        llm::upsert_model(db.pool(), model).await;
+    }
 
     let initial_limit = if saved.permissions.len() == 1 && saved.permissions[0] == "TUTORIAL" {
         400
@@ -766,7 +788,7 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
     let full_name = state.full_name.read().await.clone();
     let permissions = state.permissions.read().await.clone();
     let verification_url = state.verification_url.read().await.clone();
-    let keys = state.llm_keys.read().await;
+    let keys = state.llm_keys.read().await.clone();
     let total_keys = keys.len();
     let enabled_keys = keys.iter().filter(|k| k.enabled).count();
     let field_count = {
@@ -802,11 +824,21 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
         .iter()
         .filter(|t| matches!(t["status"].as_str(), Some("queued" | "waiting")))
         .count();
-    let requests_remaining: i64 = keys
+    let budget = llm::budget_rows(
+        state.db.pool(),
+        &key_infos(&keys),
+        &state.llm_models.read().await.clone(),
+        epoch_secs(),
+    )
+    .await;
+    let requests_remaining: i64 = budget
         .iter()
-        .filter(|k| k.enabled)
-        .filter_map(|k| k.daily_limit.map(|limit| (limit - k.used_today).max(0)))
+        .filter_map(|b| b["remainingToday"].as_i64())
         .sum();
+    let budget_reset = budget
+        .iter()
+        .filter_map(|b| b["resetInSeconds"].as_i64())
+        .min();
     Json(json!({
         "step": if signed_in { "ready" } else { "sign-in" },
         "you": {
@@ -834,8 +866,8 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
             "keys": total_keys,
             "enabledKeys": enabled_keys,
             "requestsRemainingToday": requests_remaining,
-            "budget": [],
-            "resetsInSeconds": null,
+            "budget": budget,
+            "resetsInSeconds": budget_reset,
             "headline": "Pure-Rust Axum backend active."
         },
         "catalog": {
@@ -1187,94 +1219,202 @@ async fn stop_jobs_of_kind(state: &Arc<AppState>, kind: &str) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// LLM access through stored keys (never fabricates: no key = clear error)
+// LLM access through the provider registry (never fabricates: no usable
+// provider, or an exhausted budget, is a clear error)
 // ---------------------------------------------------------------------------
 
-/// Call the configured LLM (Gemini key, or a custom OpenAI-compatible
-/// connection) and return its text. `Err` explains exactly what is
-/// missing when no usable key is stored.
+fn key_infos(keys: &[StoredLlmKey]) -> Vec<llm::KeyInfo> {
+    keys.iter()
+        .map(|k| llm::KeyInfo {
+            id: k.id,
+            provider: k.provider.clone(),
+            enabled: k.enabled,
+            daily_limit: k.daily_limit,
+            base_url: k.base_url.clone(),
+            model: k.model.clone(),
+            has_key: !k.key.trim().is_empty(),
+        })
+        .collect()
+}
+
+struct LlmReply {
+    text: String,
+    /// `provider/model` that actually answered.
+    model_ref: String,
+    tokens: i64,
+    /// Set when part of the request could not be honoured (for example
+    /// binary attachments on a provider without a multimodal path).
+    note: Option<String>,
+}
+
+/// Call the selected provider/model (or, with no hint, the first set-up
+/// model with budget left) and return its text. Candidates whose daily
+/// or per-minute budget is exhausted are skipped; if every candidate is
+/// exhausted or unreachable, the error says so with the wait involved.
+/// `gemini_parts` carries multimodal parts for the Gemini native path.
 async fn llm_complete(
     state: &Arc<AppState>,
     prompt: &str,
     model_hint: Option<&str>,
-) -> Result<(String, String), String> {
+    gemini_parts: Option<Vec<Value>>,
+) -> Result<LlmReply, String> {
     let keys = state.llm_keys.read().await.clone();
-    // Custom OpenAI-compatible connection first when it has a model.
-    if let Some(key) = keys
-        .iter()
-        .find(|k| k.enabled && k.provider == "custom" && k.base_url.is_some())
-    {
-        let base = key.base_url.clone().unwrap_or_default();
-        let model = model_hint
-            .map(str::to_string)
-            .or_else(|| key.model.clone())
-            .ok_or_else(|| "Custom LLM connection has no model configured".to_string())?;
-        let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-        let payload = json!({
-            "model": model,
-            "messages": [{ "role": "user", "content": prompt }],
-        });
-        let mut request = state
-            .http
-            .post(&url)
-            .timeout(std::time::Duration::from_secs(60))
-            .json(&payload);
-        if !key.key.trim().is_empty() {
-            request = request.bearer_auth(&key.key);
-        }
-        let resp = request
-            .send()
-            .await
-            .map_err(|e| format!("Custom LLM request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Custom LLM returned HTTP {}", resp.status()));
-        }
-        let value: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Custom LLM response was not JSON: {e}"))?;
-        let text = value["choices"][0]["message"]["content"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "Custom LLM returned no text".to_string())?;
-        return Ok((text.to_string(), model));
+    let models = state.llm_models.read().await.clone();
+    let infos = key_infos(&keys);
+    let candidates = llm::candidates(&infos, &models, model_hint);
+    if candidates.is_empty() {
+        return Err(llm::no_access_message(&infos, model_hint));
     }
-    if let Some(key) = keys.iter().find(|k| k.enabled && k.provider == "gemini") {
-        let model = model_hint
-            .filter(|m| m.contains("gemini"))
-            .unwrap_or("gemini-3-flash-preview")
-            .to_string();
-        let url = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        );
-        let payload = json!({ "contents": [{ "parts": [{ "text": prompt }] }] });
-        let resp = state
-            .http
-            .post(&url)
-            .header("x-goog-api-key", &key.key)
-            .timeout(std::time::Duration::from_secs(60))
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("Gemini request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Gemini returned HTTP {}", resp.status()));
+    let now = epoch_secs();
+    let mut problems: Vec<String> = Vec::new();
+    let mut soonest_retry: Option<i64> = None;
+    for candidate in &candidates {
+        let (headroom, _) = llm::headroom(
+            state.db.pool(),
+            candidate.key_id,
+            candidate.daily_limit,
+            &candidate.model,
+            now,
+        )
+        .await;
+        if !headroom.available() {
+            let retry = headroom.retry_after_secs.unwrap_or(60);
+            soonest_retry = Some(soonest_retry.map_or(retry, |r: i64| r.min(retry)));
+            problems.push(format!(
+                "{} budget exhausted for {} (retry in {}s)",
+                headroom.exhausted.unwrap_or("request"),
+                candidate.reference(),
+                retry
+            ));
+            continue;
         }
-        let value: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Gemini response was not JSON: {e}"))?;
-        let text = value["candidates"][0]["content"]["parts"][0]["text"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| "Gemini returned no text".to_string())?;
-        return Ok((text.to_string(), model));
+        let Some(key) = keys.iter().find(|k| k.id == candidate.key_id) else {
+            continue;
+        };
+        // Counted at dispatch: the provider counts the request whether
+        // or not it answers, so the budget must too.
+        llm::record_request(state.db.pool(), candidate.key_id, &candidate.model, now).await;
+        match llm_dispatch(state, candidate, &key.key, prompt, gemini_parts.as_deref()).await {
+            Ok((text, tokens, note)) => {
+                llm::record_tokens(
+                    state.db.pool(),
+                    candidate.key_id,
+                    &candidate.model,
+                    now,
+                    tokens,
+                )
+                .await;
+                return Ok(LlmReply {
+                    text,
+                    model_ref: candidate.reference(),
+                    tokens,
+                    note,
+                });
+            }
+            Err(message) => problems.push(message),
+        }
     }
-    Err("No enabled LLM key is configured. Add a Gemini or custom LLM key in AI settings first — nothing was generated.".into())
+    let mut message = format!(
+        "No configured model could answer: {}. Nothing was generated.",
+        problems.join("; ")
+    );
+    if let Some(retry) = soonest_retry {
+        message.push_str(&format!(" Soonest budget reset in {retry}s."));
+    }
+    Err(message)
 }
 
-async fn has_llm_key(state: &Arc<AppState>) -> bool {
-    state.llm_keys.read().await.iter().any(|k| k.enabled)
+/// One HTTP call to one candidate. The key travels in a header, never
+/// the URL, and is only sent when the provider needs one.
+async fn llm_dispatch(
+    state: &Arc<AppState>,
+    candidate: &llm::Candidate,
+    api_key: &str,
+    prompt: &str,
+    gemini_parts: Option<&[Value]>,
+) -> Result<(String, i64, Option<String>), String> {
+    let label = llm::provider_label(&candidate.provider);
+    // Local models can take a while to load and answer.
+    let timeout = std::time::Duration::from_secs(
+        if candidate.base_url.contains("127.0.0.1") || candidate.base_url.contains("localhost") {
+            180
+        } else {
+            60
+        },
+    );
+    match candidate.kind {
+        llm::ProviderKind::GeminiNative => {
+            let url = format!(
+                "{}/models/{}:generateContent",
+                candidate.base_url, candidate.model.id
+            );
+            let parts = match gemini_parts {
+                Some(parts) => parts.to_vec(),
+                None => vec![json!({ "text": prompt })],
+            };
+            let resp = state
+                .http
+                .post(&url)
+                .header("x-goog-api-key", api_key)
+                .timeout(timeout)
+                .json(&json!({ "contents": [{ "parts": parts }] }))
+                .send()
+                .await
+                .map_err(|e| format!("{label} request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("{label} returned HTTP {}", resp.status()));
+            }
+            let value: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("{label} response was not JSON: {e}"))?;
+            let (text, tokens) =
+                llm::parse_gemini(&value).ok_or_else(|| format!("{label} returned no text"))?;
+            Ok((text, tokens, None))
+        }
+        llm::ProviderKind::OpenAiCompat => {
+            if candidate.base_url.is_empty() {
+                return Err(format!("{label} connection has no base URL configured"));
+            }
+            let url = format!("{}/chat/completions", candidate.base_url);
+            let payload = json!({
+                "model": candidate.model.id,
+                "messages": [{ "role": "user", "content": prompt }],
+            });
+            let mut request = state.http.post(&url).timeout(timeout).json(&payload);
+            if !api_key.trim().is_empty() {
+                request = request.bearer_auth(api_key);
+            }
+            let resp = request
+                .send()
+                .await
+                .map_err(|e| format!("{label} request failed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("{label} returned HTTP {}", resp.status()));
+            }
+            let value: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("{label} response was not JSON: {e}"))?;
+            let (text, tokens) = llm::parse_openai_compat(&value)
+                .ok_or_else(|| format!("{label} returned no text"))?;
+            let note = gemini_parts.map(|_| {
+                format!(
+                    "{label} was sent the text only; binary attachments need the Gemini \
+                     multimodal path"
+                )
+            });
+            Ok((text, tokens, note))
+        }
+    }
+}
+
+/// Is there any provider/model combination that could answer right now
+/// (ignoring budget)? Used to label local fallbacks honestly.
+async fn has_llm_access(state: &Arc<AppState>) -> bool {
+    let keys = state.llm_keys.read().await;
+    let models = state.llm_models.read().await;
+    llm::has_access(&key_infos(&keys), &models)
 }
 
 /// Extract FastExpr expressions from LLM text (fenced blocks or lines
@@ -2073,34 +2213,79 @@ async fn api_tasks(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(jobs_summary(&state).await)
 }
 
+/// Public shape of a stored key: masked hint and budget facts only,
+/// never the key itself.
+async fn public_key_json(
+    state: &Arc<AppState>,
+    k: &StoredLlmKey,
+    models: &[llm::ModelConfig],
+) -> Value {
+    let now = epoch_secs();
+    let mut remaining_today = serde_json::Map::new();
+    let mut remaining_minute = serde_json::Map::new();
+    let mut usage_rows = Vec::new();
+    let mut used_today = 0i64;
+    for model in models.iter().filter(|m| m.provider == k.provider) {
+        let (headroom, usage) =
+            llm::headroom(state.db.pool(), k.id, k.daily_limit, model, now).await;
+        remaining_today.insert(model.id.clone(), json!(headroom.remaining_today));
+        remaining_minute.insert(model.id.clone(), json!(headroom.remaining_minute));
+        used_today += usage.used_today;
+        if usage.used_today > 0 || usage.tokens_today > 0 {
+            usage_rows.push(json!({
+                "keyId": k.id,
+                "model": model.id,
+                "day": llm::quota_day(&model.reset_timezone, now),
+                "requests": usage.used_today,
+                "tokens": usage.tokens_today,
+                "lastRequestAt": null,
+            }));
+        }
+    }
+    json!({
+        "id": k.id,
+        "provider": k.provider,
+        "label": k.label.clone().unwrap_or_else(|| {
+            if llm::preset(&k.provider).is_some_and(|p| !p.requires_key) {
+                llm::provider_label(&k.provider)
+            } else {
+                format!("{} Key", llm::provider_label(&k.provider))
+            }
+        }),
+        "hint": k.hint,
+        "enabled": k.enabled,
+        "dailyLimit": k.daily_limit,
+        "usedToday": used_today,
+        "createdAt": if k.created_at.is_empty() { Value::Null } else { json!(k.created_at) },
+        "lastError": null,
+        "lastOkAt": null,
+        "retired": llm::retired_note(&k.provider),
+        "baseUrl": k.base_url,
+        "model": k.model,
+        "remainingToday": remaining_today,
+        "remainingMinute": remaining_minute,
+        "usage": usage_rows,
+    })
+}
+
 async fn api_llm_keys(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let keys = state.llm_keys.read().await;
+    let keys = state.llm_keys.read().await.clone();
+    let models = state.llm_models.read().await.clone();
     let enabled = keys.iter().filter(|k| k.enabled).count();
-    let public_keys: Vec<Value> = keys
+    let mut public_keys = Vec::new();
+    for k in &keys {
+        public_keys.push(public_key_json(&state, k, &models).await);
+    }
+    let budget = llm::budget_rows(state.db.pool(), &key_infos(&keys), &models, epoch_secs()).await;
+    let reset_in = budget
         .iter()
-        .map(|k| {
-            json!({
-                "id": k.id,
-                "provider": k.provider,
-                "label": k.label.clone().unwrap_or_else(|| format!("{} Key", k.provider)),
-                "hint": k.hint,
-                "enabled": k.enabled,
-                "dailyLimit": k.daily_limit,
-                "usedToday": k.used_today,
-                "createdAt": if k.created_at.is_empty() { Value::Null } else { json!(k.created_at) },
-                "lastError": null,
-                "lastOkAt": null,
-                "retired": null,
-                "remainingToday": {},
-                "usage": []
-            })
-        })
-        .collect();
+        .filter_map(|b| b["resetInSeconds"].as_i64())
+        .min();
     Json(json!({
         "keys": public_keys,
         "enabled": enabled,
-        "budget": [],
-        "resetInSeconds": null
+        "budget": budget,
+        "resetInSeconds": reset_in
     }))
 }
 
@@ -2110,6 +2295,11 @@ struct AddKeyPayload {
     label: Option<String>,
     provider: Option<String>,
     daily_limit: Option<i64>,
+    /// Editable endpoint; empty means the provider preset's base URL.
+    #[serde(default, alias = "baseUrl")]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn api_llm_keys_add(
@@ -2117,40 +2307,86 @@ async fn api_llm_keys_add(
     Json(req): Json<AddKeyPayload>,
 ) -> Json<Value> {
     let raw = req.key.trim().to_string();
+    let provider = req.provider.unwrap_or_else(|| "gemini".into());
+    let Some(preset) = llm::preset(&provider) else {
+        return Json(json!({
+            "ok": false,
+            "error": format!("{provider} is not a provider AlphaLAB knows; pick one from the list.")
+        }));
+    };
+    if preset.requires_key && raw.is_empty() {
+        return Json(json!({
+            "ok": false,
+            "error": format!("{} needs an API key; nothing was saved.", preset.label)
+        }));
+    }
+    if provider == "custom" && req.base_url.as_deref().is_none_or(|u| u.trim().is_empty()) {
+        return Json(json!({
+            "ok": false,
+            "error": "A custom provider needs its base URL; nothing was saved."
+        }));
+    }
     if !raw.is_empty() && state.secrets.is_none() {
         return Json(json!({
             "ok": false,
             "error": "Secure key storage is unavailable (secret key file unreadable); the key was not saved."
         }));
     }
-    let hint = masked_hint(&raw);
-    let mut keys = state.llm_keys.write().await;
-    let next_id = keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
-    let item = StoredLlmKey {
-        id: next_id,
-        provider: req.provider.unwrap_or_else(|| "gemini".into()),
-        label: req.label.filter(|s| !s.trim().is_empty()),
-        hint: hint.clone(),
-        key: raw,
-        enabled: true,
-        daily_limit: req.daily_limit,
-        used_today: 0,
-        created_at: now_iso_utc(),
-        base_url: None,
-        model: None,
-        preset: None,
+    let base_url = req
+        .base_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty() && u != preset.base_url);
+    let model = req
+        .model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    let hint = if raw.is_empty() {
+        "no key".to_string()
+    } else {
+        masked_hint(&raw)
     };
-    keys.push(item.clone());
-    save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
-    Json(json!({
-        "id": item.id,
-        "provider": item.provider,
-        "label": item.label,
-        "hint": item.hint,
-        "enabled": item.enabled,
-        "dailyLimit": item.daily_limit,
-        "usedToday": item.used_today
-    }))
+    let item = {
+        let mut keys = state.llm_keys.write().await;
+        let next_id = keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+        let item = StoredLlmKey {
+            id: next_id,
+            provider,
+            label: req.label.filter(|s| !s.trim().is_empty()),
+            hint,
+            key: raw,
+            enabled: true,
+            daily_limit: req.daily_limit.filter(|limit| *limit >= 1),
+            used_today: 0,
+            created_at: now_iso_utc(),
+            base_url,
+            model: model.clone(),
+            preset: None,
+        };
+        keys.push(item.clone());
+        save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
+        item
+    };
+    // A model named at connect time (Ollama, custom) is set up with the
+    // preset's guardrails so it can answer straight away.
+    if let Some(model_id) = &model {
+        ensure_model_config(&state, &item.provider, model_id).await;
+    }
+    let models = state.llm_models.read().await.clone();
+    Json(public_key_json(&state, &item, &models).await)
+}
+
+/// Set up `provider/model` with preset guardrails if it is not set up yet.
+async fn ensure_model_config(state: &Arc<AppState>, provider: &str, model_id: &str) {
+    let mut models = state.llm_models.write().await;
+    if models
+        .iter()
+        .any(|m| m.provider == provider && m.id == model_id)
+    {
+        return;
+    }
+    let config = llm::ModelConfig::synthesized(provider, model_id);
+    llm::upsert_model(state.db.pool(), &config).await;
+    models.push(config);
 }
 
 #[derive(Deserialize)]
@@ -2158,6 +2394,10 @@ struct UpdateKeyPayload {
     enabled: Option<bool>,
     daily_limit: Option<i64>,
     clear_daily_limit: Option<bool>,
+    label: Option<String>,
+    #[serde(default, alias = "baseUrl")]
+    base_url: Option<String>,
+    model: Option<String>,
 }
 
 async fn api_llm_keys_update(
@@ -2165,8 +2405,11 @@ async fn api_llm_keys_update(
     Path(id): Path<usize>,
     Json(req): Json<UpdateKeyPayload>,
 ) -> Json<Value> {
-    let mut keys = state.llm_keys.write().await;
-    if let Some(k) = keys.iter_mut().find(|k| k.id == id) {
+    let updated = {
+        let mut keys = state.llm_keys.write().await;
+        let Some(k) = keys.iter_mut().find(|k| k.id == id) else {
+            return Json(json!({}));
+        };
         if let Some(en) = req.enabled {
             k.enabled = en;
         }
@@ -2175,19 +2418,25 @@ async fn api_llm_keys_update(
         } else if let Some(lim) = req.daily_limit {
             k.daily_limit = Some(lim);
         }
-        let out = json!({
-            "id": k.id,
-            "provider": k.provider,
-            "label": k.label,
-            "hint": k.hint,
-            "enabled": k.enabled,
-            "dailyLimit": k.daily_limit,
-            "usedToday": k.used_today
-        });
+        if let Some(label) = req.label {
+            k.label = Some(label).filter(|s| !s.trim().is_empty());
+        }
+        if let Some(base_url) = req.base_url {
+            k.base_url =
+                Some(base_url.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+        }
+        if let Some(model) = req.model {
+            k.model = Some(model.trim().to_string()).filter(|m| !m.is_empty());
+        }
+        let snapshot = k.clone();
         save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
-        return Json(out);
+        snapshot
+    };
+    if let Some(model_id) = &updated.model {
+        ensure_model_config(&state, &updated.provider, model_id).await;
     }
-    Json(json!({}))
+    let models = state.llm_models.read().await.clone();
+    Json(public_key_json(&state, &updated, &models).await)
 }
 
 async fn api_llm_keys_delete(
@@ -2200,6 +2449,9 @@ async fn api_llm_keys_delete(
     StatusCode::NO_CONTENT
 }
 
+/// Ask the provider whether this connection works: Gemini's model list,
+/// or `GET {base}/models` for OpenAI-compatible providers (Ollama
+/// included). The key travels in a header, never the URL.
 async fn api_llm_keys_check(
     State(state): State<Arc<AppState>>,
     Path(id): Path<usize>,
@@ -2208,53 +2460,74 @@ async fn api_llm_keys_check(
         let keys = state.llm_keys.read().await;
         keys.iter().find(|k| k.id == id).cloned()
     };
-    if let Some(k) = found {
-        if k.provider == "gemini" {
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models?key={}",
-                k.key
-            );
-            match state
-                .http
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(6))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    return Json(json!({
-                        "id": k.id,
-                        "ok": true,
-                        "provider": k.provider,
-                        "hint": k.hint
-                    }));
-                }
-                Ok(resp) => {
-                    let status = resp.status();
-                    let err_body = resp.text().await.unwrap_or_default();
-                    return Json(json!({
-                        "id": k.id,
-                        "ok": false,
-                        "error": format!("Gemini returned {status}: {}", err_body.chars().take(180).collect::<String>())
-                    }));
-                }
-                Err(e) => {
-                    return Json(json!({
-                        "id": k.id,
-                        "ok": false,
-                        "error": format!("Request failed: {e}")
-                    }));
-                }
-            }
-        }
+    let Some(k) = found else {
+        return Json(json!({ "id": id, "keyId": id, "ok": false, "error": "Key not found" }));
+    };
+    let label = llm::provider_label(&k.provider);
+    let info = key_infos(std::slice::from_ref(&k)).into_iter().next();
+    let Some(info) = info.filter(|i| llm::preset(&i.provider).is_some()) else {
         return Json(json!({
-            "id": k.id,
-            "ok": true,
-            "provider": k.provider,
-            "hint": k.hint
+            "id": k.id, "keyId": k.id, "ok": false,
+            "error": llm::retired_note(&k.provider).unwrap_or_else(|| "Unknown provider".into())
+        }));
+    };
+    let base = info.resolved_base_url();
+    if base.is_empty() {
+        return Json(json!({
+            "id": k.id, "keyId": k.id, "ok": false,
+            "error": format!("{label} has no base URL configured")
         }));
     }
-    Json(json!({ "id": id, "ok": false, "error": "Key not found" }))
+    let url = format!("{base}/models");
+    let mut request = state
+        .http
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(8));
+    if llm::preset(&k.provider).map(|p| p.kind) == Some(llm::ProviderKind::GeminiNative) {
+        request = request.header("x-goog-api-key", &k.key);
+    } else if !k.key.trim().is_empty() {
+        request = request.bearer_auth(&k.key);
+    }
+    match request.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let models = resp
+                .json::<Value>()
+                .await
+                .map(|v| {
+                    let listed = llm::parse_model_list(&v);
+                    if listed.is_empty() {
+                        v["models"].as_array().map(|a| a.len()).unwrap_or(0)
+                    } else {
+                        listed.len()
+                    }
+                })
+                .unwrap_or(0);
+            Json(json!({
+                "id": k.id,
+                "keyId": k.id,
+                "ok": true,
+                "provider": k.provider,
+                "hint": k.hint,
+                "models": models
+            }))
+        }
+        Ok(resp) => {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            Json(json!({
+                "id": k.id,
+                "keyId": k.id,
+                "ok": false,
+                "error": format!("{label} returned {status}: {}", err_body.chars().take(180).collect::<String>())
+            }))
+        }
+        Err(e) => Json(json!({
+            "id": k.id,
+            "keyId": k.id,
+            "ok": false,
+            "error": format!("Could not reach {label} at {base}: {e}")
+        })),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2297,43 +2570,65 @@ async fn api_llm_custom_connect(
             "error": "Secure key storage is unavailable (secret key file unreadable); nothing was saved."
         }));
     }
-    let mut keys = state.llm_keys.write().await;
-    if let Some(existing) = keys.iter_mut().find(|k| k.provider == "custom") {
-        existing.preset = req.preset;
-        existing.base_url = req.base_url;
-        existing.model = req.model;
-        existing.enabled = true;
-        // An empty key field means "keep the saved key" (the frontend no
-        // longer holds it, so it cannot send it back).
-        if !api_key.is_empty() {
-            existing.hint = masked_hint(&api_key);
-            existing.key = api_key;
-        }
-    } else {
-        let next_id = keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
-        keys.push(StoredLlmKey {
-            id: next_id,
-            provider: "custom".into(),
-            label: Some("Custom / local provider".into()),
-            hint: masked_hint(&api_key),
-            key: api_key,
-            enabled: true,
-            daily_limit: None,
-            used_today: 0,
-            created_at: now_iso_utc(),
-            base_url: req.base_url,
-            model: req.model,
-            preset: req.preset,
+    // The Ollama preset defaults to its usual local address.
+    let base_url = req
+        .base_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            (req.preset.as_deref() == Some("ollama"))
+                .then(|| "http://127.0.0.1:11434/v1".to_string())
         });
+    let model = req
+        .model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
+    {
+        let mut keys = state.llm_keys.write().await;
+        if let Some(existing) = keys.iter_mut().find(|k| k.provider == "custom") {
+            existing.preset = req.preset;
+            existing.base_url = base_url;
+            existing.model = model.clone();
+            existing.enabled = true;
+            // An empty key field means "keep the saved key" (the frontend no
+            // longer holds it, so it cannot send it back).
+            if !api_key.is_empty() {
+                existing.hint = masked_hint(&api_key);
+                existing.key = api_key;
+            }
+        } else {
+            let next_id = keys.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+            keys.push(StoredLlmKey {
+                id: next_id,
+                provider: "custom".into(),
+                label: Some("Custom / local provider".into()),
+                hint: if api_key.is_empty() {
+                    "no key".into()
+                } else {
+                    masked_hint(&api_key)
+                },
+                key: api_key,
+                enabled: true,
+                daily_limit: None,
+                used_today: 0,
+                created_at: now_iso_utc(),
+                base_url,
+                model: model.clone(),
+                preset: req.preset,
+            });
+        }
+        save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
     }
-    save_llm_keys(&state.data_dir, state.secrets.as_deref(), &keys);
+    if let Some(model_id) = &model {
+        ensure_model_config(&state, "custom", model_id).await;
+    }
     Json(json!({ "ok": true }))
 }
 
 async fn api_llm_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     let models = state.llm_models.read().await;
     Json(json!({
-        "models": *models,
+        "models": models.iter().map(|m| m.to_json()).collect::<Vec<_>>(),
         "defaultPromptTokens": 40000,
         "note": "Requests per day is the limit that ends a session."
     }))
@@ -2342,62 +2637,160 @@ async fn api_llm_models(State(state): State<Arc<AppState>>) -> Json<Value> {
 async fn api_llm_models_set(
     State(state): State<Arc<AppState>>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> (StatusCode, Json<Value>) {
     let provider = body
         .get("provider")
         .and_then(|v| v.as_str())
-        .unwrap_or("gemini");
+        .unwrap_or("gemini")
+        .trim()
+        .to_string();
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
-        .unwrap_or("gemini-2.5-flash");
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if llm::preset(&provider).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{provider} is not a provider AlphaLAB knows") })),
+        );
+    }
+    if model.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "A model ID is needed" })),
+        );
+    }
+    let preset = llm::preset(&provider).expect("checked above");
     let rpm = body
         .get("requests_per_minute")
         .and_then(|v| v.as_i64())
-        .unwrap_or(15);
+        .unwrap_or(preset.default_rpm);
     let rpd = body
         .get("requests_per_day")
         .and_then(|v| v.as_i64())
-        .unwrap_or(1500);
+        .unwrap_or(preset.default_rpd);
+    if rpm < 1 || rpd < 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Requests per minute and per day must both be at least 1" })),
+        );
+    }
     let tz = body
         .get("reset_timezone")
         .and_then(|v| v.as_str())
-        .unwrap_or("UTC");
-    let max_pt = body.get("max_prompt_tokens").and_then(|v| v.as_i64());
-    let entry = json!({
-        "id": model,
-        "provider": provider,
-        "requestsPerMinute": rpm,
-        "requestsPerDay": rpd,
-        "resetTimezone": tz,
-        "maxPromptTokens": max_pt
-    });
+        .unwrap_or(preset.reset_timezone)
+        .trim()
+        .to_string();
+    if !llm::valid_timezone(&tz) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("{tz} is not a time zone this machine knows") })),
+        );
+    }
+    let config = llm::ModelConfig {
+        provider,
+        id: model,
+        rpm,
+        rpd,
+        reset_timezone: tz,
+        max_prompt_tokens: body
+            .get("max_prompt_tokens")
+            .and_then(|v| v.as_i64())
+            .filter(|n| *n >= 1),
+    };
+    llm::upsert_model(state.db.pool(), &config).await;
     let mut models = state.llm_models.write().await;
-    models.retain(|m| {
-        !(m.get("provider").and_then(|v| v.as_str()) == Some(provider)
-            && m.get("id").and_then(|v| v.as_str()) == Some(model))
-    });
-    models.push(entry.clone());
-    Json(entry)
+    models.retain(|m| !(m.provider == config.provider && m.id == config.id));
+    models.push(config.clone());
+    (StatusCode::OK, Json(config.to_json()))
 }
 
-async fn api_llm_models_del(State(state): State<Arc<AppState>>) -> StatusCode {
-    state.llm_models.write().await.clear();
+#[derive(Deserialize)]
+struct DeleteModelQuery {
+    provider: Option<String>,
+    model: Option<String>,
+}
+
+async fn api_llm_models_del(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DeleteModelQuery>,
+) -> StatusCode {
+    // With provider+model, remove just that model (today's counts are
+    // kept); without them, clear the whole set-up list.
+    match (query.provider, query.model) {
+        (Some(provider), Some(model)) => {
+            llm::delete_model(state.db.pool(), &provider, &model).await;
+            state
+                .llm_models
+                .write()
+                .await
+                .retain(|m| !(m.provider == provider && m.id == model));
+        }
+        _ => {
+            llm::delete_all_models(state.db.pool()).await;
+            state.llm_models.write().await.clear();
+        }
+    }
     StatusCode::NO_CONTENT
 }
 
-async fn api_llm_provider_models(Path(provider): Path<String>) -> Json<Value> {
-    let models = match provider.as_str() {
-        "gemini" => vec![
-            "gemini-3-flash-preview",
-            "gemini-3.1-flash-lite-preview",
-            "gemini-flash-lite-latest",
-            "gemini-3.1-pro-preview",
-        ],
-        "groq" => vec!["llama-3.3-70b-versatile"],
-        _ => vec!["openrouter/auto"],
+/// Models a provider offers: the live list from a connected key when it
+/// answers, otherwise the preset's starter list (labelled by `source`).
+async fn api_llm_provider_models(
+    State(state): State<Arc<AppState>>,
+    Path(provider): Path<String>,
+) -> Json<Value> {
+    let Some(preset) = llm::preset(&provider) else {
+        return Json(json!({
+            "error": format!("{provider} is not a provider AlphaLAB knows"),
+            "models": [],
+            "source": "preset"
+        }));
     };
-    Json(json!({ "error": null, "models": models }))
+    let key = {
+        let keys = state.llm_keys.read().await;
+        keys.iter()
+            .find(|k| k.enabled && k.provider == provider)
+            .cloned()
+    };
+    if let Some(k) = key {
+        let info = key_infos(std::slice::from_ref(&k)).into_iter().next();
+        if let Some(info) = info.filter(|i| !i.resolved_base_url().is_empty()) {
+            let url = format!("{}/models", info.resolved_base_url());
+            let mut request = state
+                .http
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(6));
+            if preset.kind == llm::ProviderKind::GeminiNative {
+                request = request.header("x-goog-api-key", &k.key);
+            } else if !k.key.trim().is_empty() {
+                request = request.bearer_auth(&k.key);
+            }
+            if let Ok(resp) = request.send().await
+                && resp.status().is_success()
+                && let Ok(value) = resp.json::<Value>().await
+            {
+                let mut listed = llm::parse_model_list(&value);
+                if listed.is_empty()
+                    && let Some(rows) = value["models"].as_array()
+                {
+                    // Gemini lists `models/{id}` names.
+                    listed = rows
+                        .iter()
+                        .filter_map(|r| r["name"].as_str())
+                        .map(|name| name.trim_start_matches("models/").to_string())
+                        .collect();
+                    listed.sort();
+                }
+                if !listed.is_empty() {
+                    return Json(json!({ "error": null, "models": listed, "source": "live" }));
+                }
+            }
+        }
+    }
+    Json(json!({ "error": null, "models": preset.models, "source": "preset" }))
 }
 
 async fn api_llm_prompts() -> Json<Value> {
@@ -2511,7 +2904,7 @@ async fn local_api_guard(req: Request<Body>, next: Next) -> Response {
 async fn api_chat_options() -> Json<Value> {
     Json(json!({
         "defaultReasoning": "medium",
-        "note": "Powered by Kibo AI (Gemini / Local)",
+        "note": "Powered by the provider and model you select in AI settings",
         "reasoning": [
             { "id": "low", "label": "Fast" },
             { "id": "medium", "label": "Balanced" },
@@ -2620,13 +3013,17 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
     .execute(state.db.pool())
     .await;
 
+    // The selected model arrives as a `provider/model` ref; no model
+    // means automatic (first set-up model with budget left).
     let requested_model = req
         .model
         .clone()
-        .unwrap_or_else(|| "gemini-3-flash-preview".into());
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty());
     let mut catalog_note: Option<String> = None;
     let mut used_model = "local-fastexpr".to_string();
     let mut reply_text: Option<String> = None;
+    let mut reply_tokens: i64 = 0;
 
     let mut combined_attachments: Vec<&ChatAttachment> = Vec::new();
     if let Some(imgs) = &req.images {
@@ -2646,7 +3043,7 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
     }
     let has_binary_attachments = combined_attachments.iter().any(|a| !a.data.is_empty());
 
-    if requested_model != "local-fastexpr" {
+    if requested_model.as_deref() != Some("local-fastexpr") {
         let field_sample: Vec<String> = state
             .brain_fields
             .read()
@@ -2676,15 +3073,10 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
             scope["universe"].as_str().unwrap_or("TOP3000"),
             req.text
         );
-        // Multimodal path stays Gemini-only (inlineData parts); the key
-        // travels in a header, never the URL.
-        let gemini_key = {
-            let keys = state.llm_keys.read().await;
-            keys.iter()
-                .find(|k| k.enabled && k.provider == "gemini")
-                .map(|k| k.key.clone())
-        };
-        if has_binary_attachments && let Some(key) = gemini_key {
+        // Binary attachments ride the Gemini multimodal path
+        // (inlineData parts) when a Gemini candidate answers; other
+        // providers get the text and a note saying so.
+        let gemini_parts = has_binary_attachments.then(|| {
             let mut parts = vec![json!({ "text": prompt })];
             for att in combined_attachments.iter().take(6) {
                 if !att.data.is_empty() {
@@ -2696,79 +3088,45 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
                     }));
                 }
             }
-            let model = if requested_model.contains("gemini") {
-                requested_model.as_str()
-            } else {
-                "gemini-3-flash-preview"
-            };
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            );
-            match state
-                .http
-                .post(&url)
-                .header("x-goog-api-key", key)
-                .timeout(std::time::Duration::from_secs(60))
-                .json(&json!({ "contents": [{ "parts": parts }] }))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(v) = resp.json::<Value>().await
-                        && let Some(txt) =
-                            v["candidates"][0]["content"]["parts"][0]["text"].as_str()
-                    {
-                        reply_text = Some(txt.to_string());
-                        used_model = model.to_string();
-                    }
-                }
-                Ok(resp) => {
-                    catalog_note = Some(format!(
-                        "Gemini attachment request failed (HTTP {}); answered without the attachment",
-                        resp.status()
-                    ));
-                }
-                Err(err) => {
-                    catalog_note = Some(format!("Gemini request failed ({err}); answered locally"));
-                }
+            parts
+        });
+        match llm_complete(&state, &prompt, requested_model.as_deref(), gemini_parts).await {
+            Ok(reply) => {
+                reply_text = Some(reply.text);
+                used_model = reply.model_ref;
+                reply_tokens = reply.tokens;
+                catalog_note = reply.note;
             }
-        }
-        if reply_text.is_none() {
-            match llm_complete(&state, &prompt, Some(&requested_model)).await {
-                Ok((text, model)) => {
-                    reply_text = Some(text);
-                    used_model = model;
-                }
-                Err(message) => {
-                    catalog_note = Some(message);
-                }
+            Err(message) => {
+                catalog_note = Some(message);
             }
         }
     }
 
     let final_reply = reply_text.unwrap_or_else(|| {
-        // Honest local fallback: no model ran, so say so and only do
+        // Honest local fallback: no model ran, so say why and only do
         // deterministic checks on what the user pasted.
+        let reason = catalog_note.clone().unwrap_or_else(|| {
+            "No AI provider is connected yet. Add a key or connect a local Ollama in \
+             AI settings."
+                .to_string()
+        });
         let operators = Vec::new();
         let trimmed = req.text.trim();
         if trimmed.contains('(') {
             match labs::validate_expression(trimmed, &operators) {
                 Ok(()) => format!(
-                    "No LLM key is configured, so this is the local checker, not a model answer. \
-                     Your expression `{trimmed}` is structurally valid FastExpr (balanced, no \
-                     template holes). Add a Gemini or custom LLM key in AI settings for research chat."
+                    "{reason} This is the local checker, not a model answer: your \
+                     expression `{trimmed}` is structurally valid FastExpr (balanced, \
+                     no template holes)."
                 ),
                 Err(problem) => format!(
-                    "No LLM key is configured, so this is the local checker, not a model answer. \
-                     Your expression has a problem: {problem}. Add a Gemini or custom LLM key in \
-                     AI settings for research chat."
+                    "{reason} This is the local checker, not a model answer: your \
+                     expression has a problem: {problem}."
                 ),
             }
         } else {
-            "No LLM key is configured, so Alpha Chatbox cannot answer research questions yet. \
-             Add a Gemini or custom LLM key in AI settings. Locally, paste a FastExpr expression \
-             and I will check its structure."
-                .to_string()
+            format!("{reason} Locally, paste a FastExpr expression and I will check its structure.")
         }
     });
 
@@ -2796,7 +3154,7 @@ async fn api_chat(State(state): State<Arc<AppState>>, Json(req): Json<ChatReq>) 
         "reasoning": reasoning,
         "reply": final_reply,
         "threadId": thread_id,
-        "usage": { "inputTokens": 0, "outputTokens": 0 }
+        "usage": { "inputTokens": 0, "outputTokens": 0, "totalTokens": reply_tokens }
     }))
 }
 
@@ -6505,38 +6863,16 @@ async fn api_catalog_pyramids(
 }
 
 async fn api_llm_providers() -> Json<Value> {
+    // Free and local providers first, billed ones last; each preset's
+    // base URL and starter models are editable when a key is added and
+    // when a model is set up.
+    let mut providers: Vec<&llm::ProviderPreset> = llm::PROVIDERS.iter().collect();
+    providers.sort_by_key(|p| p.paid);
     Json(json!({
         "default": "gemini",
-        "paidNote": "",
-        "providers": [
-            {
-                "id": "gemini",
-                "label": "Google Gemini",
-                "keyHint": "AIza...",
-                "limitsUrl": "https://ai.google.dev",
-                "onboardingUrl": "https://aistudio.google.com",
-                "paid": false,
-                "tierNote": "Free tier available"
-            },
-            {
-                "id": "groq",
-                "label": "Groq",
-                "keyHint": "gsk_...",
-                "limitsUrl": "https://console.groq.com",
-                "onboardingUrl": "https://console.groq.com",
-                "paid": false,
-                "tierNote": "Free tier available"
-            },
-            {
-                "id": "openrouter",
-                "label": "OpenRouter",
-                "keyHint": "sk-or-...",
-                "limitsUrl": "https://openrouter.ai",
-                "onboardingUrl": "https://openrouter.ai",
-                "paid": false,
-                "tierNote": "Free tier available"
-            }
-        ],
+        "paidNote": "These providers bill per use. Add a key with a daily cap and \
+                     AlphaLAB stops at it, every day, until each model's day resets.",
+        "providers": providers.iter().map(|p| llm::provider_json(p)).collect::<Vec<_>>(),
         "retired": []
     }))
 }
@@ -6898,7 +7234,7 @@ async fn api_power_pool_lab_tasks(
             Err(message) => bad_request(message),
         };
     }
-    if has_llm_key(&state).await
+    if has_llm_access(&state).await
         && body["model"].is_string()
         && let Ok(runs) =
             llm_lab_runs(&state, &body, &fields, &operators, target, "power-pool").await
@@ -6999,8 +7335,8 @@ async fn llm_lab_runs(
         }
     );
     let model_hint = body["model"].as_str();
-    let (text, _model) = llm_complete(state, &prompt, model_hint).await?;
-    let expressions = expressions_from_llm_text(&text, operators);
+    let reply = llm_complete(state, &prompt, model_hint, None).await?;
+    let expressions = expressions_from_llm_text(&reply.text, operators);
     if expressions.is_empty() {
         return Err(
             "The LLM reply contained no valid FastExpr expression; nothing was queued".into(),
@@ -7061,11 +7397,11 @@ async fn api_remix_lab_preview(
         })
         .collect();
     let (called, _) = labs::identifiers(&expression);
-    let llm_ready = has_llm_key(&state).await;
+    let llm_ready = has_llm_access(&state).await;
     let only_model = body["only_model"].as_bool().unwrap_or(false);
     let mut problems = Vec::new();
     if only_model && !llm_ready {
-        problems.push("Remix with only-model needs an LLM key; add one in AI settings or turn only-model off for labelled local variations".to_string());
+        problems.push("Remix with only-model needs a connected AI provider; add a key or connect Ollama in AI settings, or turn only-model off for labelled local variations".to_string());
     }
     let _ = operators;
     Json(json!({
@@ -7092,7 +7428,7 @@ async fn api_remix_lab_preview(
         "verdict": if llm_ready {
             "Ready to remix with the configured LLM"
         } else {
-            "No LLM key configured: local deterministic variations will be generated and labelled"
+            "No AI provider connected: local deterministic variations will be generated and labelled"
         },
         "warnings": [],
     }))
@@ -7111,7 +7447,7 @@ async fn api_remix_lab_tasks(
     };
     let target = body["simulations"].as_u64().unwrap_or(20).clamp(1, 500) as usize;
     let only_model = body["only_model"].as_bool().unwrap_or(false);
-    if has_llm_key(&state).await {
+    if has_llm_access(&state).await {
         let mut llm_body = body.clone();
         let parent = alpha_settings(&alpha);
         for key in [
@@ -7153,7 +7489,7 @@ async fn api_remix_lab_tasks(
         }
     } else if only_model {
         return bad_request(
-            "Remix with only-model needs an LLM key. Add a Gemini or custom LLM key in AI settings, or turn only-model off to use labelled local variations.",
+            "Remix with only-model needs a connected AI provider. Add a key or connect Ollama in AI settings, or turn only-model off to use labelled local variations.",
         );
     }
     let runs = labs::remix_local_generate(
@@ -7434,21 +7770,22 @@ async fn api_paste_alphas_read(
     let started = std::time::Instant::now();
     let text = body["text"].as_str().unwrap_or("");
     let model = body["model"].as_str().map(str::to_string);
-    // AI reader only when a model was asked for AND a key is stored;
-    // otherwise the local parser, labelled in `problems`/`model`.
-    if model.is_some() && has_llm_key(&state).await {
+    // AI reader only when a model was asked for AND that provider is
+    // connected; otherwise the local parser, labelled in `problems`.
+    if model.is_some() && has_llm_access(&state).await {
         let prompt = format!(
             "Extract every WorldQuant BRAIN alpha from this text. Reply with one JSON array only: \
              [{{\"expression\": \"...\", \"given\": {{\"region\": \"USA\", \"decay\": \"6\"}}}}] \
              including any settings stated for each alpha. Text:\n{text}"
         );
-        match llm_complete(&state, &prompt, model.as_deref()).await {
-            Ok((reply, used_model)) => {
-                let json_start = reply.find('[');
-                let json_end = reply.rfind(']');
+        match llm_complete(&state, &prompt, model.as_deref(), None).await {
+            Ok(reply) => {
+                let (reply_text, used_model, tokens) = (reply.text, reply.model_ref, reply.tokens);
+                let json_start = reply_text.find('[');
+                let json_end = reply_text.rfind(']');
                 if let (Some(start), Some(end)) = (json_start, json_end)
                     && end > start
-                    && let Ok(alphas) = serde_json::from_str::<Value>(&reply[start..=end])
+                    && let Ok(alphas) = serde_json::from_str::<Value>(&reply_text[start..=end])
                     && alphas.as_array().is_some_and(|a| !a.is_empty())
                 {
                     return Json(json!({
@@ -7456,7 +7793,7 @@ async fn api_paste_alphas_read(
                         "model": used_model,
                         "problems": [],
                         "seconds": started.elapsed().as_secs_f64(),
-                        "tokens": 0,
+                        "tokens": tokens,
                     }));
                 }
                 return Json(json!({
@@ -7483,7 +7820,7 @@ async fn api_paste_alphas_read(
         "alphas": alphas,
         "model": null,
         "problems": if model.is_some() {
-            vec!["No LLM key configured; the local parser was used".to_string()]
+            vec!["No AI provider is connected for that model; the local parser was used".to_string()]
         } else {
             vec![]
         },
@@ -7776,21 +8113,32 @@ async fn api_evolution_lab_preview(
 }
 
 async fn api_power_pool_lab_options(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let has_key = has_llm_key(&state).await;
-    let models = if has_key {
-        vec![json!({
-            "ref": "gemini/gemini-3-flash-preview",
-            "id": "gemini-3-flash-preview",
-            "label": "Gemini 3 Flash Preview",
-            "provider": "gemini",
-            "rpm": 15,
-            "rpd": 1500
-        })]
-    } else {
-        vec![]
-    };
+    // Every set-up model with a usable connection, in set-up order.
+    let keys = state.llm_keys.read().await.clone();
+    let infos = key_infos(&keys);
+    let models: Vec<Value> = state
+        .llm_models
+        .read()
+        .await
+        .iter()
+        .filter(|m| infos.iter().any(|k| k.usable() && k.provider == m.provider))
+        .map(|m| {
+            json!({
+                "ref": m.reference(),
+                "id": m.id,
+                "label": format!("{} · {}", m.id, llm::provider_label(&m.provider)),
+                "provider": m.provider,
+                "rpm": m.rpm,
+                "rpd": m.rpd
+            })
+        })
+        .collect();
+    let default_model = models
+        .first()
+        .map(|m| m["ref"].clone())
+        .unwrap_or(Value::Null);
     Json(json!({
-        "defaultModel": if has_key { json!("gemini/gemini-3-flash-preview") } else { Value::Null },
+        "defaultModel": default_model,
         "maxSimulations": 500,
         "models": models
     }))
@@ -7823,12 +8171,12 @@ async fn api_power_pool_lab_preview(
         Ok(_) => vec![],
         Err(message) => vec![message.clone()],
     };
-    if body["only_model"].as_bool().unwrap_or(false) && !has_llm_key(&state).await {
-        problems.push("Only-model Power Pool needs an LLM key; add one in AI settings or turn only-model off for local generation".to_string());
+    if body["only_model"].as_bool().unwrap_or(false) && !has_llm_access(&state).await {
+        problems.push("Only-model Power Pool needs a connected AI provider; add a key or connect Ollama in AI settings, or turn only-model off for local generation".to_string());
     }
     Json(json!({
         "fields": pool.len(),
-        "llmCalls": if has_llm_key(&state).await && body["model"].is_string() { 1 } else { 0 },
+        "llmCalls": if has_llm_access(&state).await && body["model"].is_string() { 1 } else { 0 },
         "neutralizations": body["neutralizations"].as_array().cloned().unwrap_or_else(|| vec![json!("SUBINDUSTRY")]),
         "problems": problems,
         "prompt": null,
@@ -8801,7 +9149,7 @@ async fn api_alpha_description(
         return api_error(StatusCode::NOT_FOUND, "Alpha not found");
     };
     let fields = state.brain_fields.read().await.clone();
-    if has_llm_key(&state).await {
+    if has_llm_access(&state).await {
         let expression = alpha["expression"].as_str().unwrap_or("");
         let used = labs::expression_fields(expression);
         let field_lines: Vec<String> = used
@@ -8825,11 +9173,15 @@ async fn api_alpha_description(
         let model_hint = merged_preferences(&state).await["descriptionModel"]
             .as_str()
             .map(str::to_string);
-        match llm_complete(&state, &prompt, model_hint.as_deref()).await {
-            Ok((text, model)) => {
+        match llm_complete(&state, &prompt, model_hint.as_deref(), None).await {
+            Ok(reply) => {
                 return (
                     StatusCode::OK,
-                    Json(json!({ "description": text, "model": model, "tokens": 0 })),
+                    Json(json!({
+                        "description": reply.text,
+                        "model": reply.model_ref,
+                        "tokens": reply.tokens
+                    })),
                 );
             }
             Err(message) => {
@@ -8849,7 +9201,7 @@ async fn api_alpha_description(
         StatusCode::OK,
         Json(json!({
             "description": labs::template_description(&alpha, &fields),
-            "model": "template (no LLM key configured)",
+            "model": "template (no AI provider connected)",
             "tokens": 0,
         })),
     )
@@ -11231,6 +11583,213 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn llm_provider_registry_lists_presets_with_editable_endpoints() {
+        let app = build_router(test_state().await);
+        let (status, body) = get_json(app.clone(), "/api/llm/providers").await;
+        assert_eq!(status, StatusCode::OK);
+        let providers = body["providers"].as_array().expect("providers");
+        let ids: Vec<&str> = providers.iter().filter_map(|p| p["id"].as_str()).collect();
+        for id in [
+            "gemini",
+            "groq",
+            "openrouter",
+            "ollama",
+            "openai",
+            "together",
+            "deepseek",
+            "custom",
+        ] {
+            assert!(ids.contains(&id), "{id} missing from {ids:?}");
+        }
+        let ollama = providers.iter().find(|p| p["id"] == "ollama").unwrap();
+        assert_eq!(ollama["requiresKey"], false);
+        assert_eq!(ollama["baseUrl"], "http://127.0.0.1:11434/v1");
+        assert!(ollama["models"].as_array().is_some_and(|m| !m.is_empty()));
+        let openai = providers.iter().find(|p| p["id"] == "openai").unwrap();
+        assert_eq!(openai["paid"], true);
+        assert_eq!(openai["baseUrl"], "https://api.openai.com/v1");
+        // Free/local first, billed last.
+        assert_eq!(providers[0]["paid"], false);
+        assert_eq!(providers[providers.len() - 2]["paid"], true);
+
+        let (status, offered) = get_json(app, "/api/llm/providers/deepseek/models").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(offered["source"], "preset");
+        assert!(
+            offered["models"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|x| x == "deepseek-chat"))
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_connects_without_a_key_and_paid_providers_require_one() {
+        let state = test_state().await;
+        let app = build_router(state.clone());
+        // A paid provider with no key is refused, nothing saved.
+        let (_, refused) = post_json(
+            app.clone(),
+            "/api/llm/keys",
+            r#"{"key":"","provider":"openai","daily_limit":100}"#,
+        )
+        .await;
+        assert_eq!(refused["ok"], false);
+        assert_eq!(state.llm_keys.read().await.len(), 0);
+
+        // Ollama needs no key; naming a model sets it up with guardrails.
+        let (status, added) = post_json(
+            app.clone(),
+            "/api/llm/keys",
+            r#"{"key":"","provider":"ollama","model":"llama3.1"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        assert_eq!(added["provider"], "ollama");
+        assert_eq!(added["hint"], "no key");
+        assert!(has_llm_access(&state).await);
+
+        let (_, models) = get_json(app.clone(), "/api/llm/models").await;
+        let rows = models["models"].as_array().expect("models");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["ref"], "ollama/llama3.1");
+        assert_eq!(rows[0]["rpm"], 600);
+        assert_eq!(rows[0]["retired"], Value::Null);
+
+        // Budget surface shows the full allowance before any request.
+        let (_, keys) = get_json(app, "/api/llm/keys").await;
+        let budget = keys["budget"].as_array().expect("budget");
+        assert_eq!(budget.len(), 1);
+        assert_eq!(budget[0]["ref"], "ollama/llama3.1");
+        assert_eq!(budget[0]["remainingToday"], budget[0]["allowedToday"]);
+        assert!(keys["resetInSeconds"].as_i64().is_some_and(|s| s > 0));
+    }
+
+    #[tokio::test]
+    async fn llm_models_persist_and_budget_counts_requests() {
+        let state = test_state().await;
+        let app = build_router(state.clone());
+        let (_, added) = post_json(
+            app.clone(),
+            "/api/llm/keys",
+            r#"{"key":"dummy-groq-key-1234","provider":"groq"}"#,
+        )
+        .await;
+        let key_id = added["id"].as_u64().expect("key id") as usize;
+        let (status, saved) = request_json(
+            app.clone(),
+            "PUT",
+            "/api/llm/models",
+            Some(
+                r#"{"provider":"groq","model":"llama-3.3-70b-versatile","requests_per_minute":2,"requests_per_day":3,"reset_timezone":"Asia/Kolkata","max_prompt_tokens":null}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["ref"], "groq/llama-3.3-70b-versatile");
+        assert_eq!(saved["rpm"], 2);
+        assert_eq!(saved["rpd"], 3);
+        assert_eq!(saved["resetTimezone"], "Asia/Kolkata");
+
+        // Persisted in SQLite, not just memory.
+        let persisted = llm::load_models(state.db.pool()).await;
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].rpd, 3);
+
+        // Two dispatched requests count against day and minute alike.
+        let model = persisted[0].clone();
+        let now = epoch_secs();
+        llm::record_request(state.db.pool(), key_id, &model, now).await;
+        llm::record_request(state.db.pool(), key_id, &model, now).await;
+        llm::record_tokens(state.db.pool(), key_id, &model, now, 99).await;
+
+        let (_, keys) = get_json(app.clone(), "/api/llm/keys").await;
+        let budget = &keys["budget"][0];
+        assert_eq!(budget["allowedToday"], 3);
+        assert_eq!(budget["remainingToday"], 1);
+        assert_eq!(budget["remainingMinute"], 0);
+        assert_eq!(
+            keys["keys"][0]["remainingToday"]["llama-3.3-70b-versatile"],
+            1
+        );
+        assert_eq!(keys["keys"][0]["usage"][0]["requests"], 2);
+        assert_eq!(keys["keys"][0]["usage"][0]["tokens"], 99);
+
+        // Minute budget exhausted: llm_complete refuses before any HTTP.
+        let err = llm_complete(
+            &state,
+            "rank(close)",
+            Some("groq/llama-3.3-70b-versatile"),
+            None,
+        )
+        .await
+        .err()
+        .expect("budget must stop the call");
+        assert!(err.contains("minute budget exhausted"), "{err}");
+
+        // Removing one model keeps today's counts.
+        let (status, _) = request_json(
+            app.clone(),
+            "DELETE",
+            "/api/llm/models?provider=groq&model=llama-3.3-70b-versatile",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(llm::load_models(state.db.pool()).await.is_empty());
+        let usage = llm::usage(state.db.pool(), key_id, &model, now).await;
+        assert_eq!(usage.used_today, 2, "counts survive model removal");
+    }
+
+    #[tokio::test]
+    async fn llm_model_setup_validates_provider_limits_and_timezone() {
+        let app = build_router(test_state().await);
+        for (body, needle) in [
+            (
+                r#"{"provider":"nope","model":"m","requests_per_minute":1,"requests_per_day":1,"reset_timezone":"UTC"}"#,
+                "not a provider",
+            ),
+            (
+                r#"{"provider":"groq","model":"m","requests_per_minute":0,"requests_per_day":1,"reset_timezone":"UTC"}"#,
+                "at least 1",
+            ),
+            (
+                r#"{"provider":"groq","model":"m","requests_per_minute":1,"requests_per_day":1,"reset_timezone":"Mars/Olympus"}"#,
+                "not a time zone",
+            ),
+        ] {
+            let (status, resp) =
+                request_json(app.clone(), "PUT", "/api/llm/models", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+            assert!(
+                resp["error"].as_str().unwrap_or("").contains(needle),
+                "{resp}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn llm_key_base_url_override_is_stored_and_key_stays_encrypted() {
+        let state = test_state().await;
+        let app = build_router(state.clone());
+        let dummy = "dummy-openrouter-key-9876";
+        let (status, added) = post_json(
+            app.clone(),
+            "/api/llm/keys",
+            &format!(
+                r#"{{"key":"{dummy}","provider":"openrouter","base_url":"https://proxy.example.test/v1/"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{added}");
+        assert_eq!(added["baseUrl"], "https://proxy.example.test/v1");
+        assert!(!added.to_string().contains(dummy));
+        let on_disk = std::fs::read_to_string(state.data_dir.join("llm_keys.json")).unwrap();
+        assert!(!on_disk.contains(dummy));
+        assert!(on_disk.contains("enc:v1:"));
+        assert!(on_disk.contains("proxy.example.test"));
+    }
+
+    #[tokio::test]
     async fn brain_window_endpoint_returns_status_not_cookies() {
         let app = build_router(test_state().await);
         let (status, body) = post_json(app, "/api/auth/brain-window", "{}").await;
@@ -11543,7 +12102,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
-            err["error"].as_str().unwrap_or("").contains("LLM key"),
+            err["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("connected AI provider"),
             "{err}"
         );
         let (status, _) = post_json(
@@ -11568,7 +12130,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{reply}");
         let thread_id = reply["threadId"].as_i64().expect("threadId");
         assert!(
-            reply["reply"].as_str().unwrap_or("").contains("No LLM key"),
+            reply["reply"]
+                .as_str()
+                .unwrap_or("")
+                .contains("No AI provider is connected"),
             "{reply}"
         );
         let (status, threads) = get_json(app.clone(), "/api/chat/threads?limit=10").await;
