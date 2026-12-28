@@ -1,1 +1,0 @@
-import{Ar as e}from"./kit-nt49eggf.js";import{f as t,u as n}from"./root-tJqMc_XM.js";var r=e(),i=t(n(),1);function a(e,t){let n=r.c(4),[a,o]=i.useState(e),s,c;return n[0]!==t||n[1]!==e?(s=()=>{let n=setTimeout(()=>o(e),t);return()=>clearTimeout(n)},c=[e,t],n[0]=t,n[1]=e,n[2]=s,n[3]=c):(s=n[2],c=n[3]),i.useEffect(s,c),a}export{a as t};
