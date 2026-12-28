@@ -53,6 +53,52 @@ export type FieldSortKey =
 
 export type FieldFilter = Omit<Partial<Schemas['FieldFilter']>, 'sort_by'> & {
   sort_by?: FieldSortKey
+  /** Theme/tag substrings; every one must match. */
+  themes?: string[]
+}
+
+/** One market in the local catalog: stored rows vs what BRAIN
+ * reported at the last sync. Totals are null when BRAIN never
+ * reported them, never estimated. */
+export interface CatalogMarketStatus {
+  region: string
+  delay: number
+  universe: string
+  instrument_type: string
+  state: string
+  datasetsStored: number
+  fieldsStored: number
+  brainDatasets: number | null
+  brainFields: number | null
+  datasetsCompleteness: number | null
+  fieldsCompleteness: number | null
+  complete: boolean | null
+  lastSyncedAt: string | null
+}
+
+export interface CatalogStatus {
+  synced: boolean
+  searchIndex: 'fts5' | 'like'
+  markets: CatalogMarketStatus[]
+  totals: {
+    datasetsStored: number
+    fieldsStored: number
+    brainDatasets: number | null
+    brainFields: number | null
+    datasetsCompleteness: number | null
+    fieldsCompleteness: number | null
+  }
+  lastSyncedAt: string | null
+  lastSyncRun: {
+    id: number
+    scope: string
+    status: string
+    datasetsSynced: number
+    fieldsSynced: number
+    error: string | null
+    startedAt: string
+    finishedAt: string | null
+  } | null
 }
 
 const B = '/api/catalog'
@@ -65,6 +111,7 @@ export const catalog = {
   syncAll: () => http.post<Schemas['SyncAllRun']>(`${B}/sync-all`),
   syncRegionAgnostic: () => http.post<Schemas['SyncAllRun']>(`${B}/sync-region-agnostic`),
   markets: () => http.get<Market[]>(`${B}/markets`),
+  status: () => http.get<CatalogStatus>(`${B}/status`),
   cancel: (id: number) => http.post<Schemas['Cancelled']>(`${B}/sync/runs/${id}/cancel`),
 
   counts: (s: Scope) => http.get<CatalogCounts>(`${B}/counts${scopeQs(s)}`),
@@ -82,6 +129,10 @@ export const catalog = {
   availability: (id: string) =>
     http.get<FieldAvailabilityRow[]>(`${B}/fields/${encodeURIComponent(id)}/availability`),
   datasets: (s: Scope) => http.get<DatasetRow[]>(`${B}/datasets${scopeQs(s)}`),
+  dataset: (s: Scope, id: string) =>
+    http.get<DatasetRow & { fields_stored: number }>(
+      `${B}/datasets/${encodeURIComponent(id)}${scopeQs(s)}`,
+    ),
 
   pyramids: (period: string | null) => http.get<PyramidGridData>(`${B}/pyramids${qs({ period })}`),
   outline: (s: Scope, pick: { field_ids: string[] } | { dataset_ids: string[] }) =>

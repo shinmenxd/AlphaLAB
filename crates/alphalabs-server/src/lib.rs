@@ -2,6 +2,7 @@
 
 mod brain;
 mod cache;
+mod catalog;
 mod config;
 mod db;
 mod engine;
@@ -791,14 +792,9 @@ async fn api_today(State(state): State<Arc<AppState>>) -> Json<Value> {
     let keys = state.llm_keys.read().await.clone();
     let total_keys = keys.len();
     let enabled_keys = keys.iter().filter(|k| k.enabled).count();
-    let field_count = {
-        let tot = *state.brain_fields_total.read().await;
-        if tot > 0 {
-            tot
-        } else {
-            state.brain_fields.read().await.len()
-        }
-    };
+    // Stored fields: what is actually available offline, not the
+    // total BRAIN reported for markets that may be partly synced.
+    let field_count = catalog::total_stored_fields(state.db.pool()).await as usize;
     let primary_scope = {
         let markets = state.brain_markets.read().await;
         if let Some(m) = markets
@@ -3631,35 +3627,20 @@ fn extract_expression_fields(expr: &str) -> Vec<String> {
 async fn api_catalog_field_search(
     Query(params): Query<std::collections::HashMap<String, String>>,
     State(state): State<Arc<AppState>>,
-) -> Json<Value> {
-    let q = params
+) -> CatalogResult {
+    let search = params
         .get("q")
-        .map(|s| s.trim().to_ascii_lowercase())
+        .or_else(|| params.get("search"))
+        .map(|s| s.trim().to_string())
         .unwrap_or_default();
-    let fields = state.brain_fields.read().await;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut out = Vec::new();
-    for f in fields.iter() {
-        let Some(id) = f["id"].as_str() else {
-            continue;
-        };
-        let id_lower = id.to_ascii_lowercase();
-        let desc_lower = f["description"].as_str().unwrap_or("").to_ascii_lowercase();
-        if !q.is_empty() && !id_lower.contains(&q) && !desc_lower.contains(&q) {
-            continue;
-        }
-        if seen.insert(id_lower) {
-            out.push(json!({
-                "id": id,
-                "description": f["description"],
-                "alphaCount": f["alphaCount"].as_i64().unwrap_or(0),
-            }));
-            if out.len() >= 40 {
-                break;
-            }
-        }
-    }
-    Json(Value::Array(out))
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(40);
+    let hits = catalog::field_search(state.db.pool(), state.db.fts_available(), &search, limit)
+        .await
+        .map_err(catalog_error)?;
+    Ok(Json(json!(hits)))
 }
 
 fn infer_field_taxonomy(
@@ -4962,54 +4943,61 @@ async fn api_portfolio_compute(
     }))
 }
 
-async fn api_catalog_scopes(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let markets = state.brain_markets.read().await;
-    if !markets.is_empty() {
-        let scopes: Vec<Value> = markets
-            .iter()
-            .filter(|m| m["fields"].as_u64().unwrap_or(0) > 0)
-            .map(|m| {
-                json!({
-                    "region": m["region"],
-                    "delay": m["delay"],
-                    "universe": m["universe"],
-                    "instrument_type": m.get("instrument_type").and_then(|v| v.as_str()).unwrap_or("EQUITY"),
-                    "fields": m["fields"],
-                    "synced_at": unix_timestamp_string()
-                })
-            })
-            .collect();
-        if !scopes.is_empty() {
-            return Json(json!(scopes));
+type CatalogResult = Result<Json<Value>, (StatusCode, Json<Value>)>;
+
+fn catalog_error(error: sqlx::Error) -> (StatusCode, Json<Value>) {
+    tracing::warn!(error = %error, "catalog query failed");
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Could not read the local catalog",
+    )
+}
+
+/// Markets synced before BRAIN totals were recorded in SQLite only
+/// have them in the legacy market cache. Where that cache reported
+/// more fields than are stored, the difference is a real BRAIN
+/// total from that sync, so completeness can still be shown.
+fn merge_legacy_market_totals(markets: &mut [Value], legacy: &[Value]) {
+    for market in markets.iter_mut() {
+        let Some(old) = legacy.iter().find(|old| {
+            old["region"] == market["region"]
+                && old["delay"] == market["delay"]
+                && old["universe"] == market["universe"]
+        }) else {
+            continue;
+        };
+        for (brain_key, stored_key, completeness_key, legacy_key) in [
+            (
+                "brainFields",
+                "fieldsStored",
+                "fieldsCompleteness",
+                "fields",
+            ),
+            (
+                "brainDatasets",
+                "datasetsStored",
+                "datasetsCompleteness",
+                "datasets",
+            ),
+        ] {
+            if market[brain_key].is_null()
+                && let (Some(reported), Some(stored)) =
+                    (old[legacy_key].as_i64(), market[stored_key].as_i64())
+                && reported > stored
+            {
+                market[brain_key] = json!(reported);
+                market[completeness_key] = json!(stored as f64 / reported as f64);
+                market["complete"] = json!(false);
+            }
         }
     }
-    let fields_cnt = *state.brain_fields_total.read().await;
-    if fields_cnt > 0 {
-        let first = state.brain_fields.read().await.first().cloned();
-        let region = first
-            .as_ref()
-            .and_then(|f| f["region"].as_str())
-            .unwrap_or("USA");
-        let delay = first
-            .as_ref()
-            .and_then(|f| f["delay"].as_i64())
-            .unwrap_or(1);
-        let universe = first
-            .as_ref()
-            .and_then(|f| f["universe"].as_str())
-            .unwrap_or("TOP3000");
-        return Json(json!([
-            {
-                "region": region,
-                "delay": delay,
-                "universe": universe,
-                "instrument_type": "EQUITY",
-                "fields": fields_cnt,
-                "synced_at": unix_timestamp_string()
-            }
-        ]));
-    }
-    Json(json!([]))
+}
+
+async fn api_catalog_scopes(State(state): State<Arc<AppState>>) -> CatalogResult {
+    let scopes = catalog::scopes(state.db.pool())
+        .await
+        .map_err(catalog_error)?;
+    Ok(Json(json!(scopes)))
 }
 
 async fn api_catalog_size(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -5022,12 +5010,37 @@ async fn api_catalog_size(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "used_bytes": used_bytes }))
 }
 
-async fn api_catalog_markets(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let markets = state.brain_markets.read().await;
-    if !markets.is_empty() {
-        return Json(json!(markets.clone()));
+async fn api_catalog_markets(State(state): State<Arc<AppState>>) -> CatalogResult {
+    let mut markets = catalog::markets(state.db.pool())
+        .await
+        .map_err(catalog_error)?;
+    let legacy = state.brain_markets.read().await;
+    if markets.is_empty() && !legacy.is_empty() {
+        // Synced by an older build: the cache is all we have.
+        return Ok(Json(json!(legacy.clone())));
     }
-    Json(json!([]))
+    merge_legacy_market_totals(&mut markets, &legacy);
+    Ok(Json(json!(markets)))
+}
+
+async fn api_catalog_status(State(state): State<Arc<AppState>>) -> CatalogResult {
+    let mut status = catalog::sync_status(state.db.pool(), state.db.fts_available())
+        .await
+        .map_err(catalog_error)?;
+    if let Some(markets) = status["markets"].as_array_mut() {
+        let legacy = state.brain_markets.read().await;
+        merge_legacy_market_totals(markets, &legacy);
+    }
+    if status["totals"]["brainFields"].is_null() {
+        // Older syncs recorded only the grand BRAIN field total.
+        let reported = *state.brain_fields_total.read().await as i64;
+        let stored = status["totals"]["fieldsStored"].as_i64().unwrap_or(0);
+        if reported > stored {
+            status["totals"]["brainFields"] = json!(reported);
+            status["totals"]["fieldsCompleteness"] = json!(stored as f64 / reported as f64);
+        }
+    }
+    Ok(Json(status))
 }
 
 async fn api_catalog_sync_all(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -5088,45 +5101,24 @@ async fn api_catalog_sync_progress(State(state): State<Arc<AppState>>) -> Json<V
     }))
 }
 
-async fn api_catalog_counts(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let ds = state.brain_datasets.read().await.len();
-    let tot_f = *state.brain_fields_total.read().await;
-    let fields = if tot_f > 0 {
-        tot_f
-    } else {
-        state.brain_fields.read().await.len()
-    };
-    let ops = state.brain_operators.read().await.len();
-    Json(json!({
-        "datasets": ds,
-        "fields": fields,
-        "operators": ops
-    }))
+async fn api_catalog_counts(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
+) -> CatalogResult {
+    let counts = catalog::counts(state.db.pool(), &q.scope())
+        .await
+        .map_err(catalog_error)?;
+    Ok(Json(counts))
 }
 
-async fn api_catalog_stats(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let fields = state.brain_fields.read().await;
-    let mut coverages: Vec<f64> = fields
-        .iter()
-        .filter_map(|f| f["coverage"].as_f64())
-        .collect();
-    coverages.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let alpha_counts: Vec<i64> = fields
-        .iter()
-        .filter_map(|f| {
-            f["alpha_count"]
-                .as_i64()
-                .or_else(|| f["alphaCount"].as_i64())
-        })
-        .collect();
-    Json(json!({
-        "date_added": [],
-        "alpha_count_min": alpha_counts.iter().min().copied().unwrap_or(0),
-        "alpha_count_max": alpha_counts.iter().max().copied().unwrap_or(0),
-        "coverage_min": coverages.first().copied().unwrap_or(0.0),
-        "coverage_median": if coverages.is_empty() { 0.0 } else { coverages[coverages.len() / 2] },
-        "coverage_max": coverages.last().copied().unwrap_or(0.0)
-    }))
+async fn api_catalog_stats(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
+) -> CatalogResult {
+    let stats = catalog::stats(state.db.pool(), &q.scope())
+        .await
+        .map_err(catalog_error)?;
+    Ok(Json(stats))
 }
 
 async fn fetch_and_store_brain_session(
@@ -5657,7 +5649,11 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             sync_error = Some("BRAIN rate limit cooldown active".into());
             break;
         }
-        // Datasets, paged.
+        // Datasets, paged. BRAIN's reported total is kept per
+        // market so sync completeness is stored-vs-BRAIN, and stays
+        // unknown (None) when no page ever succeeded.
+        let mut market_dataset_total: Option<usize> = None;
+        let mut market_datasets_stored = 0usize;
         let mut offset = 0usize;
         loop {
             let path =
@@ -5665,6 +5661,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             match state.brain.get_json::<Value>(&path).await {
                 Ok(v) => {
                     let count = v["count"].as_u64().unwrap_or(0) as usize;
+                    market_dataset_total = Some(count);
                     let results = v["results"].as_array().cloned().unwrap_or_default();
                     let got = results.len();
                     for item in results {
@@ -5675,6 +5672,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
                             item["delay"] = json!(d);
                             item["universe"] = json!(u);
                             all_datasets.push(item);
+                            market_datasets_stored += 1;
                         }
                     }
                     offset += got;
@@ -5694,6 +5692,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
         }
         // Fields, paged to BRAIN's full count for the market.
         let mut market_total = 0usize;
+        let mut market_field_total: Option<usize> = None;
         let mut market_stored = 0usize;
         let mut offset = 0usize;
         loop {
@@ -5703,6 +5702,7 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             match state.brain.get_json::<Value>(&path).await {
                 Ok(v) => {
                     market_total = v["count"].as_u64().unwrap_or(0) as usize;
+                    market_field_total = Some(market_total);
                     let results = v["results"].as_array().cloned().unwrap_or_default();
                     let got = results.len();
                     for f in &results {
@@ -5758,7 +5758,13 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             "instrument_type": "EQUITY",
             "state": if market_stored > 0 { "done" } else { "waiting" },
             "fields": market_total.max(market_stored),
-            "fieldsStored": market_stored
+            "fieldsStored": market_stored,
+            "brainFields": market_field_total,
+            "datasets": market_dataset_total
+                .map(|total| total.max(market_datasets_stored))
+                .unwrap_or(market_datasets_stored),
+            "datasetsStored": market_datasets_stored,
+            "brainDatasets": market_dataset_total
         }));
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
@@ -5813,6 +5819,9 @@ async fn fetch_brain_account_data(state: &Arc<AppState>) {
             .await;
     }
     if !market_rows.is_empty() {
+        if let Err(e) = state.sync.persist_catalog_markets(&market_rows).await {
+            tracing::warn!(error = %e, "failed to persist catalog market totals");
+        }
         state
             .sync
             .cache_set_json("catalog_markets", &json!(market_rows))
@@ -6143,102 +6152,19 @@ async fn api_settings_options() -> Json<Value> {
 async fn api_catalog_facets(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
-) -> Json<Value> {
-    use std::collections::BTreeMap;
-    let ds = state.brain_datasets.read().await;
-    let fields = state.brain_fields.read().await;
-    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut subcat_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    let mut ds_facets: BTreeMap<String, (Option<String>, Option<String>, usize)> = BTreeMap::new();
-
-    for d in ds.iter() {
-        if let Some(ref r) = q.region
-            && d["region"].as_str().is_some_and(|x| x != r.as_str())
-        {
-            continue;
-        }
-        if let Some(del) = q.delay
-            && d["delay"].as_i64().is_some_and(|x| x != del)
-        {
-            continue;
-        }
-        if let Some(ref u) = q.universe
-            && d["universe"].as_str().is_some_and(|x| x != u.as_str())
-        {
-            continue;
-        }
-        let cat = d["category"]["name"].as_str().map(str::to_string);
-        let subcat = d["subcategory"]["name"].as_str().map(str::to_string);
-        let fc = d["fieldCount"].as_u64().unwrap_or(1) as usize;
-        if let Some(ref c) = cat {
-            *cat_counts.entry(c.clone()).or_insert(0) += fc;
-        }
-        if let (Some(c), Some(sc)) = (&cat, &subcat) {
-            *subcat_counts.entry((c.clone(), sc.clone())).or_insert(0) += fc;
-        }
-        if let Some(id) = d["id"].as_str() {
-            ds_facets
-                .entry(id.to_string())
-                .and_modify(|e| e.2 += fc)
-                .or_insert((cat, subcat, fc));
-        }
-    }
-
-    let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut scoped_fields = 0usize;
-    for f in fields.iter() {
-        if let Some(ref r) = q.region
-            && f["region"].as_str() != Some(r.as_str())
-        {
-            continue;
-        }
-        if let Some(del) = q.delay
-            && f["delay"].as_i64() != Some(del)
-        {
-            continue;
-        }
-        if let Some(ref u) = q.universe
-            && f["universe"].as_str() != Some(u.as_str())
-        {
-            continue;
-        }
-        scoped_fields += 1;
-        if let Some(t) = f["field_type"].as_str().or_else(|| f["type"].as_str()) {
-            *type_counts.entry(t.to_string()).or_insert(0) += 1;
-        }
-    }
-
-    let categories: Vec<Value> = cat_counts
-        .into_iter()
-        .map(|(name, n)| json!({ "id": name, "name": name, "n": n }))
-        .collect();
-    let subcategories: Vec<Value> = subcat_counts
-        .into_iter()
-        .map(|((cat, sc), n)| json!({ "id": sc, "name": sc, "category_id": cat, "n": n }))
-        .collect();
-    let datasets: Vec<Value> = ds_facets
-        .into_iter()
-        .map(|(id, (cat, subcat, n))| {
-            json!({ "id": id, "n": n, "category_id": cat, "subcategory_id": subcat })
-        })
-        .collect();
-    let types: Vec<Value> = type_counts
-        .into_iter()
-        .map(|(t, n)| json!({ "type": t, "n": n }))
-        .collect();
-
-    Json(json!({
-        "availability": {
-            "fast_d1": scoped_fields,
-            "region_agnostic": 0,
-            "region_exclusive": 0
-        },
-        "categories": categories,
-        "datasets": datasets,
-        "date_added": [],
-        "subcategories": subcategories,
-        "types": types
-    }))
+    body: Option<Json<Value>>,
+) -> CatalogResult {
+    let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
+    let filter = catalog::FieldFilter::from_value(&req);
+    let facets = catalog::facets(
+        state.db.pool(),
+        state.db.fts_available(),
+        &q.scope(),
+        &filter,
+    )
+    .await
+    .map_err(catalog_error)?;
+    Ok(Json(facets))
 }
 
 #[derive(Deserialize, Default)]
@@ -6246,6 +6172,19 @@ struct CatalogScopeQuery {
     region: Option<String>,
     delay: Option<i64>,
     universe: Option<String>,
+    #[serde(rename = "instrumentType")]
+    _instrument_type: Option<String>,
+    search: Option<String>,
+    category: Option<String>,
+    sort: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+impl CatalogScopeQuery {
+    fn scope(&self) -> catalog::Scope {
+        catalog::Scope::new(self.region.clone(), self.delay, self.universe.clone())
+    }
 }
 
 fn map_brain_field(f: &Value) -> Value {
@@ -6285,261 +6224,114 @@ fn map_brain_field(f: &Value) -> Value {
     })
 }
 
+/// Offline-first: the Data Explorer reads the synced SQLite copy
+/// only. BRAIN is contacted by the explicit catalog sync, never by
+/// browsing, so filtering works signed out and offline.
 async fn api_catalog_fields(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
     body: Option<Json<Value>>,
-) -> Json<Value> {
+) -> CatalogResult {
     let req = body.map(|Json(v)| v).unwrap_or_else(|| json!({}));
-    let limit = (req.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize).clamp(1, 100);
-    let offset = req.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let search = req
-        .get("search")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    if *state.signed_in.read().await {
-        let r = q.region.as_deref().unwrap_or("USA");
-        let d = q.delay.unwrap_or(1);
-        let u = q.universe.as_deref().unwrap_or("TOP3000");
-        let sort_by = req
-            .get("sort_by")
-            .and_then(|v| v.as_str())
-            .unwrap_or("alpha_count");
-        let sort_desc = req
-            .get("sort_dir")
-            .and_then(|v| v.as_str())
-            .map(|s| s != "asc")
-            .unwrap_or(true);
-        let brain_field_sort = match sort_by {
-            "user_count" => "userCount",
-            "coverage" => "coverage",
-            "date_created" => "dateCreated",
-            "field_id" => "id",
-            _ => "alphaCount",
-        };
-        let order = if sort_desc {
-            format!("-{brain_field_sort}")
-        } else {
-            brain_field_sort.to_string()
-        };
-        let mut path = format!(
-            "/data-fields?instrumentType=EQUITY&region={r}&delay={d}&universe={u}&limit={limit}&offset={offset}&order={order}"
-        );
-        if let Some(ref s) = search {
-            let enc: String = s
-                .bytes()
-                .map(|b| match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                        (b as char).to_string()
-                    }
-                    b' ' => "+".to_string(),
-                    _ => format!("%{b:02X}"),
-                })
-                .collect();
-            path.push_str(&format!("&search={enc}"));
-        }
-        if let Some(ft) = req
-            .get("field_types")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-        {
-            path.push_str(&format!("&type={ft}"));
-        }
-        if let Some(ds_id) = req
-            .get("dataset_ids")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-        {
-            path.push_str(&format!("&dataset.id={ds_id}"));
-        }
-        if let Some(cat_id) = req
-            .get("category_ids")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-        {
-            path.push_str(&format!("&category.id={cat_id}"));
-        }
-        if let Ok(v) = state.brain.get_json::<Value>(&path).await {
-            let total = v["count"].as_u64().unwrap_or(0) as usize;
-            let results: Vec<Value> = v["results"]
-                .as_array()
-                .map(|arr| arr.iter().map(map_brain_field).collect())
-                .unwrap_or_default();
-            return Json(json!({
-                "limit": limit,
-                "offset": offset,
-                "results": results,
-                "total": total
-            }));
-        }
-    }
-
-    let fields = state.brain_fields.read().await;
-    let search_lc = search.map(|s| s.to_lowercase());
-    let filtered: Vec<Value> = fields
-        .iter()
-        .filter(|f| {
-            if let Some(ref r) = q.region
-                && f["region"].as_str() != Some(r.as_str())
-            {
-                return false;
-            }
-            if let Some(d) = q.delay
-                && f["delay"].as_i64() != Some(d)
-            {
-                return false;
-            }
-            if let Some(ref u) = q.universe
-                && f["universe"].as_str() != Some(u.as_str())
-            {
-                return false;
-            }
-            if let Some(ref s) = search_lc {
-                let id_m = f["field_id"]
-                    .as_str()
-                    .is_some_and(|x| x.to_lowercase().contains(s));
-                let desc_m = f["description"]
-                    .as_str()
-                    .is_some_and(|x| x.to_lowercase().contains(s));
-                if !id_m && !desc_m {
-                    return false;
-                }
-            }
-            true
-        })
-        .cloned()
-        .collect();
-
-    let total = filtered.len();
-    let slice: Vec<Value> = filtered.into_iter().skip(offset).take(limit).collect();
-    Json(json!({
-        "limit": limit,
-        "offset": offset,
-        "results": slice,
-        "total": total
-    }))
+    let filter = catalog::FieldFilter::from_value(&req);
+    let page = catalog::fields_page(
+        state.db.pool(),
+        state.db.fts_available(),
+        &q.scope(),
+        &filter,
+    )
+    .await
+    .map_err(catalog_error)?;
+    Ok(Json(page))
 }
 
 async fn api_catalog_datasets(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
-) -> Json<Value> {
-    if *state.signed_in.read().await {
-        let r = q.region.as_deref().unwrap_or("USA");
-        let d = q.delay.unwrap_or(1);
-        let u = q.universe.as_deref().unwrap_or("TOP3000");
-        let mut live_ds = Vec::new();
-        for page in 0..8 {
-            let offset = page * 50;
-            let path =
-                format!("/data-sets?region={r}&delay={d}&universe={u}&limit=50&offset={offset}");
-            match state.brain.get_json::<Value>(&path).await {
-                Ok(v) => {
-                    if let Some(arr) = v["results"].as_array() {
-                        if arr.is_empty() {
-                            break;
-                        }
-                        for item in arr {
-                            live_ds.push(item.clone());
-                        }
-                        if arr.len() < 50 {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if !live_ds.is_empty() {
-            let mapped: Vec<Value> = live_ds
-                .iter()
-                .map(|d| {
-                    json!({
-                        "dataset_id": d["id"],
-                        "name": d["name"],
-                        "description": d["description"],
-                        "category": d["category"]["name"],
-                        "subcategory": d["subcategory"]["name"],
-                        "field_count": d["fieldCount"],
-                        "coverage": d["coverage"],
-                        "alpha_count": d["alphaCount"],
-                        "user_count": d["userCount"],
-                        "region": d["region"],
-                        "delay": d["delay"],
-                        "universe": d["universe"]
-                    })
-                })
-                .collect();
-            return Json(json!(mapped));
-        }
-    }
-    let ds = state.brain_datasets.read().await;
-    let mapped: Vec<Value> = ds
-        .iter()
-        .filter(|d| {
-            if let Some(ref r) = q.region
-                && d["region"].as_str().is_some_and(|x| x != r.as_str())
-            {
-                return false;
-            }
-            if let Some(del) = q.delay
-                && d["delay"].as_i64().is_some_and(|x| x != del)
-            {
-                return false;
-            }
-            if let Some(ref u) = q.universe
-                && d["universe"].as_str().is_some_and(|x| x != u.as_str())
-            {
-                return false;
-            }
-            true
-        })
-        .map(|d| {
-            json!({
-                "dataset_id": d["id"],
-                "name": d["name"],
-                "description": d["description"],
-                "category": d["category"]["name"],
-                "subcategory": d["subcategory"]["name"],
-                "field_count": d["fieldCount"],
-                "coverage": d["coverage"],
-                "alpha_count": d["alphaCount"],
-                "user_count": d["userCount"],
-                "region": d["region"],
-                "delay": d["delay"],
-                "universe": d["universe"]
-            })
-        })
-        .collect();
-    Json(json!(mapped))
+) -> CatalogResult {
+    let datasets = catalog::datasets(
+        state.db.pool(),
+        &q.scope(),
+        q.search.as_deref(),
+        q.category.as_deref(),
+        q.sort.as_deref(),
+        q.limit,
+        q.offset.unwrap_or(0),
+    )
+    .await
+    .map_err(catalog_error)?;
+    Ok(Json(json!(datasets)))
 }
 
-async fn api_catalog_tree(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let ds = state.brain_datasets.read().await;
-    let datasets: Vec<Value> = ds
+async fn api_catalog_dataset_detail(
+    State(state): State<Arc<AppState>>,
+    Path(dataset_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
+) -> CatalogResult {
+    match catalog::dataset_detail(state.db.pool(), &q.scope(), &dataset_id)
+        .await
+        .map_err(catalog_error)?
+    {
+        Some(dataset) => Ok(Json(dataset)),
+        None => Err(api_error(
+            StatusCode::NOT_FOUND,
+            format!("Dataset {dataset_id} is not in the synced catalog for that market"),
+        )),
+    }
+}
+
+async fn api_catalog_tree(State(state): State<Arc<AppState>>) -> CatalogResult {
+    let datasets = catalog::datasets(
+        state.db.pool(),
+        &catalog::Scope::default(),
+        None,
+        None,
+        None,
+        None,
+        0,
+    )
+    .await
+    .map_err(catalog_error)?;
+    let mut categories: Vec<Value> = Vec::new();
+    let mut subcategories: Vec<Value> = Vec::new();
+    for dataset in &datasets {
+        if let Some(id) = dataset["category_id"]
+            .as_str()
+            .or_else(|| dataset["category"].as_str())
+            && !categories.iter().any(|c| c["id"] == id)
+        {
+            categories.push(json!({ "id": id, "name": dataset["category"] }));
+        }
+        if let Some(id) = dataset["subcategory_id"]
+            .as_str()
+            .or_else(|| dataset["subcategory"].as_str())
+            && !subcategories.iter().any(|c| c["id"] == id)
+        {
+            subcategories.push(json!({
+                "id": id,
+                "name": dataset["subcategory"],
+                "category_id": dataset["category_id"],
+            }));
+        }
+    }
+    let datasets: Vec<Value> = datasets
         .iter()
         .map(|d| {
             json!({
-                "dataset_id": d["id"],
+                "dataset_id": d["dataset_id"],
                 "name": d["name"],
-                "category": d["category"]["name"],
-                "subcategory": d["subcategory"]["name"],
-                "field_count": d["fieldCount"]
+                "category": d["category"],
+                "subcategory": d["subcategory"],
+                "field_count": d["field_count"],
+                "fields_stored": d["fields_stored"],
             })
         })
         .collect();
-    Json(json!({
-        "categories": [],
-        "subcategories": [],
+    Ok(Json(json!({
+        "categories": categories,
+        "subcategories": subcategories,
         "datasets": datasets
-    }))
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -9257,160 +9049,73 @@ async fn api_alpha_flip(
 // Catalog field detail / outline / sync control
 // ---------------------------------------------------------------------------
 
-fn field_detail_value(field: &Value) -> Value {
-    json!({
-        "field_id": labs::field_id(field),
-        "description": field["description"],
-        "dataset_id": labs::field_dataset(field),
-        "category_id": field["category_id"].as_str().or_else(|| field["category"]["id"].as_str()),
-        "category_name": labs::field_category(field),
-        "subcategory_id": field["subcategory_id"].as_str().or_else(|| field["subcategory"]["id"].as_str()),
-        "subcategory_name": field["subcategory_name"].as_str().or_else(|| field["subcategory"]["name"].as_str()),
-        "field_type": labs::field_type(field),
-        "coverage": field["coverage"],
-        "date_coverage": field["date_coverage"].as_f64().or_else(|| field["dateCoverage"].as_f64()),
-        "date_created": field["date_created"].as_str().or_else(|| field["dateCreated"].as_str()),
-        "pyramid_multiplier": field["pyramid_multiplier"].as_f64().or_else(|| field["pyramidMultiplier"].as_f64()),
-        "themes": field["themes"],
-        "user_count": field["user_count"].as_i64().or_else(|| field["userCount"].as_i64()),
-        "alpha_count": field["alpha_count"].as_i64().or_else(|| field["alphaCount"].as_i64()),
-        "region": field["region"].as_str().unwrap_or("USA"),
-        "delay": field["delay"].as_i64().unwrap_or(1),
-        "universe": field["universe"].as_str().unwrap_or("TOP3000"),
-        "instrument_type": "EQUITY",
-        "synced_at": null,
-    })
-}
-
-#[derive(Deserialize)]
-struct ScopeQuery {
-    region: Option<String>,
-    delay: Option<i64>,
-    universe: Option<String>,
-}
-
 async fn api_catalog_field_detail(
     State(state): State<Arc<AppState>>,
     Path(field_id): Path<String>,
-    Query(scope): Query<ScopeQuery>,
-) -> (StatusCode, Json<Value>) {
-    let fields = state.brain_fields.read().await;
-    let found = fields.iter().find(|f| {
-        labs::field_id(f) == Some(field_id.as_str())
-            && scope
-                .region
-                .as_deref()
-                .is_none_or(|r| f["region"].as_str().is_none_or(|x| x == r))
-            && scope
-                .delay
-                .is_none_or(|d| f["delay"].as_i64().is_none_or(|x| x == d))
-            && scope
-                .universe
-                .as_deref()
-                .is_none_or(|u| f["universe"].as_str().is_none_or(|x| x == u))
-    });
-    match found {
-        Some(field) => (StatusCode::OK, Json(field_detail_value(field))),
-        None => api_error(
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
+) -> CatalogResult {
+    match catalog::field_detail(state.db.pool(), &q.scope(), &field_id)
+        .await
+        .map_err(catalog_error)?
+    {
+        Some(field) => Ok(Json(field)),
+        None => Err(api_error(
             StatusCode::NOT_FOUND,
             format!("Field {field_id} is not in the synced catalog for that market"),
-        ),
+        )),
     }
 }
 
 async fn api_catalog_field_anywhere(
     State(state): State<Arc<AppState>>,
     Path(field_id): Path<String>,
-) -> (StatusCode, Json<Value>) {
-    let fields = state.brain_fields.read().await;
-    match fields
-        .iter()
-        .find(|f| labs::field_id(f) == Some(field_id.as_str()))
+) -> CatalogResult {
+    match catalog::field_detail(state.db.pool(), &catalog::Scope::default(), &field_id)
+        .await
+        .map_err(catalog_error)?
     {
-        Some(field) => (StatusCode::OK, Json(field_detail_value(field))),
-        None => api_error(
+        Some(field) => Ok(Json(field)),
+        None => Err(api_error(
             StatusCode::NOT_FOUND,
             format!("Field {field_id} is not in the synced catalog"),
-        ),
+        )),
     }
 }
 
 async fn api_catalog_field_availability(
     State(state): State<Arc<AppState>>,
     Path(field_id): Path<String>,
-) -> Json<Value> {
-    let fields = state.brain_fields.read().await;
-    let rows: Vec<Value> = fields
-        .iter()
-        .filter(|f| labs::field_id(f) == Some(field_id.as_str()))
-        .map(|f| {
-            json!({
-                "region": f["region"].as_str().unwrap_or("USA"),
-                "delay": f["delay"].as_i64().unwrap_or(1),
-                "universe": f["universe"].as_str().unwrap_or("TOP3000"),
-                "instrument_type": "EQUITY",
-                "field_type": labs::field_type(f),
-                "coverage": f["coverage"],
-                "alpha_count": f["alpha_count"].as_i64().or_else(|| f["alphaCount"].as_i64()),
-            })
-        })
-        .collect();
-    Json(json!(rows))
+) -> CatalogResult {
+    let rows = catalog::field_availability(state.db.pool(), &field_id)
+        .await
+        .map_err(catalog_error)?;
+    Ok(Json(json!(rows)))
 }
 
 async fn api_catalog_fields_outline(
     State(state): State<Arc<AppState>>,
+    axum::extract::Query(q): axum::extract::Query<CatalogScopeQuery>,
     Json(body): Json<Value>,
-) -> Json<Value> {
-    let fields = state.brain_fields.read().await.clone();
-    let wanted_fields: Vec<String> = body["field_ids"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let wanted_datasets: Vec<String> = body["dataset_ids"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut lines: Vec<String> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for field in &fields {
-        let Some(id) = labs::field_id(field) else {
-            continue;
-        };
-        let wanted = wanted_fields.iter().any(|w| w == id)
-            || labs::field_dataset(field).is_some_and(|d| wanted_datasets.iter().any(|w| w == d));
-        if wanted && seen.insert(id.to_string()) {
-            let desc = field["description"].as_str().unwrap_or("");
-            lines.push(format!(
-                "- {id} ({}, {}, coverage {}): {desc}",
-                labs::field_type(field),
-                labs::field_dataset(field).unwrap_or(""),
-                field["coverage"]
-                    .as_f64()
-                    .map(|c| format!("{c:.2}"))
-                    .unwrap_or_else(|| "-".into())
-            ));
-        }
-    }
-    for id in &wanted_fields {
-        if !seen.contains(id) {
-            missing.push(id.clone());
-        }
-    }
-    Json(json!({
-        "fields": lines.len(),
-        "missing": missing,
-        "text": lines.join("\n"),
-    }))
+) -> CatalogResult {
+    let ids = |key: &str| -> Vec<String> {
+        body[key]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let outline = catalog::fields_outline(
+        state.db.pool(),
+        &q.scope(),
+        &ids("field_ids"),
+        &ids("dataset_ids"),
+    )
+    .await
+    .map_err(catalog_error)?;
+    Ok(Json(outline))
 }
 
 async fn api_catalog_sync_region_agnostic(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -10382,6 +10087,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/catalog/scopes", get(api_catalog_scopes))
         .route("/api/catalog/size", get(api_catalog_size))
         .route("/api/catalog/markets", get(api_catalog_markets))
+        .route("/api/catalog/status", get(api_catalog_status))
         .route("/api/catalog/sync-all", post(api_catalog_sync_all))
         .route("/api/catalog/sync-progress", get(api_catalog_sync_progress))
         .route("/api/catalog/counts", get(api_catalog_counts))
@@ -10389,6 +10095,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/catalog/facets", post(api_catalog_facets))
         .route("/api/catalog/fields", post(api_catalog_fields))
         .route("/api/catalog/datasets", get(api_catalog_datasets))
+        .route(
+            "/api/catalog/datasets/{dataset_id}",
+            get(api_catalog_dataset_detail),
+        )
         .route("/api/catalog/tree", get(api_catalog_tree))
         .route("/api/catalog/pyramids", get(api_catalog_pyramids))
         .route("/api/catalog/field-search", get(api_catalog_field_search))
@@ -10780,7 +10490,10 @@ mod tests {
         let (_, counts) = get_json(app.clone(), "/api/catalog/counts").await;
         assert_eq!(
             counts,
-            json!({ "datasets": 0, "fields": 0, "operators": 0 })
+            json!({
+                "datasets": 0, "fields": 0, "categories": 0,
+                "subcategories": 0, "operators": 0, "synced": false
+            })
         );
         let (_, alphas) = get_json(app.clone(), "/api/alphas").await;
         assert_eq!(alphas.as_array().map(|a| a.len()), Some(0));
@@ -11958,6 +11671,28 @@ mod tests {
             "region": "USA", "delay": 1, "universe": "TOP3000",
             "instrument_type": "EQUITY", "state": "done", "fields": 8
         })];
+        // Catalog handlers read SQLite, so seed it as a sync would.
+        let fields = state.brain_fields.read().await.clone();
+        state
+            .sync
+            .persist_fields(&fields)
+            .await
+            .expect("seed fields");
+        let datasets = state.brain_datasets.read().await.clone();
+        state
+            .sync
+            .persist_datasets(&datasets)
+            .await
+            .expect("seed datasets");
+        state
+            .sync
+            .persist_catalog_markets(&[json!({
+                "region": "USA", "delay": 1, "universe": "TOP3000",
+                "instrument_type": "EQUITY", "state": "done",
+                "brainDatasets": 3, "brainFields": 8
+            })])
+            .await
+            .expect("seed catalog markets");
     }
 
     async fn seed_alphas(state: &Arc<AppState>) {
@@ -12489,6 +12224,7 @@ mod tests {
             ("GET", "/api/catalog/scopes".into(), None),
             ("GET", "/api/catalog/size".into(), None),
             ("GET", "/api/catalog/markets".into(), None),
+            ("GET", "/api/catalog/status".into(), None),
             ("POST", "/api/catalog/sync-all".into(), Some("{}")),
             ("GET", "/api/catalog/sync-progress".into(), None),
             ("GET", "/api/catalog/counts".into(), None),
@@ -12496,6 +12232,7 @@ mod tests {
             ("POST", "/api/catalog/facets".into(), Some("{}")),
             ("POST", "/api/catalog/fields".into(), Some("{}")),
             ("GET", "/api/catalog/datasets".into(), None),
+            ("GET", "/api/catalog/datasets/pv1".into(), None),
             ("GET", "/api/catalog/tree".into(), None),
             ("GET", "/api/catalog/pyramids".into(), None),
             ("GET", "/api/catalog/field-search?q=close".into(), None),
