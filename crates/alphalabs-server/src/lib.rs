@@ -655,6 +655,7 @@ async fn prepare_server(
         state.brain.set_biometrics_required(bio_req).await;
         *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
         *state.signed_in.write().await = true;
+        state.engine.configure_from_permissions(&perms);
         *state.permissions.write().await = perms;
         let st = state.clone();
         let needs_full_catalog = cached_markets.is_empty()
@@ -4840,6 +4841,7 @@ async fn fetch_and_store_brain_session(
     *state.password.write().await = final_pw.clone();
     *state.user_id.write().await = user_id.clone();
     *state.full_name.write().await = full_name.clone();
+    state.engine.configure_from_permissions(&perms);
     *state.permissions.write().await = perms.clone();
     *state.verification_url.write().await = None;
 
@@ -4946,6 +4948,10 @@ fn map_brain_alpha(raw: &Value) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // Measured correlation figures ride on the correlation checks;
+    // copy them out so ranked rows and workflows can read them
+    // without re-parsing checks. Absent checks stay null.
+    let check_summary = engine::checks_summary(&json!(checks));
     let expr = regular["code"].as_str().unwrap_or("").to_string();
     let name = raw["name"]
         .as_str()
@@ -4986,6 +4992,9 @@ fn map_brain_alpha(raw: &Value) -> Value {
         "submittable": submittable,
         "failedChecks": failed_checks,
         "pending": pending,
+        "prodCorrelation": check_summary["prodCorrelation"],
+        "selfCorrelation": check_summary["selfCorrelation"],
+        "powerPoolCorrelation": check_summary["powerPoolCorrelation"],
         "hasPnl": true,
         "checks": checks
     })
@@ -5577,6 +5586,7 @@ async fn api_auth_login(
             *state.password.write().await = Some(password.clone());
             *state.user_id.write().await = user_id.clone();
             *state.full_name.write().await = full_name.clone();
+            state.engine.configure_from_permissions(&permissions);
             *state.permissions.write().await = permissions.clone();
             *state.verification_url.write().await = None;
 
@@ -5720,6 +5730,7 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
         .await;
     *state.signed_in.write().await = false;
     *state.user_id.write().await = None;
+    state.engine.configure_from_permissions(&[]);
     *state.permissions.write().await = vec![];
     *state.verification_url.write().await = None;
     state.brain_alphas.write().await.clear();
@@ -10439,17 +10450,22 @@ mod tests {
     async fn engine_status_and_active_are_real() {
         let state = test_state().await;
         *state.lab_tasks.write().await = vec![
-            json!({ "id": 1, "lab": "template", "status": "queued" }),
-            json!({ "id": 2, "lab": "search", "status": "waiting" }),
+            json!({ "id": 1, "lab": "template", "status": "queued", "target": 2,
+                    "runs": [{ "expression": "rank(close)", "settings": {} },
+                             { "expression": "rank(open)", "settings": {} }],
+                    "results": [] }),
+            json!({ "id": 2, "lab": "search", "status": "waiting", "target": 1,
+                    "runs": [{ "expression": "rank(volume)", "settings": {} }],
+                    "results": [] }),
             json!({ "id": 3, "lab": "search", "status": "complete" }),
         ];
         let app = build_router(state);
         let (status, engine) = get_json(app.clone(), "/api/simulations/engine").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(engine["slots"], 3);
+        assert_eq!(engine["slots"], 8);
         assert_eq!(engine["slotsUsed"], 0);
-        assert_eq!(engine["slotsFree"], 3);
-        assert_eq!(engine["queuedTotal"], 2);
+        assert_eq!(engine["slotsFree"], 8);
+        assert_eq!(engine["queuedTotal"], 3);
         assert_eq!(engine["connection"]["state"], "DISCONNECTED");
         let (_, active) = get_json(app, "/api/simulations/active").await;
         assert_eq!(active.as_array().map(|a| a.len()), Some(0));
@@ -10484,7 +10500,7 @@ mod tests {
 
         // run-all also dispatches through the engine (still waiting).
         let (_, all) = post_json(app.clone(), "/api/lab-tasks/run-all", "{}").await;
-        assert_eq!(all["slots"], 3);
+        assert_eq!(all["slots"], 8);
         assert_eq!(all["tasks"][0]["status"], "QUEUED");
 
         // Cancelling an unknown simulation is a 404; dropping the queue
@@ -10660,7 +10676,7 @@ mod tests {
             tasks[0]["error"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Interrupted")
+                .contains("no expression")
         );
         assert_eq!(tasks[1]["status"], "queued");
     }

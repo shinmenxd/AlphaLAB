@@ -12,9 +12,17 @@ previous releases shipped as v1.0.0/v1.1.0 while the workspace reported
 0.1.0, the desktop/Android packages 1.0.0, and the frontend 0.0.0.
 
 ### Added
-- Simulation engine: queued lab tasks submit single and multi
-  simulations to BRAIN, poll for completion, and record real task
-  states and results instead of staying "running" forever.
+- Simulation engine: queued lab-task runs are packed into BRAIN
+  multi-simulations (2–10 children sharing type, instrument type,
+  region, delay, language and mode) across the eight simulation
+  slots, with GLB batches costing two slots, region-agnostic runs
+  three slots and four daily-quota simulations, and SUPER runs going
+  one at a time. Batches are quota-aware, children are matched back
+  to their runs by expression and settings, partial batch rejections
+  fail only the runs BRAIN objected to, and a restart resumes polling
+  submitted batches instead of resubmitting them. Finished alphas
+  store BRAIN's checks and measured correlation figures, refreshed
+  once when correlation checks arrive pending.
 - Research labs generate expressions (Search, Template, Evolution,
   Power Pool, Remix, Super, Settings Sampler, Fields Sampler,
   Correlation Breaker, Paste Alphas) and queue them for simulation.

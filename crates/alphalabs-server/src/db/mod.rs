@@ -9,6 +9,7 @@ use sqlx::{
 const INIT_SQL: &str = include_str!("migrations/001_init.sql");
 const SIMULATIONS_SQL: &str = include_str!("migrations/002_simulations.sql");
 const BATCH3_SQL: &str = include_str!("migrations/003_batch3.sql");
+const ENGINE_BATCHES_SQL: &str = include_str!("migrations/004_engine_batches.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -50,6 +51,21 @@ impl Database {
             .execute(&pool)
             .await
             .context("run 003_batch3.sql migration")?;
+
+        // 004 adds columns, and SQLite has no ADD COLUMN IF NOT EXISTS,
+        // so it runs only when the batch columns are not there yet.
+        let has_parent_id: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM pragma_table_info('simulations') WHERE name = 'parent_id'",
+        )
+        .fetch_one(&pool)
+        .await
+        .context("inspect simulations columns")?;
+        if has_parent_id.0 == 0 {
+            sqlx::raw_sql(ENGINE_BATCHES_SQL)
+                .execute(&pool)
+                .await
+                .context("run 004_engine_batches.sql migration")?;
+        }
 
         Ok(Self { pool })
     }
