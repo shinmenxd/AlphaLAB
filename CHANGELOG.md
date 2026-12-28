@@ -5,6 +5,12 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## [1.2.1] - 2026-12-28
+
+### Fixed
+- App icons on Windows, macOS, Linux and Android now use the AlphaLAB
+  mark instead of the previous placeholder artwork.
+
 ## [1.2.0] - 2026-12-28
 
 This release unifies the version number:
