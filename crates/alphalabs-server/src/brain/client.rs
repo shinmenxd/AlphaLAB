@@ -40,6 +40,7 @@ pub struct PersistentCookieJar {
     path: PathBuf,
     secrets: Option<Arc<SecretStore>>,
     cookies: StdRwLock<HashMap<String, String>>,
+    persist_on_disk: std::sync::atomic::AtomicBool,
 }
 
 /// Parse the on-disk cookie file. Current format is
@@ -118,6 +119,7 @@ impl PersistentCookieJar {
             path,
             secrets,
             cookies: StdRwLock::new(initial),
+            persist_on_disk: std::sync::atomic::AtomicBool::new(true),
         };
         if was_plaintext {
             if jar.secrets.is_some() {
@@ -131,6 +133,16 @@ impl PersistentCookieJar {
             }
         }
         jar
+    }
+
+    pub fn set_persist(&self, persist: bool) {
+        self.persist_on_disk
+            .store(persist, std::sync::atomic::Ordering::Relaxed);
+        if persist {
+            self.save();
+        } else {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 
     pub fn clear(&self) {
@@ -177,7 +189,11 @@ impl CookieStore for PersistentCookieJar {
                 }
             }
         }
-        if changed {
+        if changed
+            && self
+                .persist_on_disk
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             self.save();
         }
     }
@@ -285,6 +301,12 @@ impl BrainClient {
 
     pub async fn set_biometrics_required(&self, required: bool) {
         *self.biometrics_required.write().await = required;
+    }
+
+    pub fn set_persist_cookies(&self, persist: bool) {
+        if let Some(ref jar) = self.jar {
+            jar.set_persist(persist);
+        }
     }
 
     pub async fn clear_credentials(&self) {

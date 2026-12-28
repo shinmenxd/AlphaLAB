@@ -6,8 +6,10 @@ import { catalog } from '@/api/catalog'
 import { auth } from '@/api/core'
 import { ApiError, errorMessage } from '@/api/http'
 import { cn } from '@/lib/cn'
+import { inDesktop, onMac, WindowControls } from '@/shell/desktop'
 import { AlphaLabLogo, AlphaLabMark } from '@/shell/logo'
 import { ThemePicker } from '@/shell/theme'
+import { UpdateBadge } from '@/shell/update'
 import AILoader from '@/ui/ai-loader'
 import { Button, Checkbox, ErrorNotice, Notice } from '@/ui/kit'
 
@@ -34,6 +36,7 @@ export function SignIn({
   const [password, setPassword] = useState('')
   const [shown, setShown] = useState(false)
   const [syncOnSignIn, setSyncOnSignIn] = useState(true)
+  const [remember, setRemember] = useState(true)
   const syncing = false
 
   useEffect(() => {
@@ -54,7 +57,9 @@ export function SignIn({
       const reuseStored = Boolean(!password && storedEmail && trimmed && matchesStored)
       if (!trimmed) throw new FieldError('email', 'Enter your BRAIN account email.')
       if (!password && !reuseStored) throw new FieldError('password', 'Enter your password.')
-      const session = reuseStored ? await auth.login() : await auth.login(trimmed, password)
+      const session = reuseStored
+        ? await auth.login(undefined, undefined, remember)
+        : await auth.login(trimmed, password, remember)
       if (!session.authenticated) {
         throw new ApiError(401, {
           code: session.verificationUrl ? 'verification_required' : 'not_authenticated',
@@ -93,13 +98,21 @@ export function SignIn({
     <div
       className={cn(
         'relative flex flex-col items-center justify-center bg-background px-4 py-12 text-foreground',
-        signedIn ? 'min-h-[calc(100svh-8rem)]' : 'min-h-svh',
+        signedIn ? 'min-h-[calc(100svh-8rem)]' : 'min-h-svh pt-14',
       )}
     >
       {!signedIn && (
-        <div className="absolute top-4 right-4 z-10 flex items-center gap-2">
+        <header
+          data-tauri-drag-region={inDesktop ? 'deep' : undefined}
+          className={cn(
+            'fixed inset-x-0 top-0 z-20 flex h-12 items-center justify-end gap-2 pl-3',
+            !(inDesktop && !onMac) && 'pr-3',
+          )}
+        >
+          <UpdateBadge compact />
           <ThemePicker />
-        </div>
+          {inDesktop && !onMac && <WindowControls />}
+        </header>
       )}
 
       {signedIn && (
@@ -153,6 +166,10 @@ export function SignIn({
                       signIn.reset()
                       setEmail('')
                       setPassword('')
+                      void auth
+                        .logout(true)
+                        .then(() => queryClient.invalidateQueries({ queryKey: ['today'] }))
+                        .catch(() => {})
                     }}
                     className="cursor-pointer text-caption text-muted-foreground transition-colors hover:text-foreground hover:underline disabled:opacity-40"
                   >
@@ -247,6 +264,13 @@ export function SignIn({
               checked={syncOnSignIn}
               disabled={signIn.isPending || syncing}
               onChange={setSyncOnSignIn}
+              className="px-0.5"
+            />
+            <Checkbox
+              label="Keep me signed in on this device"
+              checked={remember}
+              disabled={signIn.isPending || syncing}
+              onChange={setRemember}
               className="px-0.5"
             />
 

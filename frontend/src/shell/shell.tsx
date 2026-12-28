@@ -9,13 +9,25 @@ import { useRefetchOn } from '@/lib/ws'
 import { Button, Empty, Skeleton, Spinner } from '@/ui/kit'
 import { BrowserPickerDialog } from './browser-picker'
 import { CommandMenu } from './command-menu'
-import { DesktopNotifications, inDesktop } from './desktop'
+import { DesktopNotifications, inDesktop, onMac, WindowControls } from './desktop'
 import { Header } from './header'
 import { PauseAlerts } from './pause'
 import { SettingsDialog } from './settings'
 import { Sidebar, useSidebarHidden } from './sidebar'
 import { SignIn, Verification } from './sign-in'
-import { InstallingOverlay } from './update'
+import { AutoUpdateWatcher, InstallingOverlay } from './update'
+
+function StandaloneDesktopBar() {
+  if (!inDesktop || onMac) return null
+  return (
+    <header
+      data-tauri-drag-region="deep"
+      className="fixed inset-x-0 top-0 z-20 flex h-12 items-center justify-end pl-3"
+    >
+      <WindowControls />
+    </header>
+  )
+}
 
 export function Shell() {
   const query = useQuery({
@@ -28,15 +40,20 @@ export function Shell() {
 
   if (query.isPending) {
     return (
-      <div className="flex h-dvh items-center justify-center">
+      <div className="relative flex h-dvh items-center justify-center">
+        <StandaloneDesktopBar />
+        <AutoUpdateWatcher />
         <Spinner className="size-5" />
+        <InstallingOverlay />
       </div>
     )
   }
 
   if (query.data === undefined) {
     return (
-      <div className="flex h-dvh items-center justify-center p-6">
+      <div className="relative flex h-dvh items-center justify-center p-6">
+        <StandaloneDesktopBar />
+        <AutoUpdateWatcher />
         <div className="w-full max-w-md rounded-lg border border-hairline bg-surface-1">
           {import.meta.env.DEV ? (
             <Empty icon={<ServerCrashIcon />} title="The backend is not answering">
@@ -64,12 +81,26 @@ export function Shell() {
             </Button>
           </div>
         </div>
+        <InstallingOverlay />
       </div>
     )
   }
 
-  if (query.data.step === 'sign-in') return <SignIn storedEmail={query.data.you.email} />
-  return <Workspace you={query.data.you} />
+  if (query.data.step === 'sign-in') {
+    return (
+      <>
+        <AutoUpdateWatcher />
+        <SignIn storedEmail={query.data.you.email} />
+        <InstallingOverlay />
+      </>
+    )
+  }
+  return (
+    <>
+      <AutoUpdateWatcher />
+      <Workspace you={query.data.you} />
+    </>
+  )
 }
 
 function Workspace({ you }: { you: Today['you'] }) {

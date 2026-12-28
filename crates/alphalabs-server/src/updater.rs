@@ -33,7 +33,7 @@ pub fn version_tuple(version: &str) -> Vec<u64> {
 /// The release asset this platform installs from, if any.
 pub fn platform_asset_name(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        ("windows", "x86_64") => Some("AlphaLAB-windows-x64.exe"),
+        ("windows", "x86_64") => Some("AlphaLAB-windows-x64-setup.exe"),
         ("macos", "aarch64" | "x86_64") => Some("AlphaLAB-macos-universal.dmg"),
         _ => None,
     }
@@ -199,6 +199,9 @@ pub enum ApplyOutcome {
     NothingToDo,
     /// The binary was swapped; the caller should relaunch and exit.
     RestartNeeded,
+    /// An external silent installer was spawned to update and relaunch after
+    /// this process exits.
+    ExternalInstallerLaunched,
 }
 
 fn run_tool(program: &str, args: &[&str]) -> Result<(), String> {
@@ -357,6 +360,46 @@ pub fn apply_pending_update(data_dir: &Path, current_exe: &Path) -> Result<Apply
         let _ = std::fs::remove_file(pending_path(data_dir));
         return Err("Staged update failed checksum verification; not installing it".into());
     }
+    #[cfg(windows)]
+    if asset_name.ends_with("-setup.exe") {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::fs::remove_file(pending_path(data_dir));
+        let install_dir = current_exe
+            .parent()
+            .ok_or("Could not resolve AlphaLAB install directory")?;
+        let script_path = updates_dir(data_dir).join(version).join("apply.ps1");
+        let ps_escape = |s: &str| s.replace('\'', "''");
+        // NSIS requires /D= to sit unquoted at the end of the argument line,
+        // and alphalab.exe must exit first so the running binary isn't locked.
+        let script = format!(
+            "Start-Sleep -Milliseconds 1200\n\
+             $argsLine = '/S /D={}'\n\
+             Start-Process -FilePath '{}' -ArgumentList $argsLine -Wait\n\
+             Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue\n\
+             Start-Process -FilePath '{}'\n",
+            ps_escape(&install_dir.to_string_lossy()),
+            ps_escape(&staged.to_string_lossy()),
+            ps_escape(&staged.to_string_lossy()),
+            ps_escape(&current_exe.to_string_lossy()),
+        );
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("Could not write update helper script: {e}"))?;
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
+            .arg(&script_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Could not launch silent installer helper: {e}"))?;
+        return Ok(ApplyOutcome::ExternalInstallerLaunched);
+    }
     let extract_dir = updates_dir(data_dir).join(version).join("extracted");
     let _ = std::fs::remove_dir_all(&extract_dir);
     extract(&staged, &extract_dir)?;
@@ -393,6 +436,7 @@ pub fn apply_pending_update_on_startup() -> bool {
                 false
             }
         },
+        Ok(ApplyOutcome::ExternalInstallerLaunched) => true,
         Ok(ApplyOutcome::NothingToDo) => false,
         Err(err) => {
             eprintln!("AlphaLAB update not applied: {err}");
@@ -409,7 +453,7 @@ mod tests {
     fn platform_assets_cover_release_matrix() {
         assert_eq!(
             platform_asset_name("windows", "x86_64"),
-            Some("AlphaLAB-windows-x64.exe")
+            Some("AlphaLAB-windows-x64-setup.exe")
         );
         assert_eq!(
             platform_asset_name("macos", "aarch64"),

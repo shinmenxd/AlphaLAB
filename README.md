@@ -14,7 +14,7 @@ One native package per platform is published under [GitHub Releases](https://git
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| Windows (x64) | `AlphaLAB-windows-x64.exe` | Standalone WebView2 app; double-click to launch |
+| Windows (x64) | `AlphaLAB-windows-x64-setup.exe` | Windows installer; adds Start Menu shortcut & self-updater |
 | macOS (Apple Silicon & Intel) | `AlphaLAB-macos-universal.dmg` | Universal binary; drag `AlphaLAB.app` into `/Applications` |
 | Linux (amd64) | `AlphaLAB-linux-amd64.deb` | `sudo apt install ./AlphaLAB-linux-amd64.deb` |
 | Android (arm64-v8a) | `AlphaLAB-android-arm64.apk` | Runs the native backend inside an on-device Android WebView |

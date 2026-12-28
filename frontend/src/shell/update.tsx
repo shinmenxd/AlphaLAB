@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { DownloadIcon, LoaderCircleIcon, TriangleAlertIcon } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { create } from 'zustand'
 import { update } from '@/api/core'
@@ -10,7 +10,7 @@ import { Button, ErrorNotice } from '@/ui/kit'
 import { Dialog } from '@/ui/overlay'
 
 const POLL_MS = 15 * 60 * 1000
-const FIRST_LOOK_MS = 40_000
+const FIRST_LOOK_MS = 3_000
 const RECONNECT_MS = 1500
 const RECONNECT_GIVE_UP_MS = 5 * 60 * 1000
 
@@ -109,6 +109,27 @@ export function useUpdateStatus() {
     refetchIntervalInBackground: true,
     retry: false,
   })
+}
+
+export function AutoUpdateWatcher() {
+  const queryClient = useQueryClient()
+  const status = useUpdateStatus()
+  const attemptedRef = useRef<string | null>(null)
+  const data = status.data
+
+  useEffect(() => {
+    if (!data?.available || !data.canInstall || !data.latest || data.pending === data.latest) {
+      return
+    }
+    if (attemptedRef.current === data.latest) return
+    attemptedRef.current = data.latest
+    void update
+      .stage()
+      .then(() => queryClient.invalidateQueries({ queryKey: ['update'] }))
+      .catch(() => {})
+  }, [data?.available, data?.canInstall, data?.latest, data?.pending, queryClient])
+
+  return null
 }
 
 export function VersionBadge() {
@@ -214,7 +235,13 @@ function LauncherNotice({
   )
 }
 
-export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
+export function UpdateBadge({
+  collapsed = false,
+  compact = false,
+}: {
+  collapsed?: boolean
+  compact?: boolean
+}) {
   const [open, setOpen] = useState(false)
   const status = useUpdateStatus()
   const apply = useApplyUpdate()
@@ -225,20 +252,28 @@ export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
       version={data.launcher}
       file={data.launcherFile}
       url={data.url || data.releasesUrl}
-      collapsed={collapsed}
+      collapsed={collapsed || compact}
     />
   ) : null
   if (!data?.available) return notice
 
+  const readyToRestart = Boolean(data.latest && data.pending === data.latest)
+  const triggerLabel = readyToRestart ? `Restart for ${data.latest}` : `Update ${data.latest}`
+
   return (
     <>
-      {collapsed ? (
+      {compact ? (
+        <Button size="sm" variant="primary" onClick={() => setOpen(true)}>
+          <DownloadIcon aria-hidden />
+          <span className="num">{triggerLabel}</span>
+        </Button>
+      ) : collapsed ? (
         <Button
           size="icon-sm"
           variant="primary"
           className="self-center"
-          aria-label={`Update to ${data.latest}`}
-          title={`Update to ${data.latest}`}
+          aria-label={triggerLabel}
+          title={triggerLabel}
           onClick={() => setOpen(true)}
         >
           <DownloadIcon aria-hidden />
@@ -246,7 +281,7 @@ export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
       ) : (
         <Button size="sm" variant="primary" className="w-full" onClick={() => setOpen(true)}>
           <DownloadIcon aria-hidden />
-          Update to {data.latest}
+          <span className="num">{triggerLabel}</span>
         </Button>
       )}
       <Dialog
@@ -260,13 +295,8 @@ export function UpdateBadge({ collapsed = false }: { collapsed?: boolean }) {
               Not now
             </Button>
             {data.canInstall ? (
-              <Button
-                variant="primary"
-                loading={apply.isPending}
-                disabled={data.pending !== null}
-                onClick={() => apply.mutate()}
-              >
-                {data.pending ? `${data.pending} is already installing` : 'Update and restart'}
+              <Button variant="primary" loading={apply.isPending} onClick={() => apply.mutate()}>
+                {readyToRestart ? 'Restart and install' : 'Update and restart'}
               </Button>
             ) : (
               <Button

@@ -46,14 +46,16 @@ export const diagnostics = {
 }
 
 export const auth = {
-  login: (email?: string, password?: string) =>
+  login: (email?: string, password?: string, remember?: boolean) =>
     http.post<Session>('/api/auth/login', {
       email: email || null,
       password: password || null,
+      remember: remember ?? null,
     }),
   verify: (inquiry: string) => http.post<Session>('/api/auth/verify', { inquiry }),
   newCheck: () => http.post<Session>('/api/auth/new-check'),
-  logout: () => http.post<Session>('/api/auth/logout'),
+  logout: (forget = false) =>
+    http.post<Session>(`/api/auth/logout${qs({ forget: forget || null })}`),
   settingsOptions: (settings: Record<string, unknown>) =>
     http.post<SettingsOptions>('/api/auth/settings-options', { settings }),
 }
@@ -79,6 +81,7 @@ export type UpdateStarted = Schemas['UpdateStarted']
 export const update = {
   status: (refresh = false) =>
     http.get<UpdateStatus>(`/api/update${qs({ refresh: refresh || null })}`),
+  stage: () => http.post<UpdateStarted>(`/api/update${qs({ stage: true })}`),
   apply: () => http.post<UpdateStarted>('/api/update'),
   quit: () => http.post<Schemas['Quitting']>('/api/quit'),
 }

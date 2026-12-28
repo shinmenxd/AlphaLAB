@@ -5,6 +5,14 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## [1.2.4] - 2026-12-28
+
+### Added
+- Native Windows NSIS installer (`AlphaLAB-windows-x64-setup.exe`) for Start Menu app registration and clean uninstalls.
+- Minimize, maximize, close, and draggable top bar on the desktop sign-in, loading, and reconnect screens.
+- Automatic background update checking, staging, header update action, and silent NSIS update installation on restart.
+- Optional "Keep me signed in on this device" toggle on sign-in, with complete credential and cookie cleanup when signing out or switching accounts.
+
 ## [1.2.3] - 2026-12-28
 
 ### Changed

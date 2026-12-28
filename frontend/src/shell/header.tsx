@@ -17,6 +17,7 @@ import { NAV } from './nav'
 import { pausesOf } from './pause'
 import { AccountMenu } from './sidebar'
 import { ThemePicker } from './theme'
+import { UpdateBadge } from './update'
 
 function HistoryNav() {
   const router = useRouter()
@@ -109,6 +110,7 @@ export function Header({ you }: { you: Today['you'] }) {
         <Clocks />
         <PauseChip />
         <ConnectionNotice />
+        <UpdateBadge compact />
         <ThemePicker />
         <AccountMenu you={you} />
         {inDesktop && !onMac && <WindowControls />}

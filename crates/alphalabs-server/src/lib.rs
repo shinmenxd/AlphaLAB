@@ -433,6 +433,8 @@ fn write_saved_session(
 struct LoginRequest {
     email: Option<String>,
     password: Option<String>,
+    #[serde(default)]
+    remember: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -5902,6 +5904,7 @@ async fn api_auth_login(
     State(state): State<Arc<AppState>>,
     Json(req): Json<LoginRequest>,
 ) -> Json<Value> {
+    let remember = req.remember.unwrap_or(true);
     let req_email = req.email.unwrap_or_default().trim().to_string();
     let req_password = req.password.unwrap_or_default();
     let saved_email = state.email.read().await.clone();
@@ -5945,6 +5948,7 @@ async fn api_auth_login(
                 *state.brain_fields_total.write().await = 0;
                 state.sync.clear_local_data().await;
             }
+            state.brain.set_persist_cookies(remember);
             let is_tutorial_only = permissions.len() == 1 && permissions[0] == "TUTORIAL";
             state
                 .brain
@@ -5953,7 +5957,11 @@ async fn api_auth_login(
             *state.sims_limit.write().await = if is_tutorial_only { 400 } else { 5000 };
             *state.signed_in.write().await = true;
             *state.email.write().await = resolved_email.clone();
-            *state.password.write().await = Some(password.clone());
+            *state.password.write().await = if remember {
+                Some(password.clone())
+            } else {
+                None
+            };
             *state.user_id.write().await = user_id.clone();
             *state.full_name.write().await = full_name.clone();
             state.engine.configure_from_permissions(&permissions);
@@ -5965,7 +5973,7 @@ async fn api_auth_login(
                 state.secrets.as_deref(),
                 &SavedSession {
                     email: resolved_email.clone(),
-                    password: Some(password),
+                    password: if remember { Some(password) } else { None },
                     user_id: user_id.clone(),
                     full_name: full_name.clone(),
                     permissions,
@@ -6087,19 +6095,26 @@ async fn api_auth_new_check(State(state): State<Arc<AppState>>) -> Json<Value> {
         Json(LoginRequest {
             email: None,
             password: None,
+            remember: None,
         }),
     )
     .await
 }
 
-async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn api_auth_logout(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Json<Value> {
+    let forget = query.get("forget").is_some_and(|v| v == "true" || v == "1");
     let _ = state
         .http
         .delete("https://api.worldquantbrain.com/authentication")
         .send()
         .await;
     *state.signed_in.write().await = false;
+    *state.password.write().await = None;
     *state.user_id.write().await = None;
+    *state.full_name.write().await = String::new();
     state.engine.configure_from_permissions(&[]);
     *state.permissions.write().await = vec![];
     *state.verification_url.write().await = None;
@@ -6112,14 +6127,16 @@ async fn api_auth_logout(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.sync.clear_local_data().await;
     *state.sims_used_today.write().await = 0;
     state.engine.emit("session", json!({ "signedIn": false }));
+    if forget {
+        *state.email.write().await = String::new();
+    }
     let email = state.email.read().await.clone();
-    let saved_pw = state.password.read().await.clone();
     write_saved_session(
         &state.data_dir,
         state.secrets.as_deref(),
         &SavedSession {
             email: email.clone(),
-            password: saved_pw,
+            password: None,
             user_id: None,
             full_name: String::new(),
             permissions: vec![],
@@ -9299,17 +9316,26 @@ async fn api_update_status(
         "releasesUrl": "https://github.com/shinmenxd/AlphaLAB/releases",
     });
     let refresh = query.get("refresh").is_some_and(|v| v == "true");
-    if !refresh && let Some(mut cached) = state.sync.cache_get_json("update_status").await {
+    let now = epoch_secs();
+    if !refresh
+        && let Some(mut cached) = state.sync.cache_get_json("update_status").await
+        && cached["current"].as_str() == Some(current)
+        && cached["problem"].is_null()
+        && cached["checkedAtEpoch"]
+            .as_i64()
+            .is_some_and(|ts| now.saturating_sub(ts) < 900)
+    {
         // Pending/canInstall reflect this process, not the cached check.
         cached["pending"] = out["pending"].clone();
         cached["canInstall"] = out["canInstall"].clone();
         cached["isRelease"] = out["isRelease"].clone();
+        cached["launcher"] = out["launcher"].clone();
         return Json(cached);
     }
-    if !refresh {
+    if cfg!(test) && !refresh {
         return Json(out);
     }
-    // Real check against the public GitHub releases API.
+    // Check the public GitHub releases API automatically when stale or requested.
     match fetch_latest_release(&state).await {
         Ok(release) => {
             let latest = release["tag_name"]
@@ -9325,6 +9351,7 @@ async fn api_update_status(
             out["url"] = release["html_url"].clone();
             out["publishedAt"] = release["published_at"].clone();
             out["checkedAt"] = json!(now_iso_utc());
+            out["checkedAtEpoch"] = json!(now);
         }
         Err(problem) => {
             out["problem"] = json!(problem);
@@ -9335,15 +9362,19 @@ async fn api_update_status(
     Json(out)
 }
 
-async fn api_update_apply(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+async fn api_update_apply(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> (StatusCode, Json<Value>) {
     if std::env::var("ALPHALAB_LAUNCHER").is_err() {
         return api_error(
             StatusCode::CONFLICT,
             "This copy was not started by the AlphaLAB desktop launcher, so it cannot install updates itself. Download the new version from https://github.com/shinmenxd/AlphaLAB/releases",
         );
     }
-    // Never cut a simulation run short for an update.
-    if state.engine.has_active_work().await {
+    let stage_only = query.get("stage").is_some_and(|v| v == "true" || v == "1");
+    // Never cut a simulation run short for an update restart.
+    if !stage_only && state.engine.has_active_work().await {
         return api_error(
             StatusCode::CONFLICT,
             "Simulations are still running; the update will wait until they finish",
@@ -9363,48 +9394,70 @@ async fn api_update_apply(State(state): State<Arc<AppState>>) -> (StatusCode, Js
     {
         return api_error(StatusCode::CONFLICT, "No update is available");
     }
-    match updater::stage_update(&state.http, &state.data_dir, &release).await {
-        Ok(pending) => {
-            let version = pending["version"].as_str().unwrap_or(&latest).to_string();
-            // Restart into the staged update: a detached helper relaunches
-            // this executable after we exit, and the desktop startup path
-            // swaps the binary (with rollback) before serving.
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                if let Ok(exe) = std::env::current_exe() {
-                    #[cfg(windows)]
-                    let _ = std::process::Command::new("cmd")
-                        .args([
-                            "/C",
-                            "timeout",
-                            "/t",
-                            "1",
-                            "/nobreak",
-                            ">nul",
-                            "&",
-                            "start",
-                            "",
-                            &exe.to_string_lossy(),
-                        ])
-                        .spawn();
-                    #[cfg(not(windows))]
-                    let _ = std::process::Command::new("sh")
-                        .args(["-c", "sleep 1; exec \"$0\"", &exe.to_string_lossy()])
-                        .spawn();
-                }
-                std::process::exit(0);
-            });
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "version": version,
-                    "staged": true,
-                    "restartRequired": true,
-                })),
-            )
+    let pending_version = updater::pending_update(&state.data_dir)
+        .and_then(|p| p["version"].as_str().map(str::to_string))
+        .filter(|v| v == &latest);
+    let version = if let Some(v) = pending_version {
+        v
+    } else {
+        match updater::stage_update(&state.http, &state.data_dir, &release).await {
+            Ok(pending) => pending["version"].as_str().unwrap_or(&latest).to_string(),
+            Err(problem) => return api_error(StatusCode::BAD_GATEWAY, problem),
         }
-        Err(problem) => api_error(StatusCode::BAD_GATEWAY, problem),
+    };
+    if stage_only {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "version": version,
+                "restarting": false,
+                "staged": true,
+                "restartRequired": false,
+            })),
+        );
     }
+    // Restart into the staged update: a detached helper relaunches
+    // this executable after we exit, and the desktop startup path
+    // applies it before serving.
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        if let Ok(exe) = std::env::current_exe() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let _ = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "ping",
+                        "-n",
+                        "2",
+                        "127.0.0.1",
+                        ">nul",
+                        "&",
+                        "start",
+                        "",
+                        &exe.to_string_lossy(),
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+            }
+            #[cfg(not(windows))]
+            let _ = std::process::Command::new("sh")
+                .args(["-c", "sleep 1; exec \"$0\"", &exe.to_string_lossy()])
+                .spawn();
+        }
+        std::process::exit(0);
+    });
+    (
+        StatusCode::OK,
+        Json(json!({
+            "version": version,
+            "restarting": true,
+            "staged": true,
+            "restartRequired": true,
+        })),
+    )
 }
 
 async fn api_quit() -> (StatusCode, Json<Value>) {
