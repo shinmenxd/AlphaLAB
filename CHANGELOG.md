@@ -5,6 +5,13 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## [1.2.2] - 2026-12-28
+
+### Fixed
+- Desktop app builds on Windows, macOS and Linux (edition-2024
+  environment-variable call in the desktop shell), with a CI job that
+  now checks the desktop crate on every push.
+
 ## [1.2.1] - 2026-12-28
 
 ### Fixed
