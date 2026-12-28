@@ -28,7 +28,7 @@ export function Shell() {
 
   if (query.isPending) {
     return (
-      <div className="flex h-svh items-center justify-center">
+      <div className="flex h-dvh items-center justify-center">
         <Spinner className="size-5" />
       </div>
     )
@@ -36,7 +36,7 @@ export function Shell() {
 
   if (query.data === undefined) {
     return (
-      <div className="flex h-svh items-center justify-center p-6">
+      <div className="flex h-dvh items-center justify-center p-6">
         <div className="w-full max-w-md rounded-lg border border-hairline bg-surface-1">
           {import.meta.env.DEV ? (
             <Empty icon={<ServerCrashIcon />} title="The backend is not answering">
@@ -85,7 +85,7 @@ function Workspace({ you }: { you: Today['you'] }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
   return (
-    <div className="flex h-svh overflow-hidden bg-canvas">
+    <div className="flex h-dvh overflow-hidden bg-canvas">
       <Sidebar you={you} collapsed={hidden} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         <Header you={you} />

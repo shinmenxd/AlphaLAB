@@ -244,7 +244,7 @@ export function Sidebar({
         'relative flex h-full shrink-0 flex-col bg-canvas',
         dragWidth !== null
           ? 'select-none transition-none'
-          : 'transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+          : 'transition-[width] duration-150 ease-out',
       )}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}

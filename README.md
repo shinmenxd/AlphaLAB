@@ -1,8 +1,8 @@
 # AlphaLAB
 
-**Your WorldQuant BRAIN workspace — fast, beautiful, and everywhere you are.**
+A local desktop and mobile client for WorldQuant BRAIN, written in Rust (`Axum`, `SQLite`, `Tauri`) with a `React` + `TypeScript` interface.
 
-AlphaLAB brings your entire BRAIN research into one native app: dashboard, alphas, labs, simulations, data catalog, portfolio and AI — on Windows, macOS, Linux **and Android**. No browser tabs, no clutter. Just open it and research.
+On Windows, macOS, and Linux, AlphaLAB runs inside a native desktop window with an embedded backend on `127.0.0.1` — no terminal window or external browser required. On Android, the APK bundles the Rust backend directly with an in-app `WebView` and stores your catalog, alphas, session cookies, and chat history on-device.
 
 [![CI](https://github.com/shinmenxd/AlphaLAB/actions/workflows/ci.yml/badge.svg)](https://github.com/shinmenxd/AlphaLAB/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/shinmenxd/AlphaLAB)](https://github.com/shinmenxd/AlphaLAB/releases)
@@ -10,87 +10,56 @@ AlphaLAB brings your entire BRAIN research into one native app: dashboard, alpha
 
 ## Download
 
-Grab the latest build from [GitHub Releases](https://github.com/shinmenxd/AlphaLAB/releases):
+One native package per platform is published under [GitHub Releases](https://github.com/shinmenxd/AlphaLAB/releases):
 
-| Platform | Package |
-| --- | --- |
-| Windows (x64) | `AlphaLAB-windows-x64.exe` |
-| macOS (Apple Silicon / Intel) | `AlphaLAB-macos-arm64.dmg` / `AlphaLAB-macos-x64.dmg` |
-| Linux (amd64) | `AlphaLAB-linux-amd64.deb` |
-| Android (arm64) | `AlphaLAB-android-arm64.apk` |
+| Platform | Package | Notes |
+| --- | --- | --- |
+| Windows (x64) | `AlphaLAB-windows-x64.exe` | Standalone WebView2 app; double-click to launch |
+| macOS (Apple Silicon & Intel) | `AlphaLAB-macos-universal.dmg` | Universal binary; drag `AlphaLAB.app` into `/Applications` |
+| Linux (amd64) | `AlphaLAB-linux-amd64.deb` | `sudo apt install ./AlphaLAB-linux-amd64.deb` |
+| Android (arm64-v8a) | `AlphaLAB-android-arm64.apk` | Runs the native backend inside an on-device Android WebView |
 
-The app keeps itself up to date — new versions download, verify and install on restart, without interrupting your running simulations.
+Desktop builds check for new GitHub releases, verify `SHA256SUMS.txt`, and apply updates on restart.
 
-## Why AlphaLAB
+## Capabilities
 
-- **Blazing fast, feather-light** — starts in a blink and sips memory, so your machine stays free for research.
-- **Everywhere** — a real native app on desktop, plus a full Android app. Your workspace travels with you.
-- **Beautiful by default** — light and dark themes, a floating dock you can drag anywhere, and a layout designed to stay out of your way.
-- **Private by design** — your data, sign-in and API keys stay on your device, encrypted at rest. Nothing is sent anywhere except BRAIN itself and the AI provider you choose.
-
-## Meet the AI Chatbox
-
-Your research partner, built right in. Describe an idea in plain words and the AI Chatbox drafts the FastExpr for you — then refine it together, ask why it works, or ask for variations. Attach a screenshot or a research PDF and it reads them with you. When an expression looks good, send it straight to the labs and simulate it, without ever leaving the app.
-
-Bring the AI you like: **Gemini, Groq, OpenRouter, OpenAI, Together, DeepSeek**, a free local **Ollama**, or any OpenAI-compatible endpoint. AlphaLAB tracks each model's request budget for you, so you never burn through a limit by surprise — and your keys stay encrypted on your device.
-
-## Features
-
-- **Genius Dashboard** — tier progression, quota, quarter submissions, activity charts and the Pyramid Multiplier Map at a glance.
-- **Alphas & Portfolio** — submitted and unsubmitted alphas with pass highlights, a Category → Dataset → Field tree filter, and combined portfolio Sharpe, drawdown and correlation analysis.
-- **Research Labs** — Search, Template, Evolution, Power Pool, Remix and Super labs, plus samplers, Correlation Breaker and Paste Alphas. Generate ideas, queue them, and let them run.
-- **Simulation Engine** — single and multi-simulations with smart batching and quota-aware scheduling, live task states, and results with checks and correlations saved automatically.
-- **Matrix** — see your simulation capacity and queue working in real time.
-- **Data Explorer** — the full BRAIN catalog synced to your device, searchable and filterable even offline.
-- **AI Chatbox** — draft and refine expressions with Gemini, Groq, OpenRouter, OpenAI, Together, DeepSeek, a local Ollama, or your own endpoint — with per-model budgets tracked for you. Attach images or PDFs, and send ideas straight to the labs.
-- **Goals & Sandbox** — set research targets and experiment freely without touching your real submissions.
-- **Vault** — your best alphas, auto-tagged and organised.
+- **Desktop & Mobile App Shell**: Frameless window controls on Windows/Linux (native frame on macOS), Light and Dark themes, and a centered left floating dock that drags to resize or collapse.
+- **SQLite Sync & Cache**: Persists BRAIN session cookies, markets, datasets, fields, operators, pyramids, competitions, alphas, and PnL history in local SQLite for fast filtering and offline inspection.
+- **Dashboard & Genius Metrics**: Displays account level (`Gold`, `Expert`, `Master`, `Grandmaster`), live quarter submissions, daily quota, Genius tie-breakers, activity charts, and the quarterly Pyramid Multiplier Map.
+- **Alphas & Portfolio**: Separates `Submitted` and `Unsubmitted` alphas with `Regular` and `Power Pool` highlights, tier filters, and a `Category -> Dataset -> Field` tree filter. Computes combined portfolio after-cost Sharpe, drawdown, and pairwise correlation checks.
+- **Data Explorer**: Browse and filter synced BRAIN data fields and datasets across regions, delays, universes, and availability tags.
+- **Research Labs & Simulation Engine**: Search, Template, Evolution, Power Pool, Remix, and Super labs, plus Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas backed by a local queue and live Simulation Matrix.
+- **Alpha Chatbox**: Draft and refine FastExpr formulas using Gemini, Groq, OpenRouter, OpenAI, Together, DeepSeek, local Ollama, or the built-in FastExpr fallback, with local chat thread storage, image/PDF attachments, and per-model quota tracking.
 
 ## Screenshots
 
-### Genius Dashboard
-Your tier, quota, quarter progress, activity and Pyramid Multiplier Map — your whole BRAIN standing in one glance.
-
+### Dashboard
 ![Genius Dashboard](docs/screenshots/dashboard.png)
 
-### AI Chatbox
-Chat your way to better alphas: draft expressions, attach images or PDFs, and send ideas straight to simulation.
+![Dashboard Light Mode](docs/screenshots/dashboard-light.png)
 
-![AI Chatbox](docs/screenshots/alpha-chatbox.png)
+### Alpha Chatbox
+![Alpha Chatbox](docs/screenshots/alpha-chatbox.png)
 
-### Stored Alphas
-Every alpha you have simulated, organised and filterable — with pass highlights so the winners stand out.
-
+### Stored & Submittable Alphas
 ![Stored Alphas](docs/screenshots/stored-alphas.png)
-
-### Submittable Alphas
-Alphas that clear the bar, ready to submit — Regular and Power Pool, separated for you.
 
 ![Submittable Alphas](docs/screenshots/submittable-alphas.png)
 
 ### Portfolio Analysis
-See how your submitted alphas perform together — combined Sharpe, drawdown and correlations.
-
 ![Portfolio Analysis](docs/screenshots/portfolio.png)
 
 ### Data Explorer
-The entire BRAIN data catalog on your device. Search, filter and explore fields — even offline.
-
 ![Data Explorer](docs/screenshots/data-explorer.png)
 
-### Research Labs
-Six labs that generate fresh alpha ideas for you — Search, Template, Evolution, Power Pool, Remix and Super.
-
+### Research Labs & Task Queue
 ![Research Labs](docs/screenshots/research-labs.png)
-
-### Task Queue
-Queue simulations and watch them run — live states, smart batching, results saved automatically.
 
 ![Task Queue](docs/screenshots/tasks.png)
 
 ## Build from Source
 
-Requires Rust stable (1.85+). Node.js is only needed if you modify the frontend.
+Requires Rust stable (`1.85+`). Node.js is only needed when modifying `frontend/`.
 
 ```bash
 cargo run --release -p alphalabs-desktop   # native desktop app

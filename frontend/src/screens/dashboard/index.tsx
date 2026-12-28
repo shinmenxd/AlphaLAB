@@ -419,18 +419,15 @@ function Hero({ name, text }: { name?: string | null | undefined; text?: string 
   return (
     <header className="flex flex-wrap items-end justify-between gap-4 px-1 pt-2 pb-1">
       <div className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold tracking-tight text-ink sm:text-[28px] sm:leading-tight">
+        <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
           {name ? `Welcome, ${name}` : 'Welcome'}
         </h1>
-        <p className="text-sm text-ink-subtle">
+        <p className="text-pretty text-sm text-ink-subtle">
           {text || 'WorldQuant BRAIN quarter standing · Live simulation quota & Genius metrics'}
         </p>
       </div>
       <div className="flex items-center gap-2.5 rounded-full border border-hairline bg-surface-1 px-3.5 py-1.5 text-caption text-ink-muted shadow-xs">
-        <span className="relative flex size-2" aria-hidden>
-          <span className="absolute inset-0 animate-ping rounded-full bg-pnl-positive opacity-55" />
-          <span className="relative size-2 rounded-full bg-pnl-positive" />
-        </span>
+        <span className="size-2 shrink-0 rounded-full bg-pnl-positive" aria-hidden />
         <CalendarClockIcon className="size-3.5 text-primary" aria-hidden />
         <span>{dateLabel}</span>
         <span className="text-ink-tertiary">·</span>

@@ -33,10 +33,8 @@ pub fn version_tuple(version: &str) -> Vec<u64> {
 /// The release asset this platform installs from, if any.
 pub fn platform_asset_name(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
-        ("windows", "x86_64") => Some("AlphaLAB-windows-x64.zip"),
-        ("macos", "aarch64") => Some("AlphaLAB-macos-arm64.dmg"),
-        ("macos", "x86_64") => Some("AlphaLAB-macos-x64.dmg"),
-        ("linux", "x86_64") => Some("AlphaLAB-linux-amd64.tar.gz"),
+        ("windows", "x86_64") => Some("AlphaLAB-windows-x64.exe"),
+        ("macos", "aarch64" | "x86_64") => Some("AlphaLAB-macos-universal.dmg"),
         _ => None,
     }
 }
@@ -223,7 +221,11 @@ fn extract(asset: &Path, dest: &Path) -> Result<(), String> {
     let name = asset.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let asset_s = asset.to_string_lossy().into_owned();
     let dest_s = dest.to_string_lossy().into_owned();
-    if name.ends_with(".tar.gz") {
+    if name.ends_with(".exe") {
+        std::fs::copy(asset, dest.join(name))
+            .map(|_| ())
+            .map_err(|e| format!("Could not copy executable update: {e}"))
+    } else if name.ends_with(".tar.gz") {
         run_tool("tar", &["-xzf", &asset_s, "-C", &dest_s])
     } else if name.ends_with(".zip") {
         #[cfg(windows)]
@@ -407,16 +409,17 @@ mod tests {
     fn platform_assets_cover_release_matrix() {
         assert_eq!(
             platform_asset_name("windows", "x86_64"),
-            Some("AlphaLAB-windows-x64.zip")
+            Some("AlphaLAB-windows-x64.exe")
         );
         assert_eq!(
             platform_asset_name("macos", "aarch64"),
-            Some("AlphaLAB-macos-arm64.dmg")
+            Some("AlphaLAB-macos-universal.dmg")
         );
         assert_eq!(
-            platform_asset_name("linux", "x86_64"),
-            Some("AlphaLAB-linux-amd64.tar.gz")
+            platform_asset_name("macos", "x86_64"),
+            Some("AlphaLAB-macos-universal.dmg")
         );
+        assert_eq!(platform_asset_name("linux", "x86_64"), None);
         assert_eq!(platform_asset_name("android", "aarch64"), None);
     }
 

@@ -120,7 +120,7 @@ export function PromptBar({
   width,
   radius = 22,
   maxRows = 5,
-  morphDuration = 240,
+  morphDuration = 180,
   squash = 0.12,
   tilt = 8,
   pressScale = 0.96,
@@ -299,9 +299,9 @@ export function PromptBar({
             initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-            transition={{ duration: Math.min(0.18, durationSec), ease: [0.23, 1, 0.32, 1] }}
+            transition={{ duration: Math.min(0.18, durationSec), ease: 'easeOut' }}
             {...popupStyleProps}
-            className="absolute bottom-full left-0 z-50 mb-2 w-72 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float backdrop-blur-xl"
+            className="absolute bottom-full left-0 z-50 mb-2 w-72 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float"
           >
             <div className="px-2.5 py-1 text-[11px] font-medium tracking-wider text-ink-subtle uppercase">
               Add context
@@ -352,9 +352,9 @@ export function PromptBar({
             initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-            transition={{ duration: Math.min(0.18, durationSec), ease: [0.23, 1, 0.32, 1] }}
+            transition={{ duration: Math.min(0.18, durationSec), ease: 'easeOut' }}
             {...popupStyleProps}
-            className="absolute bottom-full left-0 z-50 mb-2 w-80 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float backdrop-blur-xl"
+            className="absolute bottom-full left-0 z-50 mb-2 w-80 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float"
           >
             <div className="px-2.5 py-1 text-[11px] font-medium tracking-wider text-ink-subtle uppercase">
               Commands
@@ -395,9 +395,9 @@ export function PromptBar({
             initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-            transition={{ duration: Math.min(0.18, durationSec), ease: [0.23, 1, 0.32, 1] }}
+            transition={{ duration: Math.min(0.18, durationSec), ease: 'easeOut' }}
             {...popupStyleProps}
-            className="absolute bottom-full left-12 z-50 mb-2 w-72 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float backdrop-blur-xl"
+            className="absolute bottom-full left-12 z-50 mb-2 w-72 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float"
           >
             <div className="px-2.5 py-1 text-[11px] font-medium tracking-wider text-ink-subtle uppercase">
               Model
@@ -445,9 +445,9 @@ export function PromptBar({
             initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.97 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-            transition={{ duration: Math.min(0.18, durationSec), ease: [0.23, 1, 0.32, 1] }}
+            transition={{ duration: Math.min(0.18, durationSec), ease: 'easeOut' }}
             {...popupStyleProps}
-            className="absolute bottom-full left-36 z-50 mb-2 w-44 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float backdrop-blur-xl"
+            className="absolute bottom-full left-36 z-50 mb-2 w-44 overflow-hidden rounded-2xl border border-hairline-strong bg-surface-1 p-1.5 shadow-float"
           >
             <div className="px-2.5 py-1 text-[11px] font-medium tracking-wider text-ink-subtle uppercase">
               Reasoning effort
@@ -484,7 +484,7 @@ export function PromptBar({
 
       <motion.div
         layout={!reducedMotion}
-        transition={{ duration: durationSec, ease: [0.23, 1, 0.32, 1] }}
+        transition={{ duration: Math.min(0.18, durationSec), ease: 'easeOut' }}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         style={boxStyle}

@@ -5,6 +5,13 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## [1.2.3] - 2026-12-28
+
+### Changed
+- Unified release packaging to one standalone download per platform (Windows `.exe`, universal macOS `.dmg`, Linux `.deb`, and Android `.apk`).
+- Cleaned up UI spacing, typography, and transitions to remove excessive CSS animation/blur overhead.
+- Replaced AI marketing phrasing in README with concise technical documentation.
+
 ## [1.2.2] - 2026-12-28
 
 ### Fixed
