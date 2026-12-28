@@ -28,6 +28,12 @@ The app keeps itself up to date — new versions download, verify and install on
 - **Beautiful by default** — light and dark themes, a floating dock you can drag anywhere, and a layout designed to stay out of your way.
 - **Private by design** — your data, sign-in and API keys stay on your device, encrypted at rest. Nothing is sent anywhere except BRAIN itself and the AI provider you choose.
 
+## Meet the AI Chatbox
+
+Your research partner, built right in. Describe an idea in plain words and the AI Chatbox drafts the FastExpr for you — then refine it together, ask why it works, or ask for variations. Attach a screenshot or a research PDF and it reads them with you. When an expression looks good, send it straight to the labs and simulate it, without ever leaving the app.
+
+Bring the AI you like: **Gemini, Groq, OpenRouter, OpenAI, Together, DeepSeek**, a free local **Ollama**, or any OpenAI-compatible endpoint. AlphaLAB tracks each model's request budget for you, so you never burn through a limit by surprise — and your keys stay encrypted on your device.
+
 ## Features
 
 - **Genius Dashboard** — tier progression, quota, quarter submissions, activity charts and the Pyramid Multiplier Map at a glance.
@@ -42,19 +48,45 @@ The app keeps itself up to date — new versions download, verify and install on
 
 ## Screenshots
 
-![Dashboard](docs/screenshots/dashboard.png)
+### Genius Dashboard
+Your tier, quota, quarter progress, activity and Pyramid Multiplier Map — your whole BRAIN standing in one glance.
 
-![Dashboard Light](docs/screenshots/dashboard-light.png)
+![Genius Dashboard](docs/screenshots/dashboard.png)
+
+### AI Chatbox
+Chat your way to better alphas: draft expressions, attach images or PDFs, and send ideas straight to simulation.
+
+![AI Chatbox](docs/screenshots/alpha-chatbox.png)
+
+### Stored Alphas
+Every alpha you have simulated, organised and filterable — with pass highlights so the winners stand out.
 
 ![Stored Alphas](docs/screenshots/stored-alphas.png)
 
+### Submittable Alphas
+Alphas that clear the bar, ready to submit — Regular and Power Pool, separated for you.
+
+![Submittable Alphas](docs/screenshots/submittable-alphas.png)
+
+### Portfolio Analysis
+See how your submitted alphas perform together — combined Sharpe, drawdown and correlations.
+
 ![Portfolio Analysis](docs/screenshots/portfolio.png)
+
+### Data Explorer
+The entire BRAIN data catalog on your device. Search, filter and explore fields — even offline.
 
 ![Data Explorer](docs/screenshots/data-explorer.png)
 
-![Alpha Chatbox](docs/screenshots/alpha-chatbox.png)
+### Research Labs
+Six labs that generate fresh alpha ideas for you — Search, Template, Evolution, Power Pool, Remix and Super.
 
 ![Research Labs](docs/screenshots/research-labs.png)
+
+### Task Queue
+Queue simulations and watch them run — live states, smart batching, results saved automatically.
+
+![Task Queue](docs/screenshots/tasks.png)
 
 ## Build from Source
 
