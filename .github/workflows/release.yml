@@ -58,8 +58,8 @@ jobs:
           chmod +x dist/AlphaLAB.app/Contents/MacOS/alphalab
           lipo -info dist/AlphaLAB.app/Contents/MacOS/alphalab
           cp packaging/macos/Info.plist dist/AlphaLAB.app/Contents/Info.plist
-          if [ -f packaging/icons/icon.icns ]; then
-            cp packaging/icons/icon.icns dist/AlphaLAB.app/Contents/Resources/icon.icns
+          if [ -f crates/alphalabs-desktop/icons/icon.icns ]; then
+            cp crates/alphalabs-desktop/icons/icon.icns dist/AlphaLAB.app/Contents/Resources/icon.icns
           fi
           ln -s /Applications dist/Applications
           hdiutil create -volname "AlphaLAB" -srcfolder dist -ov -format UDZO "AlphaLAB-macos-universal.dmg"
@@ -90,8 +90,8 @@ jobs:
           cp target/release/alphalab pkg/usr/bin/alphalab
           chmod +x pkg/usr/bin/alphalab
           cp packaging/linux/alphalab.desktop pkg/usr/share/applications/alphalab.desktop
-          if [ -f packaging/icons/128x128.png ]; then
-            cp packaging/icons/128x128.png pkg/usr/share/icons/hicolor/128x128/apps/alphalab.png
+          if [ -f crates/alphalabs-desktop/icons/128x128.png ]; then
+            cp crates/alphalabs-desktop/icons/128x128.png pkg/usr/share/icons/hicolor/128x128/apps/alphalab.png
           fi
           cat > pkg/DEBIAN/control << EOF
           Package: alphalab

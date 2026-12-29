@@ -845,7 +845,6 @@ export function SandboxScreen() {
                 }
                 return false
               }}
-              sparkColor="#905bff"
               sparkBoost={1}
               radius={22}
               maxRows={5}

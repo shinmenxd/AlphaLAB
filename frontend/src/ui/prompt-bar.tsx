@@ -115,7 +115,7 @@ export function PromptBar({
   background,
   color,
   menuBackground,
-  sparkColor = '#905bff',
+  sparkColor = 'var(--spec-primary)',
   sparkBoost = 1,
   width,
   radius = 22,

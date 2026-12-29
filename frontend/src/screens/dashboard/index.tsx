@@ -634,7 +634,7 @@ function Hero({ name, text }: { name?: string | null | undefined; text?: string 
     .trim()
 
   return (
-    <header className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-hairline bg-surface-1 px-5 py-4">
+    <header className="flex flex-wrap items-center justify-between alpha-welcome gap-4 rounded-xl border border-hairline px-4 py-4 sm:px-5">
       <div className="flex flex-col gap-1">
         <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
           {name ? `Welcome, ${name}` : 'Welcome'}

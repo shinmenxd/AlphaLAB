@@ -37,7 +37,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         webView = WebView(this)
-        webView.setBackgroundColor(0xFF09090D.toInt())
+        webView.setBackgroundColor(0xFF0A101C.toInt())
         setContentView(webView)
 
         val settings = webView.settings
@@ -90,7 +90,7 @@ class MainActivity : AppCompatActivity() {
     private fun startLocalServerAndLoad() {
         webView.loadData(
             """<meta name="viewport" content="width=device-width,initial-scale=1">
-               <body style="background:#09090d;color:#eee;font:16px sans-serif;padding:24px">
+               <body style="background:#0a101c;color:#eee;font:16px sans-serif;padding:24px">
                Starting AlphaLAB…</body>""".trimIndent(),
             "text/html",
             "UTF-8",
