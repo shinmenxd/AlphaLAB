@@ -39,7 +39,7 @@ jobs:
           path: dist/*
 
   macos:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -99,7 +99,7 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: amd64
-          Depends: libwebkit2gtk-4.1-0, libgtk-3-0
+          Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1
           Maintainer: Shinmen <alok25@iiserb.ac.in>
           Description: Native AlphaLAB desktop application for WorldQuant BRAIN
           EOF

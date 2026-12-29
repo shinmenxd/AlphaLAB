@@ -5,6 +5,10 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## 1.2.8
+
+- Keep desktop simulations and sync running when the workspace window closes. Reopen AlphaLAB or quit from the system tray.
+
 ## [1.2.7] - 2026-12-29
 
 - Discover the BRAIN markets available to the signed-in account. Refresh a single market or dataset and recover incomplete bulk downloads with scoped field requests.

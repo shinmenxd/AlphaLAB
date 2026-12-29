@@ -2,7 +2,11 @@
 
 use std::sync::mpsc;
 
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+};
 
 #[tauri::command]
 async fn open_brain(app: tauri::AppHandle, url: String) -> Result<(), String> {
@@ -91,6 +95,33 @@ async fn open_persona(app: tauri::AppHandle, url: String) -> Result<(), String> 
     Ok(())
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open AlphaLAB", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit AlphaLAB", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("alphalab")
+        .tooltip("AlphaLAB")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
 fn main() {
     // Apply a staged self-update before anything else starts; when one was
     // installed the new binary has already been relaunched, so exit here.
@@ -102,6 +133,9 @@ fn main() {
     // SAFETY: called at startup before any other thread is spawned.
     unsafe { std::env::set_var("ALPHALAB_LAUNCHER", "desktop") };
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show_main_window(app)
+        }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![open_brain, open_persona])
@@ -151,11 +185,28 @@ fn main() {
                 win = win.decorations(false);
             }
 
-            win.build()?;
+            let window = win.build()?;
+            match setup_tray(app) {
+                Ok(()) => {
+                    let main_window = window.clone();
+                    window.on_window_event(move |event| {
+                        if let WindowEvent::CloseRequested { api, .. } = event {
+                            if main_window.hide().is_ok() {
+                                api.prevent_close();
+                            }
+                        }
+                    });
+                }
+                Err(error) => eprintln!("Could not create the AlphaLAB tray icon: {error}"),
+            }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .unwrap_or_else(|e| {
-            eprintln!("AlphaLAB desktop runtime error: {e}");
+        .build(tauri::generate_context!())
+        .expect("Could not start the AlphaLAB desktop runtime")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main_window(_app);
+            }
         });
 }
