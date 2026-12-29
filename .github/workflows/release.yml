@@ -9,12 +9,17 @@ on:
         description: Release tag (e.g. v1.2.0)
         required: true
         default: "v1.2.0"
+      macos_only:
+        description: Rebuild and upload only the macOS installer for an existing release
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   windows:
+    if: ${{ !inputs.macos_only }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,6 +47,8 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -62,7 +69,8 @@ jobs:
             cp crates/alphalabs-desktop/icons/icon.icns dist/AlphaLAB.app/Contents/Resources/icon.icns
           fi
           ln -s /Applications dist/Applications
-          hdiutil create -volname "AlphaLAB" -srcfolder dist -ov -format UDZO "AlphaLAB-macos-universal.dmg"
+          rm -rf target/aarch64-apple-darwin/release target/x86_64-apple-darwin/release
+          hdiutil create -volname "AlphaLAB" -srcfolder dist -fs HFS+ -size 512m -ov -format UDZO "AlphaLAB-macos-universal.dmg"
           mkdir -p upload
           mv "AlphaLAB-macos-universal.dmg" upload/
       - uses: actions/upload-artifact@v4
@@ -70,7 +78,26 @@ jobs:
           name: macos-dist
           path: upload/*
 
+  publish-macos:
+    needs: macos
+    if: ${{ inputs.macos_only }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-dist
+      - name: Upload DMG and update release checksums
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt
+          sed -i '/  AlphaLAB-macos-universal\.dmg$/d' SHA256SUMS.txt
+          sha256sum AlphaLAB-macos-universal.dmg >> SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" AlphaLAB-macos-universal.dmg SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --clobber
+
   linux:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -110,6 +137,7 @@ jobs:
           path: upload/*
 
   android:
+    if: ${{ !inputs.macos_only }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
