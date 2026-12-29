@@ -3,6 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { type CatalogMarketStatus, type CatalogScopeRow, catalog } from '@/api/catalog'
 import { type Scope, scopeLabel } from '@/api/types'
 import { fmt } from '@/lib/format'
+import { SyncButton } from '@/screens/sync/sync-matrix'
 import { ErrorNotice, LINK, Metric, Notice, Panel, Skeleton } from '@/ui/kit'
 import { ScopePicker } from '@/ui/scope-picker'
 import { sameScope } from './state'
@@ -42,11 +43,14 @@ export function MarketBar({
     <Panel bodyClassName="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ScopePicker scope={scope} onChange={update} />
-        {local && (
-          <span className="text-body-compact text-ink-subtle">
-            Synced {fmt.ago(local.synced_at)}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {local && (
+            <span className="text-body-compact text-ink-subtle">
+              Synced {fmt.ago(local.synced_at)}
+            </span>
+          )}
+          <SyncButton selection={{ market: scope }}>Sync this market</SyncButton>
+        </div>
       </div>
 
       {counts.isError ? (

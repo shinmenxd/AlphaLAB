@@ -4,20 +4,24 @@ import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 
 class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
-    private var serverProc: Process? = null
+    @Volatile private var serverProc: Process? = null
+    @Volatile private var closed = false
     private var fileCallback: ValueCallback<Array<Uri>>? = null
 
     private val filePicker =
@@ -41,9 +45,9 @@ class MainActivity : AppCompatActivity() {
         settings.domStorageEnabled = true
         settings.allowFileAccess = false
         settings.useWideViewPort = true
-        settings.loadWithOverviewMode = true
-        settings.setSupportZoom(false)
-        settings.builtInZoomControls = false
+        settings.setSupportZoom(true)
+        settings.builtInZoomControls = true
+        settings.displayZoomControls = false
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -51,11 +55,12 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 val url = request?.url ?: return false
-                val host = url.host ?: return false
-                if (host == "127.0.0.1" || host == "localhost") {
+                if (url.scheme == "http" && url.host == "127.0.0.1" && url.port == SERVER_PORT) {
                     return false
                 }
-                startActivity(Intent(Intent.ACTION_VIEW, url))
+                if (url.scheme in listOf("http", "https", "mailto")) {
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+                }
                 return true
             }
         }
@@ -83,52 +88,91 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startLocalServerAndLoad() {
+        webView.loadData(
+            """<meta name="viewport" content="width=device-width,initial-scale=1">
+               <body style="background:#09090d;color:#eee;font:16px sans-serif;padding:24px">
+               Starting AlphaLAB…</body>""".trimIndent(),
+            "text/html",
+            "UTF-8",
+        )
         val bin = File(applicationInfo.nativeLibraryDir, "libalphalabs_server.so")
         val dataDir = File(filesDir, "AlphaLAB").apply { mkdirs() }
 
         Thread {
-            if (bin.exists()) {
-                try {
-                    val pb = ProcessBuilder(bin.absolutePath, "--no-browser")
-                    pb.directory(dataDir)
-                    pb.environment()["ALPHALAB_DATA_DIR"] = dataDir.absolutePath
-                    pb.environment()["ALPHALAB_NO_BROWSER"] = "1"
-                    pb.environment()["ALPHALAB_BIND"] = "127.0.0.1:8080"
-                    pb.redirectErrorStream(true)
-                    serverProc = pb.start()
-                } catch (_: Exception) {
-                }
+            val process = try {
+                ProcessBuilder(bin.absolutePath, "--no-browser")
+                    .directory(dataDir)
+                    .redirectErrorStream(true)
+                    .also {
+                        it.environment()["ALPHALAB_DATA_DIR"] = dataDir.absolutePath
+                        it.environment()["ALPHALAB_NO_BROWSER"] = "1"
+                        it.environment()["ALPHALAB_BIND"] = "127.0.0.1:$SERVER_PORT"
+                    }.start()
+            } catch (_: IOException) {
+                showStartupFailure()
+                return@Thread
             }
 
-            var ready = false
-            for (i in 0 until 60) {
-                try {
-                    val conn = URL("http://127.0.0.1:8080/api/health").openConnection() as HttpURLConnection
-                    conn.connectTimeout = 250
-                    conn.readTimeout = 250
-                    if (conn.responseCode == 200) {
-                        ready = true
-                        conn.disconnect()
-                        break
+            serverProc = process
+            if (closed) {
+                process.destroy()
+                return@Thread
+            }
+            drainServerOutput(process)
+
+            val deadline = SystemClock.elapsedRealtime() + 45_000L
+            while (!closed && process.isAlive && SystemClock.elapsedRealtime() < deadline) {
+                if (serverIsReady()) {
+                    runOnUiThread {
+                        if (!closed) webView.loadUrl(SERVER_URL)
                     }
-                    conn.disconnect()
-                } catch (_: Exception) {
-                    Thread.sleep(150)
+                    return@Thread
                 }
+                Thread.sleep(250)
             }
+            process.destroy()
+            showStartupFailure()
+        }.start()
+    }
 
-            runOnUiThread {
-                if (ready) {
-                    webView.loadUrl("http://127.0.0.1:8080")
-                } else {
-                    webView.loadData(
-                        "<html><body style='background:#070708;color:#f5f5f5;font-family:sans-serif;padding:24px'><h2>AlphaLAB failed to start local server</h2></body></html>",
-                        "text/html",
-                        "utf-8"
-                    )
+    private fun drainServerOutput(process: Process) {
+        Thread {
+            try {
+                process.inputStream.use { stream ->
+                    val buffer = ByteArray(4096)
+                    // A full process output pipe can stop the server from serving requests.
+                    while (stream.read(buffer) != -1) { /* discard local logs */ }
                 }
+            } catch (_: IOException) {
+                // The process closes its output when the activity exits.
             }
         }.start()
+    }
+
+    private fun serverIsReady(): Boolean {
+        val conn = URL("$SERVER_URL/api/health").openConnection() as HttpURLConnection
+        return try {
+            conn.connectTimeout = 400
+            conn.readTimeout = 400
+            conn.responseCode == 200
+        } catch (_: IOException) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun showStartupFailure() {
+        runOnUiThread {
+            if (closed || isFinishing) return@runOnUiThread
+            AlertDialog.Builder(this)
+                .setTitle("AlphaLAB did not start")
+                .setMessage("The local server could not open. Retry to start it again.")
+                .setPositiveButton("Retry") { _, _ -> startLocalServerAndLoad() }
+                .setNegativeButton("Close") { _, _ -> finish() }
+                .setOnCancelListener { finish() }
+                .show()
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -141,8 +185,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        closed = true
+        fileCallback?.onReceiveValue(null)
+        fileCallback = null
         serverProc?.destroy()
         serverProc = null
+        webView.destroy()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val SERVER_PORT = 8080
+        const val SERVER_URL = "http://127.0.0.1:$SERVER_PORT"
     }
 }

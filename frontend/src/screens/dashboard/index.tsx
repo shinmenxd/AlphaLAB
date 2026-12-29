@@ -9,7 +9,7 @@ import {
   LayersIcon,
   SendIcon,
 } from 'lucide-react'
-import { type ReactNode, useMemo } from 'react'
+import { type ReactNode, useMemo, useState } from 'react'
 import { catalog } from '@/api/catalog'
 import { simulations, today } from '@/api/core'
 import type { components } from '@/api/generated'
@@ -21,7 +21,7 @@ import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
 import { PyramidsScreen } from '@/screens/pyramids'
 import { labTasks } from '@/screens/tasks/api'
-import { ActivityRibbon, sampleRibbonPoints } from '@/ui/activity-ribbon'
+import { ActivityRibbon, type ActivityRibbonPoint } from '@/ui/activity-ribbon'
 import AILoader from '@/ui/ai-loader'
 import {
   Badge,
@@ -30,6 +30,7 @@ import {
   Page,
   Panel,
   Progress,
+  Segmented,
   Skeleton,
   TEXT_TONE,
   type Tone,
@@ -70,23 +71,85 @@ const TILE_LINK = cn(LINK, 'whitespace-nowrap')
 
 function datedSeries(
   records: [string, number][] | undefined,
-  quarterEnd?: string,
-  days = 45,
-): { label: string; value: number }[] {
-  const byDate = new Map((records ?? []).map(([d, v]) => [d, v]))
-  const latest = records?.length ? records[records.length - 1]?.[0] : undefined
-  const end = quarterEnd
-    ? new Date(`${quarterEnd}T00:00:00Z`)
-    : latest
-      ? new Date(`${latest}T00:00:00Z`)
-      : new Date()
-  const out: { label: string; value: number }[] = []
-  for (let i = days - 1; i >= 0; i--) {
-    const dt = new Date(end.getTime() - i * 86400_000)
-    const key = dt.toISOString().slice(0, 10)
-    out.push({ label: key, value: byDate.get(key) ?? 0 })
+  endDate: string | undefined,
+): ActivityRibbonPoint[] {
+  const byDate = new Map<string, number>()
+  for (const [date, count] of records ?? []) {
+    const day = date.slice(0, 10)
+    if (Number.isFinite(Date.parse(day)) && Number.isFinite(count) && count >= 0) {
+      byDate.set(day, count)
+    }
   }
-  return sampleRibbonPoints(out, 45).map(({ item }) => item)
+  if (byDate.size === 0) return []
+
+  const today = new Date().toISOString().slice(0, 10)
+  const endDay = endDate && endDate < today ? endDate : today
+  const end = Date.parse(endDay)
+  if (!Number.isFinite(end)) return []
+
+  return Array.from({ length: 45 }, (_, index) => {
+    const label = new Date(end - (44 - index) * 86400_000).toISOString().slice(0, 10)
+    return { label, value: byDate.get(label) ?? 0 }
+  })
+}
+
+function ActivityChart({
+  title,
+  unit,
+  color,
+  data,
+  loading,
+}: {
+  title: string
+  unit: string
+  color: string
+  data: ActivityRibbonPoint[]
+  loading: boolean
+}) {
+  const preference = `alphalab.chart.${unit}`
+  const [variant, setVariant] = useState<'line' | 'bar'>(() =>
+    localStorage.getItem(preference) === 'bar' ? 'bar' : 'line',
+  )
+  return (
+    <Panel
+      title={title}
+      description="Daily counts · 45 days"
+      actions={
+        <Segmented
+          label={`${title} chart type`}
+          value={variant}
+          items={[
+            { value: 'line', label: 'Line' },
+            { value: 'bar', label: 'Bar' },
+          ]}
+          onChange={(next) => {
+            setVariant(next)
+            localStorage.setItem(preference, next)
+          }}
+        />
+      }
+      className="min-w-0 rounded-xl"
+    >
+      {loading ? (
+        <Skeleton className="h-48" label={`Loading ${title.toLowerCase()}`} />
+      ) : data.length > 0 ? (
+        <ActivityRibbon
+          flat
+          variant={variant}
+          rounded={false}
+          label={title}
+          unit={unit}
+          color={color}
+          height={126}
+          data={data}
+        />
+      ) : (
+        <p className="flex min-h-44 items-center justify-center text-sm text-ink-subtle">
+          Activity history is unavailable.
+        </p>
+      )}
+    </Panel>
+  )
 }
 
 export function DashboardScreen() {
@@ -107,11 +170,11 @@ export function DashboardScreen() {
   })
 
   const simActivityRibbon = useMemo(
-    () => datedSeries(genius.data?.simulationActivity, quarter.data?.end, 45),
+    () => datedSeries(genius.data?.simulationActivity, quarter.data?.end),
     [genius.data?.simulationActivity, quarter.data?.end],
   )
   const subActivityRibbon = useMemo(
-    () => datedSeries(genius.data?.submissionActivity, quarter.data?.end, 45),
+    () => datedSeries(genius.data?.submissionActivity, quarter.data?.end),
     [genius.data?.submissionActivity, quarter.data?.end],
   )
 
@@ -131,11 +194,27 @@ export function DashboardScreen() {
           <Skeleton className="mx-1 mt-2 h-18 w-2/3 rounded-xl" label="Loading today's figures" />
         )
       )}
-      <GettingStarted today={day.data} />
+      <section aria-label="BRAIN activity" className="grid gap-4 lg:grid-cols-2">
+        <ActivityChart
+          title="Simulation activity"
+          unit="sims"
+          color="var(--spec-primary)"
+          data={simActivityRibbon}
+          loading={genius.isPending}
+        />
+        <ActivityChart
+          title="Submission activity"
+          unit="alphas"
+          color="var(--spec-pnl-positive)"
+          data={subActivityRibbon}
+          loading={genius.isPending}
+        />
+      </section>
       <LevelSection
         level={genius.data?.geniusLevel ?? genius.data?.level}
         loading={genius.isPending}
       />
+      <GettingStarted today={day.data} />
       <WorkInFlight />
       {day.isError && <ErrorNotice error={day.error} title="Today's figures could not load" />}
 
@@ -391,23 +470,6 @@ export function DashboardScreen() {
                 />
               </div>
             </div>
-
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              <ActivityRibbon
-                label={`Simulation activity · ${quarter.data?.label ?? 'Current Quarter'}`}
-                unit="sims"
-                color="var(--spec-primary)"
-                height={120}
-                data={simActivityRibbon}
-              />
-              <ActivityRibbon
-                label={`Submission activity · ${quarter.data?.label ?? 'Current Quarter'}`}
-                unit="alphas"
-                color="var(--spec-pnl-positive)"
-                height={120}
-                data={subActivityRibbon}
-              />
-            </div>
           </>
         )}
       </Panel>
@@ -572,7 +634,7 @@ function Hero({ name, text }: { name?: string | null | undefined; text?: string 
     .trim()
 
   return (
-    <header className="flex flex-wrap items-end justify-between gap-4 px-1 pt-2 pb-1">
+    <header className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-hairline bg-surface-1 px-5 py-4">
       <div className="flex flex-col gap-1">
         <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
           {name ? `Welcome, ${name}` : 'Welcome'}

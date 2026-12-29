@@ -35,6 +35,8 @@ const SERVER_ONLY = new Set([
   'GET /api/catalog/tree',
   'GET /api/super-lab/plan',
   'GET /api/super-lab/tasks',
+  'GET /api/llm/custom-connect', // Legacy custom connection clients
+  'POST /api/llm/custom-connect',
 ])
 
 function walk(dir, exts, out = []) {

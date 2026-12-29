@@ -1,1 +1,0 @@
-import{n as e}from"./useMatch-x_18XYtd.js";function t(t){return e(t,`search`)}export{t};

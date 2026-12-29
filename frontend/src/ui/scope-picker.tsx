@@ -27,6 +27,12 @@ export function ScopePicker({
   const options = useScopeOptions(scope)
 
   useEffect(() => {
+    const first = options.regions[0]
+    if (first && !options.regions.some((region) => region.value === scope.region))
+      onChange({ region: first.value })
+  }, [options.regions, scope.region, onChange])
+
+  useEffect(() => {
     const first = options.delays[0]
     if (first && !options.delays.some((d) => d.value === String(scope.delay)))
       onChange({ delay: Number(first.value) })

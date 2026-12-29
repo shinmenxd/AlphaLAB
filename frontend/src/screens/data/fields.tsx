@@ -55,6 +55,8 @@ const LIMIT = 100
 const MAX_PICKED = 100
 const TYPES = ['MATRIX', 'VECTOR', 'GROUP']
 
+import { SyncButton } from '@/screens/sync/sync-matrix'
+
 const MODES = [
   {
     value: 'smart' as const,
@@ -215,11 +217,43 @@ const ADVANCED: (keyof FieldFilterState)[] = [
   'date_created_to',
 ]
 
-function useFittingColumns(): Column<DataFieldRow>[] {
+const PHONE_COLUMNS: Column<DataFieldRow>[] = [
+  {
+    key: 'field_id',
+    header: 'Field',
+    width: 'minmax(112px,1fr)',
+    sortable: true,
+    cell: (row) => (
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <Text value={row.field_id} mono className="text-ink" />
+        <Text value={row.description ?? row.dataset_id} className="text-caption text-ink-muted" />
+      </div>
+    ),
+  },
+  {
+    key: 'coverage',
+    header: 'Coverage',
+    width: '62px',
+    align: 'right',
+    sortable: true,
+    cell: (row) => fmt.pct(row.coverage),
+  },
+  {
+    key: 'alpha_count',
+    header: 'Alphas',
+    width: '55px',
+    align: 'right',
+    sortable: true,
+    cell: (row) => fmt.int(row.alpha_count),
+  },
+]
+
+function useFittingColumns(phone: boolean): Column<DataFieldRow>[] {
   const roomForCategory = useMediaQuery('(min-width: 1340px)')
   const roomForType = useMediaQuery('(min-width: 1212px)')
   const roomForDataset = useMediaQuery('(min-width: 1084px)')
   return useMemo(() => {
+    if (phone) return PHONE_COLUMNS
     const dropped = new Set(
       [
         !roomForCategory && 'category_id',
@@ -228,7 +262,7 @@ function useFittingColumns(): Column<DataFieldRow>[] {
       ].filter(Boolean),
     )
     return COLUMNS.filter((c) => !dropped.has(c.key))
-  }, [roomForCategory, roomForType, roomForDataset])
+  }, [phone, roomForCategory, roomForType, roomForDataset])
 }
 
 function useFullscreen() {
@@ -256,7 +290,8 @@ function useFullscreen() {
 export function FieldsTab({ scope }: { scope: Scope }) {
   const { filter, sort, offset, setSort, page } = useFieldFilter()
   const [datasetIds] = useDatasetChoice()
-  const columns = useFittingColumns()
+  const phone = useMediaQuery('(max-width: 767px)')
+  const columns = useFittingColumns(phone)
   const full = useFullscreen()
   const active: FieldFilterState = { ...filter, dataset_ids: datasetIds }
   const [openId, setOpenId] = useState<string | null>(null)
@@ -368,6 +403,7 @@ export function FieldsTab({ scope }: { scope: Scope }) {
               label="Data fields"
               rows={query.data?.results ?? []}
               columns={columns}
+              rowHeight={phone ? 50 : 28}
               rowKey={(r) => r.field_id}
               sort={sort}
               onSort={setSort}
@@ -947,6 +983,13 @@ function FieldSheet({
           <Skeleton className="h-56" />
         ) : (
           <div className="flex flex-col gap-3">
+            {dataset && (
+              <div className="self-start">
+                <SyncButton selection={{ market: scope, datasetId: dataset }}>
+                  Refresh dataset fields
+                </SyncButton>
+              </div>
+            )}
             {picking && dataset && (
               <Button
                 size="sm"
@@ -961,12 +1004,13 @@ function FieldSheet({
             )}
             <KV
               items={[
-                ['Dataset', d.dataset_id ?? DASH],
+                ['Dataset', d.dataset_name ?? d.dataset_id ?? DASH],
                 ['Category', d.category_name ?? DASH],
                 ['Subcategory', d.subcategory_name ?? DASH],
                 ['Type', d.field_type ?? DASH],
                 ['Instrument Coverage', fmt.pct(d.coverage)],
                 ['Date Coverage', fmt.pct(d.date_coverage)],
+                ['Regions Covered', fmt.int(d.region_coverage)],
                 ['Alpha Count', fmt.int(d.alpha_count)],
                 ['User Count', fmt.int(d.user_count)],
                 ['Pyramid Theme Multiplier', multiplier(d.pyramid_multiplier)],

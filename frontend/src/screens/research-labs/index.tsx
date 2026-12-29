@@ -70,7 +70,7 @@ export function HubCardBody({
 export function ResearchLabsScreen() {
   return (
     <Page>
-      <PageHeader title="Research Labs" />
+      <PageHeader title="Laboratory" />
       <div className="grid gap-3 sm:grid-cols-2">
         {LAB_TABS.map((lab, index) => (
           <Link key={lab.tab} to={lab.to} className={HUB_CARD}>

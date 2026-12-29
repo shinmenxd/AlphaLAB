@@ -3,6 +3,8 @@ import { ApiError, http, qs } from '@/api/http'
 import type { ScopeBody } from '@/api/types'
 import { fmt } from '@/lib/format'
 
+import type { ChatDraft } from './draft-review'
+
 type Schemas = components['schemas']
 
 export type LLMModel = Schemas['ModelInfo']
@@ -65,6 +67,7 @@ export interface ChatPick {
 
 export type ChatMessage = Omit<Schemas['ChatMessageOut'], 'meta'> & {
   meta: {
+    draft?: ChatDraft | null
     picks?: ChatPick[]
     datasets?: string[]
     dropped?: string[]
@@ -86,7 +89,10 @@ export interface ChatSayRequest {
   dataset_ids?: string[]
 }
 
-export type ChatReply = Omit<Schemas['ChatReply'], 'picks'> & { picks: ChatPick[] }
+export type ChatReply = Omit<Schemas['ChatReply'], 'picks'> & {
+  picks: ChatPick[]
+  draft?: ChatDraft | null
+}
 
 export const llm = {
   providers: () => http.get<LLMProvidersResponse>('/api/llm/providers'),

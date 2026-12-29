@@ -11,6 +11,7 @@ const SIMULATIONS_SQL: &str = include_str!("migrations/002_simulations.sql");
 const BATCH3_SQL: &str = include_str!("migrations/003_batch3.sql");
 const ENGINE_BATCHES_SQL: &str = include_str!("migrations/004_engine_batches.sql");
 const LLM_SQL: &str = include_str!("migrations/005_llm.sql");
+const CHAT_DRAFTS_SQL: &str = include_str!("migrations/007_chat_drafts.sql");
 const CATALOG_SQL: &str = include_str!("migrations/006_catalog.sql");
 
 #[derive(Clone)]
@@ -70,7 +71,11 @@ impl Database {
                 .context("run 004_engine_batches.sql migration")?;
         }
 
-        for (name, sql) in [("005_llm.sql", LLM_SQL), ("006_catalog.sql", CATALOG_SQL)] {
+        for (name, sql) in [
+            ("005_llm.sql", LLM_SQL),
+            ("006_catalog.sql", CATALOG_SQL),
+            ("007_chat_drafts.sql", CHAT_DRAFTS_SQL),
+        ] {
             sqlx::raw_sql(sql)
                 .execute(&pool)
                 .await

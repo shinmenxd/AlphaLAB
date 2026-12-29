@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useNavigate } from '@tanstack/react-router'
 import { RefreshCwIcon, XIcon } from 'lucide-react'
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { catalog } from '@/api/catalog'
 import { http } from '@/api/http'
@@ -30,7 +31,7 @@ const HALF: Record<TileState, string> = {
 const LEGEND: [TileState, string][] = [
   ['waiting', 'Not Synced'],
   ['fetching', 'Fetching Fields'],
-  ['fields', 'Fields Ready'],
+  ['fields', 'Partial / cached'],
   ['details', 'Filling Details'],
   ['done', 'Synced'],
   ['failed', 'Failed'],
@@ -57,10 +58,34 @@ function ownRun(run: SyncRun | null | undefined, regionAgnostic: boolean) {
   const markets = run?.markets ?? []
   const mine =
     markets.length === 0
-      ? !regionAgnostic
+      ? (run?.region === REGION_AGNOSTIC_REGION) === regionAgnostic
       : markets.every((m) => (m.region === REGION_AGNOSTIC_REGION) === regionAgnostic)
   const full = run?.all && mine ? run : null
   return { full, running: full?.status === 'RUNNING' ? full : null }
+}
+
+type SyncProgress = SyncRun & {
+  totalMarkets: number
+  doneMarkets: number
+  currentMarket: string | null
+  percent: number
+  elapsedSeconds: number
+  etaSeconds: number | null
+}
+
+function useSyncProgress() {
+  const live = useLive((s) => s.sync) as SyncProgress | null
+  const snapshot = useQuery({
+    queryKey: ['catalog', 'sync-progress'],
+    queryFn: () => http.get<SyncProgress | { status: 'IDLE' }>('/api/catalog/sync-progress'),
+    refetchInterval: (query) => (query.state.data?.status === 'RUNNING' ? 1500 : 8000),
+  })
+  const current = snapshot.data?.status === 'IDLE' ? undefined : snapshot.data
+  const run = live ?? current ?? null
+  return {
+    run,
+    liveProgress: run?.status === 'RUNNING' && run.region !== REGION_AGNOSTIC_REGION ? run : null,
+  }
 }
 
 export function SyncHero({
@@ -80,30 +105,18 @@ export function SyncHero({
     queryKey: ['catalog', 'scopes'],
     queryFn: catalog.scopes,
   })
+  const catalogStatus = useQuery({
+    queryKey: ['catalog', 'status'],
+    queryFn: catalog.status,
+  })
   const size = useQuery({
     queryKey: ['catalog', 'size'],
     queryFn: catalog.size,
   })
-  const progress = useQuery({
-    queryKey: ['catalog', 'sync-progress'],
-    queryFn: () =>
-      http.get<{
-        status: string
-        totalMarkets: number
-        doneMarkets: number
-        currentMarket: string | null
-        elapsedSeconds: number
-        etaSeconds: number | null
-        percent: number
-      }>('/api/catalog/sync-progress'),
-    refetchInterval: (q) => (q.state.data?.status === 'RUNNING' ? 1500 : 8000),
-  })
-  const liveProgress = progress.data?.status === 'RUNNING' ? progress.data : null
-
-  const run = useLive((s) => s.sync)
+  const { run, liveProgress } = useSyncProgress()
   const { full, running } = ownRun(run, false)
   const settled = run && run.status !== 'RUNNING' ? `${run.id}:${run.status}` : null
-  const seen = useRef(settled)
+  const seen = useRef<string | null>(null)
   useEffect(() => {
     if (settled && seen.current !== settled) {
       seen.current = settled
@@ -143,11 +156,15 @@ export function SyncHero({
 
   const states = useMemo(() => {
     const map = new Map<string, { state: TileState; fields: number | null }>()
-    for (const r of scopes.data ?? [])
-      map.set(keyOf(r.region, r.delay, r.universe), {
-        state: 'done',
-        fields: r.fields,
-      })
+    const verified = new Set(
+      (catalogStatus.data?.markets ?? [])
+        .filter((market) => market.complete)
+        .map((market) => keyOf(market.region, market.delay, market.universe)),
+    )
+    for (const r of scopes.data ?? []) {
+      const key = keyOf(r.region, r.delay, r.universe)
+      map.set(key, { state: verified.has(key) ? 'done' : 'fields', fields: r.fields })
+    }
     for (const m of full?.markets ?? []) {
       const key = keyOf(m.region, m.delay, m.universe)
       if (running || m.state === 'failed' || m.state === 'fields')
@@ -157,14 +174,16 @@ export function SyncHero({
         })
     }
     return map
-  }, [scopes.data, full, running])
+  }, [scopes.data, catalogStatus.data, full, running])
 
   const held = (scopes.data ?? []).filter(
     (r) =>
       r.region !== REGION_AGNOSTIC_REGION &&
       layout.exists.has(keyOf(r.region, r.delay, r.universe)),
   )
-  const syncedMarkets = held.length
+  const syncedMarkets = held.filter(
+    (market) => states.get(keyOf(market.region, market.delay, market.universe))?.state === 'done',
+  ).length
   const syncedFields = held.reduce((sum, r) => sum + r.fields, 0)
   const finished = seconds(full?.startedAt, full?.finishedAt)
   const regionsSynced = new Set(held.map((r) => r.region)).size
@@ -243,7 +262,9 @@ export function SyncHero({
             Cancel Sync
           </Button>
         ) : (
-          <SyncButton variant="primary">Sync</SyncButton>
+          <SyncButton variant="primary" disabled={run?.status === 'RUNNING'}>
+            Sync
+          </SyncButton>
         )
       }
       bodyClassName="flex flex-col gap-4"
@@ -291,7 +312,7 @@ export function SyncHero({
               ? 'The sync failed'
               : full.status === 'CANCELLED'
                 ? 'The sync was cancelled'
-                : 'Some markets did not sync, even after 3 tries'
+                : 'Some markets still need syncing'
           }
         >
           {full.error}
@@ -310,10 +331,12 @@ export function SyncHero({
           <div
             role="group"
             aria-label="Sync matrix: Region by Universe, each split into Delay 0 and Delay 1"
-            className="grid min-w-max gap-2"
-            style={{
-              gridTemplateColumns: `repeat(${layout.regions.length}, minmax(112px, 1fr))`,
-            }}
+            className="grid grid-cols-2 gap-3 min-[520px]:grid-cols-3 md:min-w-max md:grid-cols-(--sync-region-columns) md:gap-2"
+            style={
+              {
+                '--sync-region-columns': `repeat(${layout.regions.length}, minmax(112px, 1fr))`,
+              } as CSSProperties
+            }
           >
             {layout.regions.map((region) => (
               <div key={region} className="flex flex-col gap-1.5">
@@ -349,8 +372,13 @@ export function SyncHero({
                             <span
                               key={delay}
                               title={`${region} · ${universe} has no Delay ${delay}`}
-                              className={cn('h-5 rounded-xs', NO_DELAY)}
-                            />
+                              className={cn(
+                                'flex min-h-11 items-center justify-center rounded-xs text-caption text-ink-subtle md:min-h-5',
+                                NO_DELAY,
+                              )}
+                            >
+                              <span className="md:hidden">D{delay}</span>
+                            </span>
                           )
                         }
                         const tile = states.get(key) ?? {
@@ -370,11 +398,14 @@ export function SyncHero({
                             aria-label={label}
                             onClick={() => onPick({ region, delay, universe })}
                             className={cn(
-                              'h-5 rounded-xs transition-colors hover:brightness-125',
+                              'flex min-h-11 items-center justify-center rounded-xs text-caption font-medium transition-colors hover:brightness-125 md:min-h-5',
+                              tile.state === 'done' ? 'text-canvas' : 'text-ink',
                               HALF[tile.state],
                               selected && 'ring-2 ring-link ring-offset-1 ring-offset-surface-2',
                             )}
-                          />
+                          >
+                            <span className="md:hidden">D{delay}</span>
+                          </button>
                         )
                       })}
                     </div>
@@ -446,10 +477,9 @@ export function RegionAgnosticHero({
     staleTime: 60 * 60 * 1000,
   })
   const scopes = useQuery({ queryKey: ['catalog', 'scopes'], queryFn: catalog.scopes })
-  const { full, running } = ownRun(
-    useLive((s) => s.sync),
-    true,
-  )
+  const { run } = useSyncProgress()
+  const { full, running } = ownRun(run, true)
+  const busy = run?.status === 'RUNNING'
 
   const [cancelId, setCancelId] = useState<number | null>(null)
   const cancel = useMutation({
@@ -460,10 +490,13 @@ export function RegionAgnosticHero({
   })
 
   const universes = useMemo(
-    () =>
-      (markets.data ?? [])
-        .filter((m) => m.region === REGION_AGNOSTIC_REGION)
-        .map((m) => m.universe),
+    () => [
+      ...new Set(
+        (markets.data ?? [])
+          .filter((m) => m.region === REGION_AGNOSTIC_REGION)
+          .map((m) => m.universe),
+      ),
+    ],
     [markets.data],
   )
   const held = useMemo(
@@ -491,7 +524,7 @@ export function RegionAgnosticHero({
 
   return (
     <Panel
-      title="Sync Region Agnostic Data"
+      title="All Regions Catalog"
       description={
         <span className="mt-1.5 flex flex-wrap items-center gap-2">
           <span className={STAT}>
@@ -522,7 +555,9 @@ export function RegionAgnosticHero({
             Cancel Sync
           </Button>
         ) : (
-          <SyncButton regionAgnostic>Sync Region Agnostic Data</SyncButton>
+          <SyncButton regionAgnostic disabled={busy}>
+            Sync All Regions
+          </SyncButton>
         )
       }
       bodyClassName="flex flex-col gap-4"
@@ -590,15 +625,39 @@ export function RegionAgnosticHero({
   )
 }
 
-function useDownload(regionAgnostic: boolean) {
+interface SyncSelection {
+  market: Scope
+  datasetId?: string | undefined
+}
+
+function useDownload(regionAgnostic: boolean, selection?: SyncSelection) {
+  const navigate = useNavigate()
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: () => (regionAgnostic ? catalog.syncRegionAgnostic() : catalog.syncAll()),
+    mutationFn: () =>
+      selection
+        ? catalog.syncAll({
+            region: selection.market.region,
+            delay: selection.market.delay,
+            universe: selection.market.universe,
+            ...(selection.datasetId ? { datasetId: selection.datasetId } : {}),
+          })
+        : regionAgnostic
+          ? catalog.syncRegionAgnostic()
+          : catalog.syncAll(),
+    onError: (error) => toast.error('Unable to start sync', { description: error.message }),
     onSuccess: () => {
       toast.success(
-        regionAgnostic ? 'Syncing the all-regions market' : 'Syncing every BRAIN Dataset',
+        selection?.datasetId
+          ? 'Refreshing dataset fields'
+          : selection
+            ? 'Syncing the selected market'
+            : regionAgnostic
+              ? 'Syncing the all-regions market'
+              : 'Syncing BRAIN datasets',
       )
       void queryClient.invalidateQueries({ queryKey: ['catalog'] })
+      if (selection) void navigate({ to: '/sync' })
     },
   })
 }
@@ -608,33 +667,55 @@ export function SyncButton({
   variant = 'secondary',
   size = 'sm',
   regionAgnostic = false,
+  disabled = false,
+  selection,
 }: {
   children: ReactNode
   variant?: 'primary' | 'secondary'
   size?: 'sm' | 'md'
   regionAgnostic?: boolean
+  disabled?: boolean
+  selection?: SyncSelection
 }) {
   const [open, setOpen] = useState(false)
-  const sync = useDownload(regionAgnostic)
+  const sync = useDownload(regionAgnostic, selection)
   return (
     <>
-      <Button variant={variant} size={size} loading={sync.isPending} onClick={() => setOpen(true)}>
+      <Button
+        variant={variant}
+        size={size}
+        disabled={disabled}
+        loading={sync.isPending}
+        onClick={() => setOpen(true)}
+      >
         {!sync.isPending && <RefreshCwIcon />}
         {children}
       </Button>
       <Confirm
         open={open}
         onOpenChange={setOpen}
-        title={regionAgnostic ? 'Sync Region Agnostic Data' : 'Sync BRAIN Datasets'}
+        title={
+          selection?.datasetId
+            ? 'Refresh dataset fields?'
+            : selection
+              ? 'Sync this market?'
+              : regionAgnostic
+                ? 'Sync Region Agnostic Data'
+                : 'Sync BRAIN Datasets'
+        }
         confirmLabel="Sync"
         onConfirm={() => {
           setOpen(false)
           sync.mutate()
         }}
       >
-        {regionAgnostic
-          ? 'The Data Fields an alpha can use when it runs in every region at once: 139 Datasets, about 28,000 fields per universe. BRAIN serves this market fifty fields at a time, so it takes around ten minutes per universe — the rest of the app keeps working meanwhile.'
-          : 'Downloads the Data Fields of every market BRAIN offers, then fills in Dataset Details. Fields are browsable in the Data Explorer as soon as they arrive; progress shows here in Sync.'}
+        {selection?.datasetId
+          ? 'Download the latest fields for this dataset and market.'
+          : selection
+            ? 'Download the latest datasets and fields for this market.'
+            : regionAgnostic
+              ? 'Download the datasets and fields available to your account for All Regions. You can browse completed markets while the sync runs.'
+              : 'Download datasets and fields for the markets BRAIN offers your account. Each completed market becomes available in Data Explorer.'}
       </Confirm>
     </>
   )

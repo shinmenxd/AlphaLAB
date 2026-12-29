@@ -66,7 +66,7 @@ export const NAV = [
   {
     to: '/labs',
     group: 'Laboratory',
-    label: 'Research Labs',
+    label: 'Laboratory',
     icon: FlaskConicalIcon,
     tabs: LAB_TABS,
   },

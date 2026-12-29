@@ -1,0 +1,1 @@
+import{n as e}from"./useMatch-CO6m0kJr.js";function t(t){return e(t,`search`)}export{t};

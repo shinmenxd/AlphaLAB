@@ -7,10 +7,12 @@ import { errorMessage } from '@/api/http'
 import type { Today } from '@/api/types'
 import { useRefetchOn } from '@/lib/ws'
 import { Button, Empty, Skeleton, Spinner } from '@/ui/kit'
+import { useMediaQuery } from '@/ui/panels'
 import { BrowserPickerDialog } from './browser-picker'
 import { CommandMenu } from './command-menu'
 import { DesktopNotifications, inDesktop, onMac, WindowControls } from './desktop'
 import { Header } from './header'
+import { MobileHeader, MobileNavigation } from './mobile-navigation'
 import { PauseAlerts } from './pause'
 import { SettingsDialog } from './settings'
 import { Sidebar, useSidebarHidden } from './sidebar'
@@ -61,7 +63,7 @@ export function Shell() {
             <Empty icon={<ServerCrashIcon />} title="The backend is not answering">
               <p>{errorMessage(query.error)}</p>
               <code className="mt-3 block rounded-md bg-canvas px-2 py-1.5 text-caption break-all text-ink-muted">
-                cd backend && uv run uvicorn alpha_labs.main:app --reload --port 8000
+                cargo run -p alphalabs-desktop
               </code>
             </Empty>
           ) : (
@@ -106,6 +108,7 @@ export function Shell() {
 }
 
 function Workspace({ you }: { you: Today['you'] }) {
+  const phone = useMediaQuery('(max-width: 767px)')
   const hidden = useSidebarHidden((s) => s.hidden)
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -118,10 +121,10 @@ function Workspace({ you }: { you: Today['you'] }) {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
   return (
-    <div className="flex h-dvh overflow-hidden bg-canvas">
-      <Sidebar you={you} collapsed={hidden} />
+    <div className="workspace-shell flex h-dvh overflow-hidden bg-canvas">
+      {!phone && <Sidebar you={you} collapsed={hidden} />}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        <Header you={you} />
+        {phone ? <MobileHeader you={you} /> : <Header you={you} />}
         {inDesktop && <DesktopNotifications />}
         <PauseAlerts />
         <VerificationBanner />
@@ -130,6 +133,7 @@ function Workspace({ you }: { you: Today['you'] }) {
             <Outlet />
           </Suspense>
         </main>
+        {phone && <MobileNavigation />}
       </div>
       <CommandMenu />
       <SettingsDialog />

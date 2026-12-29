@@ -475,9 +475,17 @@ impl BrainClient {
         resp.json::<T>().await.map_err(AppError::Http)
     }
 
-    pub async fn options_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, AppError> {
-        let resp = self.request_with_retry(Method::OPTIONS, path, None).await?;
-        resp.json::<T>().await.map_err(AppError::Http)
+    pub async fn versioned_json(
+        &self,
+        method: Method,
+        path: &str,
+        accept: &'static str,
+        timeout: Duration,
+    ) -> Result<Value, AppError> {
+        let response = self
+            .request_json_response(method, path, None, Some((accept, timeout)))
+            .await?;
+        response.json().await.map_err(AppError::Http)
     }
 
     /// One JSON request with the shared retry/cooldown policy
@@ -623,6 +631,16 @@ impl BrainClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Response, AppError> {
+        self.request_json_response(method, path, body, None).await
+    }
+
+    async fn request_json_response(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        version: Option<(&'static str, Duration)>,
+    ) -> Result<Response, AppError> {
         if let Some(rem) = self.cooldown_remaining_secs().await {
             return Err(AppError::RateLimited {
                 retry_after_secs: rem,
@@ -638,6 +656,9 @@ impl BrainClient {
                 .await
                 .map_err(|_| AppError::Upstream("BRAIN client semaphore closed".into()))?;
             let mut req = self.http.request(method.clone(), &url);
+            if let Some((accept, timeout)) = version {
+                req = req.header(ACCEPT, accept).timeout(timeout);
+            }
             if let Some(json_body) = body {
                 req = req.json(json_body);
             }

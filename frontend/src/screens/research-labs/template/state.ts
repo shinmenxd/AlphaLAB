@@ -35,7 +35,21 @@ export interface TemplateDraft {
   view: 'code' | 'blocks'
 }
 
+type ChatImport = Pick<
+  TemplateDraft,
+  | 'region'
+  | 'delay'
+  | 'universes'
+  | 'text'
+  | 'variables'
+  | 'neutralizations'
+  | 'decay'
+  | 'truncation'
+  | 'simulations'
+>
+
 interface Actions {
+  importChatDraft: (draft: ChatImport) => void
   open: (
     templateId: number | null,
     name: string,
@@ -86,6 +100,7 @@ export const useTemplateLab = create<TemplateDraft & Actions>()(
   persist(
     (set) => ({
       ...DRAFT,
+      importChatDraft: (draft) => set({ ...DRAFT, ...draft, dirty: true }),
       open: (templateId, name, text, variables) =>
         set({ templateId, name, text, variables, dirty: false, opened: { text, variables } }),
       write: (text) => set({ text, dirty: true }),
@@ -124,8 +139,14 @@ export const useTemplateLab = create<TemplateDraft & Actions>()(
           simulations: old.simulations ?? null,
         }
       },
-      partialize: ({ open: _open, write: _write, define: _define, saved: _saved, ...draft }) =>
-        draft,
+      partialize: ({
+        importChatDraft: _importDraft,
+        open: _open,
+        write: _write,
+        define: _define,
+        saved: _saved,
+        ...draft
+      }) => draft,
     },
   ),
 )

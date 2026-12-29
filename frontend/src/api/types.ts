@@ -77,7 +77,8 @@ export interface AlphaCheck {
 
 export type SyncMarket = Schemas['SyncMarket']
 
-export type SyncRun = Schemas['SyncRunRow'] & {
+export type SyncRun = Omit<Schemas['SyncRunRow'], 'status'> & {
+  status: Schemas['SyncStatus'] | 'PARTIAL'
   stage?: 'fields' | 'details'
   scopesDone?: number
   scopesTotal?: number

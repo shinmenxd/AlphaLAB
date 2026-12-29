@@ -14,7 +14,10 @@ export type CatalogFacets = Omit<Schemas['CatalogFacets'], 'availability'> & {
 }
 export type DataFieldRow = Schemas['DataFieldRow']
 export type FieldPage = Schemas['FieldPage']
-export type DataFieldDetail = Schemas['DataFieldDetail']
+export type DataFieldDetail = Schemas['DataFieldDetail'] & {
+  region_coverage?: number | null
+  dataset_name?: string | null
+}
 export type FieldAvailabilityRow = Schemas['FieldAvailabilityRow']
 export type DatasetRow = Schemas['DatasetRow']
 export interface PyramidSubmittedAlpha {
@@ -113,7 +116,8 @@ export const ALL_TIME = 'all'
 export const catalog = {
   scopes: () => http.get<CatalogScopeRow[]>(`${B}/scopes`),
   size: () => http.get<CatalogSize>(`${B}/size`),
-  syncAll: () => http.post<Schemas['SyncAllRun']>(`${B}/sync-all`),
+  syncAll: (selection?: Pick<Scope, 'region' | 'delay' | 'universe'> & { datasetId?: string }) =>
+    http.post<Schemas['SyncAllRun']>('/api/catalog/sync-all', selection),
   syncRegionAgnostic: () => http.post<Schemas['SyncAllRun']>(`${B}/sync-region-agnostic`),
   markets: () => http.get<Market[]>(`${B}/markets`),
   status: () => http.get<CatalogStatus>(`${B}/status`),

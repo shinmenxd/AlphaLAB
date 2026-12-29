@@ -16,6 +16,7 @@ export interface ActivityRibbonPoint {
 
 export interface ActivityRibbonProps {
   label: string
+  variant?: 'line' | 'bar'
   unit?: string | undefined
   data: ActivityRibbonPoint[]
   index?: number | undefined
@@ -248,6 +249,7 @@ export function ActivityRibbon({
   data,
   label,
   unit = '',
+  variant = 'line',
   index,
   defaultIndex,
   onIndexChange,
@@ -497,35 +499,64 @@ export function ActivityRibbon({
             preserveAspectRatio="none"
             fill="none"
           >
-            <defs>
-              <linearGradient id={id} x1="0" x2="0" y1="0" y2="100" gradientUnits="userSpaceOnUse">
-                <stop stopColor="var(--ac-ink)" stopOpacity=".4" />
-                <stop offset="1" stopColor="var(--ac-ink)" stopOpacity=".015" />
-              </linearGradient>
-            </defs>
-            <path
-              d={graphic.d}
-              vectorEffect="non-scaling-stroke"
-              stroke="currentColor"
-              opacity=".23"
-              strokeWidth={strokeWidth}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            <g style={{ clipPath: 'inset(-10% calc(100% - var(--ac-x)) -10% -1%)' }}>
-              <path d={`${graphic.d}L1000 100H0Z`} fill={`url(#${id})`} />
-              <path
-                d={graphic.d}
-                vectorEffect="non-scaling-stroke"
-                stroke="var(--ac-ink)"
-                strokeWidth={strokeWidth}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </g>
+            {variant === 'bar' ? (
+              data.map(({ label, value }, index) => {
+                const fraction = n === 1 ? 0.5 : index / (n - 1)
+                const width = 600 / n
+                const top = graphic.sampleY(fraction)
+                return (
+                  <rect
+                    key={label}
+                    x={Math.max(0, Math.min(1000 - width, fraction * 1000 - width / 2))}
+                    y={top}
+                    width={width}
+                    height={100 - top}
+                    rx={2}
+                    fill="var(--ac-ink)"
+                    opacity={index === selected ? 1 : value > 0 ? 0.65 : 0}
+                  />
+                )
+              })
+            ) : (
+              <>
+                <defs>
+                  <linearGradient
+                    id={id}
+                    x1="0"
+                    x2="0"
+                    y1="0"
+                    y2="100"
+                    gradientUnits="userSpaceOnUse"
+                  >
+                    <stop stopColor="var(--ac-ink)" stopOpacity=".4" />
+                    <stop offset="1" stopColor="var(--ac-ink)" stopOpacity=".015" />
+                  </linearGradient>
+                </defs>
+                <path
+                  d={graphic.d}
+                  vectorEffect="non-scaling-stroke"
+                  stroke="currentColor"
+                  opacity=".23"
+                  strokeWidth={strokeWidth}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <g style={{ clipPath: 'inset(-10% calc(100% - var(--ac-x)) -10% -1%)' }}>
+                  <path d={`${graphic.d}L1000 100H0Z`} fill={`url(#${id})`} />
+                  <path
+                    d={graphic.d}
+                    vectorEffect="non-scaling-stroke"
+                    stroke="var(--ac-ink)"
+                    strokeWidth={strokeWidth}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </g>
+              </>
+            )}
           </svg>
           <div className="activity-ribbon__hairline" aria-hidden="true" />
-          <div className="activity-ribbon__point" aria-hidden="true" />
+          {variant === 'line' && <div className="activity-ribbon__point" aria-hidden="true" />}
           {showRange &&
             labels.map((i) => {
               const at = n === 1 ? 0.5 : i / (n - 1)

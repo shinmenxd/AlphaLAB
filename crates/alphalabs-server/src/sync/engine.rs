@@ -3,7 +3,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{cache::TtlCache, db::Database};
 
@@ -136,9 +136,91 @@ impl SyncEngine {
         self.cache.clear().await;
     }
 
+    pub async fn import_catalog_dataset(
+        &self,
+        dataset: &Value,
+        fields: &[Value],
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.pool().begin().await?;
+        let now = unix_now();
+        Self::write_datasets(&mut tx, std::slice::from_ref(dataset), now).await?;
+        Self::write_fields(&mut tx, fields, now).await?;
+        let field_ids: Vec<_> = fields
+            .iter()
+            .filter_map(|row| row["field_id"].as_str())
+            .collect();
+        sqlx::query(
+            "DELETE FROM fields WHERE region=? AND delay=? AND universe=? AND dataset_id=?
+             AND field_id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind(dataset["region"].as_str())
+        .bind(dataset["delay"].as_i64())
+        .bind(dataset["universe"].as_str())
+        .bind(dataset["id"].as_str())
+        .bind(json!(field_ids).to_string())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    }
+
+    pub async fn replace_catalog_market(
+        &self,
+        market: &Value,
+        datasets: &[Value],
+        fields: &[Value],
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.pool().begin().await?;
+        let now = unix_now();
+        Self::write_datasets(&mut tx, datasets, now).await?;
+        Self::write_fields(&mut tx, fields, now).await?;
+
+        let region = market["region"].as_str();
+        let delay = market["delay"].as_i64();
+        let universe = market["universe"].as_str();
+        let dataset_ids: Vec<_> = datasets
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        let field_ids: Vec<_> = fields
+            .iter()
+            .filter_map(|row| row["field_id"].as_str())
+            .collect();
+        for (query, ids) in [
+            (
+                "DELETE FROM datasets WHERE region=? AND delay=? AND universe=?                  AND dataset_id NOT IN (SELECT value FROM json_each(?))",
+                dataset_ids,
+            ),
+            (
+                "DELETE FROM fields WHERE region=? AND delay=? AND universe=?                  AND field_id NOT IN (SELECT value FROM json_each(?))",
+                field_ids,
+            ),
+        ] {
+            sqlx::query(query)
+                .bind(region)
+                .bind(delay)
+                .bind(universe)
+                .bind(json!(ids).to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        Self::write_markets(&mut tx, std::slice::from_ref(market), now).await?;
+        tx.commit().await
+    }
+
+    #[cfg(test)]
     pub async fn persist_datasets(&self, datasets: &[Value]) -> Result<(), sqlx::Error> {
         let now = unix_now();
         let mut tx = self.db.pool().begin().await?;
+        Self::write_datasets(&mut tx, datasets, now).await?;
+        tx.commit().await
+    }
+
+    async fn write_datasets(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        datasets: &[Value],
+        now: i64,
+    ) -> Result<(), sqlx::Error> {
         for d in datasets {
             let id = d["id"]
                 .as_str()
@@ -182,19 +264,28 @@ impl SyncEngine {
             .bind(d["alphaCount"].as_i64().or_else(|| d["alpha_count"].as_i64()))
             .bind(d["userCount"].as_i64().or_else(|| d["user_count"].as_i64()))
             .bind(d["pyramidMultiplier"].as_f64().or_else(|| d["pyramid_multiplier"].as_f64()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
     /// Record what BRAIN reported for each market in the last sync
     /// (dataset/field totals), so completeness is stored-vs-BRAIN
     /// rather than guessed. Totals BRAIN never reported stay NULL.
+    #[cfg(test)]
     pub async fn persist_catalog_markets(&self, markets: &[Value]) -> Result<(), sqlx::Error> {
         let now = unix_now();
         let mut tx = self.db.pool().begin().await?;
+        Self::write_markets(&mut tx, markets, now).await?;
+        tx.commit().await
+    }
+
+    async fn write_markets(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        markets: &[Value],
+        now: i64,
+    ) -> Result<(), sqlx::Error> {
         for m in markets {
             let (Some(region), Some(universe)) = (m["region"].as_str(), m["universe"].as_str())
             else {
@@ -220,10 +311,9 @@ impl SyncEngine {
             .bind(m["brainFields"].as_i64().or_else(|| m["brain_fields"].as_i64()))
             .bind(m["state"].as_str().unwrap_or("done"))
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -281,9 +371,19 @@ impl SyncEngine {
             .collect()
     }
 
+    #[cfg(test)]
     pub async fn persist_fields(&self, fields: &[Value]) -> Result<(), sqlx::Error> {
         let now = unix_now();
         let mut tx = self.db.pool().begin().await?;
+        Self::write_fields(&mut tx, fields, now).await?;
+        tx.commit().await
+    }
+
+    async fn write_fields(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        fields: &[Value],
+        now: i64,
+    ) -> Result<(), sqlx::Error> {
         for f in fields {
             let id = f["field_id"]
                 .as_str()
@@ -344,10 +444,9 @@ impl SyncEngine {
             .bind(themes)
             .bind(f["user_count"].as_i64().or_else(|| f["userCount"].as_i64()))
             .bind(f["alpha_count"].as_i64().or_else(|| f["alphaCount"].as_i64()))
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 

@@ -857,3 +857,12 @@
     }
   }
 }
+
+@media (max-width: 767px) and (pointer: coarse) {
+  .workspace-shell:has(
+      main :is(textarea, input[type="text"], input[type="search"], [contenteditable="true"]):focus
+    )
+    .mobile-navigation {
+    display: none;
+  }
+}

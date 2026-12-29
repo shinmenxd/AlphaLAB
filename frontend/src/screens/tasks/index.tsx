@@ -376,7 +376,7 @@ export function TasksScreen() {
           {list.data && all.length === 0 ? (
             <Empty title="No tasks yet">
               <Link to="/labs" className={LINK}>
-                Open Research Labs
+                Open Laboratory
               </Link>
             </Empty>
           ) : (

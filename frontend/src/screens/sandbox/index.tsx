@@ -1,10 +1,8 @@
 import { useMutation } from '@tanstack/react-query'
-import { useNavigate } from '@tanstack/react-router'
 import {
   CheckIcon,
   CopyIcon,
   FileTextIcon,
-  FlaskConicalIcon,
   GlobeIcon,
   MessageSquareIcon,
   PanelLeftIcon,
@@ -18,9 +16,15 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { http } from '@/api/http'
+import { toScopeBody } from '@/api/types'
 import { cn } from '@/lib/cn'
+import { useScope } from '@/lib/scope'
+import type { ChatReply } from '@/screens/ai/api'
+import { type ChatDraft, DraftReview } from '@/screens/ai/draft-review'
+import { useProviderLabel, useRunnableModels } from '@/screens/ai/shared'
 import AILoader from '@/ui/ai-loader'
 import { Button, Page } from '@/ui/kit'
+import { Dialog } from '@/ui/overlay'
 import {
   PromptBar,
   type PromptCommand,
@@ -28,6 +32,7 @@ import {
   type PromptSendMeta,
   type PromptSource,
 } from '@/ui/prompt-bar'
+import { ScopePicker } from '@/ui/scope-picker'
 
 interface ChatAttachment {
   name: string
@@ -44,6 +49,8 @@ interface Message {
   text: string
   attachments?: ChatAttachment[]
   images?: ChatAttachment[]
+  draft?: ChatDraft | null
+  catalogNote?: string | null
 }
 
 interface SpeechRecognitionResultLike {
@@ -67,27 +74,13 @@ interface SpeechRecognitionLike {
 
 type SpeechRecognitionCtor = new () => SpeechRecognitionLike
 
-function extractTemplateFromReply(text: string): string | null {
-  const fenced = /```(?:fastexpr|expr|alpha)?\s*\n([\s\S]*?)```/i.exec(text)
-  if (fenced?.[1]?.trim()) return fenced[1].trim()
-  const inline = /`([a-zA-Z_][a-zA-Z0-9_]*\([^`]+\))`/.exec(text)
-  if (inline?.[1]?.trim()) return inline[1].trim()
-  return null
-}
-
 interface ChatThread {
   id: string
   title: string
   messages: Message[]
   updatedAt: number
+  serverId?: number | undefined
 }
-
-const MODELS: PromptModel[] = [
-  { key: 'gemini-3-flash-preview', name: 'Gemini 3 Flash Preview', tag: 'Flagship' },
-  { key: 'gemini-3.1-flash-lite-preview', name: 'Gemini 3.1 Flash Lite', tag: 'Fast' },
-  { key: 'gemini-flash-lite-latest', name: 'Gemini Flash Lite Latest', tag: 'Lite' },
-  { key: 'local-fastexpr', name: 'Local FastExpr Engine', tag: 'Local' },
-]
 
 const EFFORTS = ['Low', 'Medium', 'High', 'Extra', 'Max']
 
@@ -143,7 +136,6 @@ function buildSummarizePayload(msgs: Message[]): string {
 }
 
 export function SandboxScreen() {
-  const navigate = useNavigate()
   const [threads, setThreads] = useState<ChatThread[]>(loadLocalThreads)
   const [activeId, setActiveId] = useState<string>(() => {
     const initial = loadLocalThreads()
@@ -151,20 +143,32 @@ export function SandboxScreen() {
   })
   const [input, setInput] = useState('')
   const [pendingFiles, setPendingFiles] = useState<ChatAttachment[]>([])
-  const [model, setModel] = useState<string>(
-    () => localStorage.getItem(MODEL_KEY) || MODELS[0]?.key || 'gemini-3-flash-preview',
-  )
+  const [model, setModel] = useState<string>(() => localStorage.getItem(MODEL_KEY) || 'auto')
   const [effort, setEffort] = useState<string>('Medium')
   const [activeSources, setActiveSources] = useState<string[]>([])
   const [dictating, setDictating] = useState(false)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [historyOpen, setHistoryOpen] = useState(false)
   const endRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const controllerRef = useRef<AbortController | null>(null)
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
-  const hadInitialThreadsRef = useRef(threads.length > 0)
+
+  const [scope, setScope] = useScope('ai-chat')
+  const runnable = useRunnableModels()
+  const providerLabel = useProviderLabel()
+  const models: PromptModel[] = [
+    { key: 'auto', name: 'Automatic' },
+    ...runnable.runnable.map((item) => ({
+      key: item.ref,
+      name: item.id,
+      tag: providerLabel(item.provider),
+    })),
+    { key: 'local-fastexpr', name: 'Local FastExpr', tag: 'Local' },
+  ]
+  const selectedModel = models.some((item) => item.key === model) ? model : 'auto'
 
   const activeThread = threads.find((t) => t.id === activeId)
   const messages = activeThread?.messages ?? []
@@ -185,19 +189,40 @@ export function SandboxScreen() {
     },
   ]
 
-  const setMessages = (updater: Message[] | ((prev: Message[]) => Message[])) => {
+  const setMessages = (
+    updater: Message[] | ((prev: Message[]) => Message[]),
+    targetId = activeId,
+    serverId?: number,
+  ) => {
     setThreads((prev) => {
-      const existing = prev.find((t) => t.id === activeId)
+      const existing = prev.find((t) => t.id === targetId)
       const prevMsgs = existing?.messages ?? []
       const nextMsgs = typeof updater === 'function' ? updater(prevMsgs) : updater
       const title =
         nextMsgs.find((m) => m.role === 'user')?.text.slice(0, 36) || existing?.title || 'New Chat'
       if (existing) {
         return prev.map((t) =>
-          t.id === activeId ? { ...t, title, messages: nextMsgs, updatedAt: Date.now() } : t,
+          t.id === targetId
+            ? {
+                ...t,
+                title,
+                messages: nextMsgs,
+                updatedAt: Date.now(),
+                serverId: serverId ?? t.serverId,
+              }
+            : t,
         )
       }
-      return [{ id: activeId, title, messages: nextMsgs, updatedAt: Date.now() }, ...prev]
+      return [
+        {
+          id: targetId,
+          title,
+          messages: nextMsgs,
+          updatedAt: Date.now(),
+          ...(serverId === undefined ? {} : { serverId }),
+        },
+        ...prev,
+      ]
     })
   }
 
@@ -228,21 +253,6 @@ export function SandboxScreen() {
   }, [model])
 
   useEffect(() => {
-    if (hadInitialThreadsRef.current) return
-    http
-      .get<Message[]>('/api/chat/threads')
-      .then((rows) => {
-        if (Array.isArray(rows) && rows.length > 0) {
-          const id = `chat-${Date.now()}`
-          const title = rows.find((m) => m.role === 'user')?.text.slice(0, 36) || 'Saved Chat'
-          setThreads([{ id, title, messages: rows, updatedAt: Date.now() }])
-          setActiveId(id)
-        }
-      })
-      .catch(() => {})
-  }, [])
-
-  useEffect(() => {
     return () => {
       controllerRef.current?.abort()
       recognitionRef.current?.stop()
@@ -264,33 +274,53 @@ export function SandboxScreen() {
       attachments,
       modelId,
       reasoningEffort,
+      newThread,
     }: {
       text: string
       attachments?: ChatAttachment[]
       modelId?: string
       reasoningEffort?: string
+      newThread?: boolean
     }) => {
       controllerRef.current?.abort()
       const controller = new AbortController()
       controllerRef.current = controller
-      return http.post<{ reply: string }>(
-        '/api/chat',
-        {
-          text,
-          model: modelId ?? model,
-          reasoning: (reasoningEffort ?? effort).toLowerCase(),
-          attachments: attachments?.map((att) => ({
-            name: att.name,
-            mimeType: att.mimeType,
-            data: att.data,
-            ...(att.textContent ? { textContent: att.textContent } : {}),
-          })),
-        },
-        controller.signal,
-      )
+      const requested = modelId ?? selectedModel
+      return http
+        .post<ChatReply>(
+          '/api/chat',
+          {
+            text,
+            model: requested === 'auto' ? null : requested,
+            scope: toScopeBody(scope),
+            thread_id: newThread ? null : activeThread?.serverId,
+            reasoning: (reasoningEffort ?? effort).toLowerCase(),
+            attachments: attachments?.map((att) => ({
+              name: att.name,
+              mimeType: att.mimeType,
+              data: att.data,
+              ...(att.textContent ? { textContent: att.textContent } : {}),
+            })),
+          },
+          controller.signal,
+        )
+        .then((reply) => ({ ...reply, clientThreadId: activeId }))
     },
     onSuccess: (res) => {
-      setMessages((prev) => [...prev, { id: Date.now() + 1, role: 'assistant', text: res.reply }])
+      setMessages(
+        (prev) => [
+          ...prev,
+          {
+            id: Date.now() + 1,
+            role: 'assistant',
+            text: res.reply,
+            draft: res.draft ?? null,
+            catalogNote: res.catalogNote ?? null,
+          },
+        ],
+        res.clientThreadId,
+        res.threadId,
+      )
     },
     onError: (err) => {
       if (
@@ -370,7 +400,7 @@ export function SandboxScreen() {
       { id: Date.now(), role: 'user', text: '/summarize — Digest the thread so far' },
     ])
     setInput('')
-    ask.mutate({ text: payload, modelId: model, reasoningEffort: effort })
+    ask.mutate({ text: payload, modelId: selectedModel, reasoningEffort: effort })
   }
 
   const send = (raw?: string, meta?: PromptSendMeta) => {
@@ -422,7 +452,7 @@ export function SandboxScreen() {
     ask.mutate({
       text: requestText,
       attachments: files,
-      modelId: meta?.model ?? model,
+      modelId: meta?.model ?? selectedModel,
       reasoningEffort: meta?.effort ?? effort,
     })
   }
@@ -464,11 +494,6 @@ export function SandboxScreen() {
     rec.start()
   }
 
-  const openInTemplateLab = (expr: string) => {
-    sessionStorage.setItem('alphalabs_template_prefill', JSON.stringify({ text: expr }))
-    void navigate({ to: '/labs/template' })
-  }
-
   const saveEdit = (id: number) => {
     const trimmed = editDraft.trim()
     if (!trimmed || ask.isPending) return
@@ -478,7 +503,7 @@ export function SandboxScreen() {
     setMessages([...prefix, { id, role: 'user', text: trimmed }])
     setEditingId(null)
     setEditDraft('')
-    ask.mutate({ text: trimmed, modelId: model, reasoningEffort: effort })
+    ask.mutate({ text: trimmed, modelId: selectedModel, reasoningEffort: effort, newThread: true })
   }
 
   const savedThreads = threads.filter((t) => t.messages.length > 0)
@@ -492,7 +517,7 @@ export function SandboxScreen() {
   }
 
   return (
-    <Page className="flex h-[calc(100svh-8.25rem)] min-h-[420px] flex-col overflow-hidden">
+    <Page className="flex h-full min-h-0 flex-col overflow-hidden md:h-[calc(100svh-8.25rem)] md:min-h-[420px]">
       <div className="flex min-h-0 flex-1 gap-3">
         {sidebarOpen && (
           <aside className="hidden w-64 shrink-0 flex-col rounded-2xl border border-hairline bg-surface-1 p-3 md:flex">
@@ -587,6 +612,15 @@ export function SandboxScreen() {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="flex items-center justify-between gap-2 px-2 pb-2">
             <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                className="min-h-10 md:hidden"
+                onClick={() => setHistoryOpen(true)}
+              >
+                <MessageSquareIcon aria-hidden />
+                Chats
+              </Button>
               {!sidebarOpen && (
                 <button
                   type="button"
@@ -716,6 +750,10 @@ export function SandboxScreen() {
                       </div>
                     )}
 
+                    {m.draft && <DraftReview draft={m.draft} />}
+                    {m.catalogNote && (
+                      <p className="pl-10 text-caption text-ink-subtle">{m.catalogNote}</p>
+                    )}
                     <div
                       className={cn(
                         'flex items-center gap-2',
@@ -735,35 +773,19 @@ export function SandboxScreen() {
                           Edit
                         </button>
                       )}
-                      {m.role === 'assistant' &&
-                        (() => {
-                          const extracted = extractTemplateFromReply(m.text)
-                          return (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void navigator.clipboard.writeText(m.text)
-                                  toast.success('Copied')
-                                }}
-                                className="inline-flex items-center gap-1 text-[11px] text-ink-subtle transition-colors hover:text-ink"
-                              >
-                                <CopyIcon className="size-3" aria-hidden />
-                                Copy
-                              </button>
-                              {extracted && (
-                                <button
-                                  type="button"
-                                  onClick={() => openInTemplateLab(extracted)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-2 px-2 py-0.5 text-[11px] font-medium text-primary transition-colors hover:border-hairline-strong"
-                                >
-                                  <FlaskConicalIcon className="size-3" aria-hidden />
-                                  Open in Template Lab
-                                </button>
-                              )}
-                            </>
-                          )
-                        })()}
+                      {m.role === 'assistant' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void navigator.clipboard.writeText(m.text)
+                            toast.success('Copied')
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-ink-subtle transition-colors hover:text-ink"
+                        >
+                          <CopyIcon className="size-3" aria-hidden />
+                          Copy
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))
@@ -789,15 +811,18 @@ export function SandboxScreen() {
                 e.target.value = ''
               }}
             />
+            <div className="mb-2 px-2">
+              <ScopePicker scope={scope} onChange={setScope} disabled={ask.isPending} />
+            </div>
             <PromptBar
               value={input}
               onValueChange={setInput}
-              placeholder="Upload hypothesis PDF/image, paste fields, or type / for commands..."
+              placeholder="Paste a research prompt or AI reply, or ask for a lab draft…"
               sources={sources}
               commands={COMMANDS}
-              models={MODELS}
+              models={models}
               efforts={EFFORTS}
-              model={model}
+              model={selectedModel}
               onModelChange={setModel}
               effort={effort}
               onEffortChange={setEffort}
@@ -832,6 +857,37 @@ export function SandboxScreen() {
           </div>
         </div>
       </div>
+      <Dialog open={historyOpen} onOpenChange={setHistoryOpen} title="Recent chats">
+        {savedThreads.length === 0 ? (
+          <p className="text-body text-ink-muted">No saved chats yet.</p>
+        ) : (
+          <ul className="flex flex-col gap-2">
+            {savedThreads.map((thread) => (
+              <li key={thread.id} className="flex min-w-0 items-center gap-2">
+                <Button
+                  variant="secondary"
+                  className="min-h-11 min-w-0 flex-1 justify-start"
+                  onClick={() => {
+                    setActiveId(thread.id)
+                    setEditingId(null)
+                    setHistoryOpen(false)
+                  }}
+                >
+                  <span className="truncate">{thread.title}</span>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  aria-label={`Delete ${thread.title}`}
+                  onClick={() => deleteThread(thread.id)}
+                >
+                  <Trash2Icon aria-hidden />
+                </Button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Dialog>
     </Page>
   )
 }

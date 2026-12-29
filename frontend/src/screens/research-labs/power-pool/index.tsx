@@ -1,16 +1,12 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useState } from 'react'
-import { create } from 'zustand'
-import { persist } from 'zustand/middleware'
 import { DEFAULT_TRUNCATION } from '@/api/platform'
 import { fmt } from '@/lib/format'
 import { useCores } from '@/lib/preferences'
-import { DEFAULT_SCOPE, useScopeOptions } from '@/lib/scope'
-import { followOtherTabs } from '@/lib/tabs'
+import { useScopeOptions } from '@/lib/scope'
 import { useProviderLabel } from '@/screens/ai/shared'
 import { OperatorUsageDialog, operatorUsage } from '@/screens/dashboard/operators'
-import type { FieldFilterState } from '@/screens/data/state'
 import { AddTaskButtons, useAddTask } from '@/screens/research-labs/add-task'
 import {
   MAX_SIMULATIONS,
@@ -45,59 +41,14 @@ import {
 } from '@/ui/kit'
 import { Select } from '@/ui/overlay'
 
-interface PowerPoolDraft {
-  region: string
-  delay: number
-  universe: string
-  datasetIds: string[]
-  fieldFilter: FieldFilterState | null
-  cores: number | null
-  simulations: number | null
-  model: string | null
-  onlyModel: boolean
-  neutralizations: string[]
-  universes: string[]
-  hypothesis: string
-  favourUnused: boolean
-}
-
-const useDraft = create<PowerPoolDraft>()(
-  persist(
-    (): PowerPoolDraft => ({
-      region: DEFAULT_SCOPE.region,
-      delay: DEFAULT_SCOPE.delay,
-      universe: DEFAULT_SCOPE.universe,
-      datasetIds: [],
-      fieldFilter: null,
-      cores: null,
-      simulations: null,
-      model: null,
-      onlyModel: false,
-      neutralizations: [],
-      universes: [],
-      hypothesis: '',
-      favourUnused: false,
-    }),
-    {
-      name: 'alpha-labs-power-pool-lab',
-      version: 3,
-      migrate: (stored, version) => ({
-        ...(stored as PowerPoolDraft),
-        ...(version < 1 ? { cores: null } : {}),
-        ...(version < 2 ? { universes: [] } : {}),
-        hypothesis: '',
-      }),
-    },
-  ),
-)
-followOtherTabs(useDraft)
+import { usePowerPoolLab } from './state'
 
 const PRE =
   'num max-h-80 overflow-auto rounded-md border border-hairline bg-canvas p-3 text-body-compact whitespace-pre-wrap text-ink-muted'
 
 export function PowerPoolLabScreen() {
-  const draft = useDraft()
-  const set = useDraft.setState
+  const draft = usePowerPoolLab()
+  const set = usePowerPoolLab.setState
   const { scope, choose, move } = useLabMarket(draft, set, '/labs/power-pool')
   const options = useQuery({
     queryKey: ['power-pool-lab', 'options'],

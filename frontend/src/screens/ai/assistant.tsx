@@ -27,6 +27,7 @@ import { Button, Empty, ErrorNotice, Kbd, LINK, Notice, Panel, Skeleton, Textare
 import { Confirm, Select } from '@/ui/overlay'
 import { SplitPane } from '@/ui/panels'
 import { ScopePicker } from '@/ui/scope-picker'
+import { DraftReview } from './draft-review'
 import { useKeys, useProviderLabel, useRunnableModels } from './shared'
 
 export function Assistant({ threadId }: { threadId: number | null }) {
@@ -304,11 +305,11 @@ export function Assistant({ threadId }: { threadId: number | null }) {
           )}
 
           {notDownloaded && (
-            <Notice tone="warn" title="Download this market first">
-              <span className="num">{scopeLabel(scope)}</span> is not in the local catalogue, so the
-              assistant has no fields to choose from.{' '}
-              <Link to="/data" className={LINK}>
-                Download it in Data
+            <Notice tone="warn" title="This market has no local fields yet">
+              <span className="num">{scopeLabel(scope)}</span> can be downloaded in full from Sync
+              Datasets. Name a dataset in chat to fetch just its fields.{' '}
+              <Link to="/sync" className={LINK}>
+                Open Sync Datasets
               </Link>
             </Notice>
           )}
@@ -451,6 +452,7 @@ function Turn({
   const datasets = reply?.datasets ?? meta.datasets ?? []
   const dropped = reply?.dropped ?? meta.dropped ?? []
   const catalogNote = reply?.catalogNote ?? meta.catalogNote
+  const draft = reply?.draft ?? meta.draft
   const usage = reply
     ? `${reply.model} · ${reply.reasoning} · ${fmt.int(reply.usage.promptTokens)} in · ${fmt.int(reply.usage.outputTokens)} out · ${fmt.int(reply.usage.thinkingTokens)} thinking tokens`
     : [
@@ -466,6 +468,7 @@ function Turn({
       <p className="text-body text-pretty break-words whitespace-pre-wrap text-ink-muted">
         {message.text}
       </p>
+      {draft && <DraftReview draft={draft} />}
       <Picks picks={reply?.picks ?? meta.picks ?? []} scope={scope} />
       {datasets.length > 0 && <ReplyDatasets scope={scope} ids={datasets} />}
       {dropped.length > 0 && (

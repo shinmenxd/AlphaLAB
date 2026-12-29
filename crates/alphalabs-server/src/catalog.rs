@@ -919,13 +919,22 @@ pub async fn field_detail(
     field_id: &str,
 ) -> Result<Option<Value>, sqlx::Error> {
     let mut qb = QueryBuilder::<Sqlite>::new(format!(
-        "SELECT {FIELD_COLUMNS} FROM fields f WHERE f.field_id = "
+        "SELECT {FIELD_COLUMNS}, f.raw_json FROM fields f WHERE f.field_id = "
     ));
     qb.push_bind(field_id.to_string());
     push_scope(&mut qb, scope, "f");
     qb.push(" ORDER BY f.region ASC, f.delay ASC, f.universe ASC LIMIT 1");
     let row = qb.build().fetch_optional(pool).await?;
-    Ok(row.as_ref().map(field_row))
+    Ok(row.as_ref().map(|row| {
+        let mut detail = field_row(row);
+        if let Ok(raw) = serde_json::from_str::<Value>(row.get::<&str, _>("raw_json")) {
+            detail["region_coverage"] = raw["region_coverage"]
+                .as_i64()
+                .or_else(|| raw["regionCoverage"].as_i64())
+                .into();
+        }
+        detail
+    }))
 }
 
 /// Every synced market holding this field.
