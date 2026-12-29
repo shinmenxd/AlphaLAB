@@ -5,6 +5,10 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## 1.2.9
+
+- Set up close-to-tray before showing the desktop window so it works immediately at startup.
+
 ## 1.2.8
 
 - Keep desktop simulations and sync running when the workspace window closes. Reopen AlphaLAB or quit from the system tray.

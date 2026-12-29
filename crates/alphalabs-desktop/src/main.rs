@@ -178,6 +178,7 @@ fn main() {
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(960.0, 640.0)
                 .center()
+                .visible(false)
                 .background_color(tauri::window::Color(0, 0, 0, 255));
 
             #[cfg(not(target_os = "macos"))]
@@ -190,15 +191,16 @@ fn main() {
                 Ok(()) => {
                     let main_window = window.clone();
                     window.on_window_event(move |event| {
-                        if let WindowEvent::CloseRequested { api, .. } = event {
-                            if main_window.hide().is_ok() {
-                                api.prevent_close();
-                            }
+                        if let WindowEvent::CloseRequested { api, .. } = event
+                            && main_window.hide().is_ok()
+                        {
+                            api.prevent_close();
                         }
                     });
                 }
                 Err(error) => eprintln!("Could not create the AlphaLAB tray icon: {error}"),
             }
+            window.show()?;
             Ok(())
         })
         .build(tauri::generate_context!())
