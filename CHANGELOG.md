@@ -5,6 +5,13 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## [1.2.7] - 2026-12-29
+
+- Discover the BRAIN markets available to the signed-in account. Refresh a single market or dataset and recover incomplete bulk downloads with scoped field requests.
+- Show BRAIN alpha totals, richer field details, and separate line or bar controls for dashboard activity.
+- Turn pasted research into an editable Laboratory draft with an explicit review step before running simulations.
+- Match the interface and app icons to the AlphaLAB logo, and give phones touch navigation and compact catalog views.
+
 ## [1.2.6] - 2026-12-28
 
 ### Changed
