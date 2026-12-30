@@ -1,71 +1,57 @@
 # AlphaLAB
 
-A local desktop and mobile client for WorldQuant BRAIN, written in Rust (`Axum`, `SQLite`, `Tauri`) with a `React` + `TypeScript` interface.
+AlphaLAB is a local research workspace for WorldQuant BRAIN. Use it to browse data fields, try alpha ideas, track simulations, and review results in one place. It runs on Windows, macOS, Linux, and Android.
 
-On Windows, macOS, and Linux, AlphaLAB runs inside a native desktop window with an embedded backend on `127.0.0.1` — no terminal window or external browser required. On Android, the APK bundles the Rust backend directly with an in-app `WebView` and stores your catalog, alphas, session cookies, and chat history on-device.
+[Download AlphaLAB](https://github.com/shinmenxd/AlphaLAB/releases/latest) · [Release notes](CHANGELOG.md) · [SPC Lab guide](SPC-LAB.md)
 
-[![CI](https://github.com/shinmenxd/AlphaLAB/actions/workflows/ci.yml/badge.svg)](https://github.com/shinmenxd/AlphaLAB/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/shinmenxd/AlphaLAB)](https://github.com/shinmenxd/AlphaLAB/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+![AlphaLAB dashboard showing account level, simulation quota, and research activity](docs/screenshots/dashboard.png)
 
-## Download
+## Get started
 
-One native package per platform is published under [GitHub Releases](https://github.com/shinmenxd/AlphaLAB/releases):
+| Platform | Download from Releases |
+| --- | --- |
+| Windows x64 | `AlphaLAB-windows-x64-setup.exe` |
+| macOS, Apple Silicon and Intel | `AlphaLAB-macos-universal.dmg` |
+| Linux amd64, Debian and Ubuntu | `AlphaLAB-linux-amd64.deb` |
+| Android arm64 | `AlphaLAB-android-arm64.apk` |
 
-| Platform | Package | Notes |
-| --- | --- | --- |
-| Windows (x64) | `AlphaLAB-windows-x64-setup.exe` | Windows installer; adds Start Menu shortcut & self-updater |
-| macOS (Apple Silicon & Intel) | `AlphaLAB-macos-universal.dmg` | Universal binary; drag `AlphaLAB.app` into `/Applications` |
-| Linux (amd64) | `AlphaLAB-linux-amd64.deb` | `sudo apt install ./AlphaLAB-linux-amd64.deb` |
-| Android (arm64-v8a) | `AlphaLAB-android-arm64.apk` | Runs the native backend inside an on-device Android WebView |
+Open AlphaLAB and sign in with your BRAIN account. Go to **Sync Datasets** to download the markets your account can access. Once the first market finishes, you can browse its fields in **Data Explorer** while the rest download. On desktop, closing the window keeps the app running in the background. Use **Quit AlphaLAB** from the tray to stop it.
 
-Desktop builds check for new GitHub releases, verify `SHA256SUMS.txt`, and apply updates on restart.
+## What you can do
 
-## Capabilities
+- **Explore BRAIN data.** Browse the local catalog by region, delay, and universe. Search datasets and fields, compare coverage, or refresh a single market.
+- **Run research.** Use the Laboratory to build and test FastExpr ideas, then follow queued and running jobs in the Simulation Matrix. The Alpha Chatbox can turn a research idea into an editable draft for a lab.
+- **Review alphas.** Import all submitted alphas and up to 20,000 recent unsubmitted alphas. Inspect expressions, BRAIN checks, and available PnL. Decision Maker accepts a Signal ID and compares it with local alternatives under the same market settings. Alpha submissions require confirmation.
+- **Analyze a portfolio.** Filter submitted alphas and inspect their historical PnL and correlations. Independently calculated estimates are labeled separately from official BRAIN metrics.
+- **Research SPC prompts.** Generate and test research prompts with a configured model, validate predictions against an imported equity reference, and export a package for manual review. [Read the SPC Lab guide](SPC-LAB.md).
 
-- **Desktop & Mobile App Shell**: Frameless window controls on Windows/Linux (native frame on macOS), Light and Dark themes, and a centered left floating dock that drags to resize or collapse.
-- **SQLite Sync & Cache**: Persists BRAIN session cookies, markets, datasets, fields, operators, pyramids, competitions, alphas, and PnL history in local SQLite for fast filtering and offline inspection.
-- **Dashboard & Genius Metrics**: Displays account level (`Gold`, `Expert`, `Master`, `Grandmaster`), live quarter submissions, daily quota, Genius tie-breakers, activity charts, and the quarterly Pyramid Multiplier Map.
-- **Alphas & Portfolio**: Separates `Submitted` and `Unsubmitted` alphas with `Regular` and `Power Pool` highlights, tier filters, and a `Category -> Dataset -> Field` tree filter. Computes combined portfolio after-cost Sharpe, drawdown, and pairwise correlation checks.
-- **Data Explorer**: Browse and filter synced BRAIN data fields and datasets across regions, delays, universes, and availability tags.
-- **Research Labs & Simulation Engine**: Search, Template, Evolution, Power Pool, Remix, and Super labs, plus Settings Sampler, Correlation Breaker, Fields Sampler, and Paste Alphas backed by a local queue and live Simulation Matrix.
-- **Alpha Chatbox**: Draft and refine FastExpr formulas using Gemini, Groq, OpenRouter, OpenAI, Together, DeepSeek, local Ollama, or the built-in FastExpr fallback, with local chat thread storage, image/PDF attachments, and per-model quota tracking.
+## A look inside
 
-## Screenshots
+These screenshots are from earlier AlphaLAB builds. Menu names and layout may differ in the current release.
 
-### Dashboard
-![Genius Dashboard](docs/screenshots/dashboard.png)
+| Laboratory | Portfolio |
+| --- | --- |
+| ![Research labs for search, templates, evolution, and SuperAlphas](docs/screenshots/research-labs.png) | ![Portfolio view with submitted alpha filters](docs/screenshots/portfolio.png) |
 
-![Dashboard Light Mode](docs/screenshots/dashboard-light.png)
+## Local data
 
-### Alpha Chatbox
-![Alpha Chatbox](docs/screenshots/alpha-chatbox.png)
+AlphaLAB keeps its catalog, alpha cache, tasks, and research history on your device. It connects to BRAIN for account data and simulations. AI features that use a configured provider send the inputs needed for that feature to that provider. SPC model runs accept user-approved public research inputs.
 
-### Stored & Submittable Alphas
-![Stored Alphas](docs/screenshots/stored-alphas.png)
+## Build from source
 
-![Submittable Alphas](docs/screenshots/submittable-alphas.png)
+The native app uses Rust, SQLite, Tauri, React, and TypeScript. With a stable Rust toolchain and the platform's Tauri prerequisites installed:
 
-### Portfolio Analysis
-![Portfolio Analysis](docs/screenshots/portfolio.png)
-
-### Data Explorer
-![Data Explorer](docs/screenshots/data-explorer.png)
-
-### Research Labs & Task Queue
-![Research Labs](docs/screenshots/research-labs.png)
-
-![Task Queue](docs/screenshots/tasks.png)
-
-## Build from Source
-
-Requires Rust stable (`1.85+`). Node.js is only needed when modifying `frontend/`.
-
-```bash
-cargo run --release -p alphalabs-desktop   # native desktop app
-cargo test -p alphalabs-core -p alphalabs-server
+```sh
+cargo run --locked -p alphalabs-desktop
+cargo test --locked -p alphalabs-core -p alphalabs-server
 ```
 
-## License
+If you're changing the frontend, install its dependencies and rebuild the bundled web assets before starting the app:
 
-[MIT](LICENSE) · Release history in [CHANGELOG.md](CHANGELOG.md)
+```sh
+cd frontend
+npm ci
+npm run build
+```
+
+[MIT License](LICENSE)

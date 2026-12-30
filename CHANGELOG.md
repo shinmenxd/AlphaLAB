@@ -5,6 +5,12 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## 1.2.11
+
+- Add SPC Lab and standalone Decision Maker.
+- Expand Alpha imports, recover missing expression details, and add confirmed submission.
+- Refine the dashboard, catalog sync, competition display, and Windows installer branding.
+
 ## 1.2.10
 
 - Restore the original AlphaLAB styling and logo, and put setup steps near the top of the dashboard.
