@@ -5,6 +5,12 @@ All notable changes to AlphaLAB are documented here. Versions follow
 across the Cargo workspace, the frontend `package.json`, the Tauri
 config, the Android `versionName`, and the macOS `Info.plist`.
 
+## 1.2.10
+
+- Restore the original AlphaLAB styling and logo, and put setup steps near the top of the dashboard.
+- Show dataset sync progress and resume incomplete markets. Address the first-market stall observed in the Windows comparison with longer bulk requests and batched catalog writes.
+- Add Work in Flight details and shorten Simulation Matrix copy.
+
 ## 1.2.9
 
 - Set up close-to-tray before showing the desktop window so it works immediately at startup.

@@ -23,7 +23,7 @@ export interface ActivityRibbonProps {
   defaultIndex?: number | undefined
   onIndexChange?: ((index: number, point: ActivityRibbonPoint) => void) | undefined
   formatValue?: ((v: number) => string) | undefined
-  /** Color of the active curve, fill and scrubber. Defaults to the current primary color. */
+  /** Color of the active curve, fill and scrubber (defaults to AlphaLAB logo violet #9280ff). */
   color?: string | undefined
   /** Alias kept for callers migrating from accentColor. */
   accentColor?: string | undefined
@@ -277,7 +277,7 @@ export function ActivityRibbon({
 
   const selected = clamp(index ?? cursor, Math.max(1, n))
   const [engaged, setEngaged] = useState(false)
-  const resolvedColor = color ?? accentColor ?? 'var(--spec-primary)'
+  const resolvedColor = color ?? accentColor ?? '#9280ff'
   const graphic = useMemo(() => trace(data, rounded), [data, rounded])
   const measure = useMemo(
     () =>

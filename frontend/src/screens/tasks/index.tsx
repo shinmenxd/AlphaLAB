@@ -819,10 +819,7 @@ function TaskDetail({
             GREEN = Power Pool
           </span>
           <span className="inline-flex items-center gap-1.5" style={{ color: '#60a5fa' }}>
-            <span
-              className="size-2 rounded-pill"
-              style={{ backgroundColor: 'var(--spec-status-running)' }}
-            />
+            <span className="size-2 rounded-pill" style={{ backgroundColor: '#3b82f6' }} />
             BLUE = Regular
           </span>
           <span className="inline-flex items-center gap-1.5" style={{ color: '#f87171' }}>

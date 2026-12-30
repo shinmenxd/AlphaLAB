@@ -6,7 +6,7 @@ import { toast } from 'sonner'
 import { catalog } from '@/api/catalog'
 import { http } from '@/api/http'
 import { REGION_AGNOSTIC_REGION } from '@/api/platform'
-import type { Scope, SyncMarket, SyncRun } from '@/api/types'
+import type { CatalogSyncProgress, Scope, SyncMarket, SyncRun } from '@/api/types'
 import { cn } from '@/lib/cn'
 import { DASH, fmt } from '@/lib/format'
 import { useLive } from '@/lib/live'
@@ -64,24 +64,27 @@ function ownRun(run: SyncRun | null | undefined, regionAgnostic: boolean) {
   return { full, running: full?.status === 'RUNNING' ? full : null }
 }
 
-type SyncProgress = SyncRun & {
-  totalMarkets: number
-  doneMarkets: number
-  currentMarket: string | null
-  percent: number
-  elapsedSeconds: number
-  etaSeconds: number | null
+function syncLabel(progress: CatalogSyncProgress) {
+  if (!progress.currentMarket) return 'Discovering available markets'
+  if (progress.currentDataset) return `Fetching ${progress.currentDataset}`
+  if (progress.phase === 'saving') return `Saving ${progress.currentMarket}`
+  if (progress.phase === 'datasets') return `Listing datasets for ${progress.currentMarket}`
+  return `Fetching fields for ${progress.currentMarket}`
 }
 
 function useSyncProgress() {
-  const live = useLive((s) => s.sync) as SyncProgress | null
+  const live = useLive((s) => s.sync) as CatalogSyncProgress | null
   const snapshot = useQuery({
     queryKey: ['catalog', 'sync-progress'],
-    queryFn: () => http.get<SyncProgress | { status: 'IDLE' }>('/api/catalog/sync-progress'),
-    refetchInterval: (query) => (query.state.data?.status === 'RUNNING' ? 1500 : 8000),
+    queryFn: () => http.get<CatalogSyncProgress | { status: 'IDLE' }>('/api/catalog/sync-progress'),
+    refetchInterval: (query) =>
+      query.state.data?.status === 'RUNNING' || live?.status === 'RUNNING' ? 1500 : 8000,
   })
   const current = snapshot.data?.status === 'IDLE' ? undefined : snapshot.data
-  const run = live ?? current ?? null
+  const run =
+    current && (!live || current.id > live.id || (current.id === live.id && current.finishedAt))
+      ? current
+      : (live ?? current ?? null)
   return {
     run,
     liveProgress: run?.status === 'RUNNING' && run.region !== REGION_AGNOSTIC_REGION ? run : null,
@@ -195,7 +198,7 @@ export function SyncHero({
         <span className="mt-1.5 flex flex-wrap items-center gap-2">
           {liveProgress ? (
             <>
-              <span className={STAT}>Syncing {liveProgress.currentMarket ?? 'markets'}</span>
+              <span className={STAT}>{syncLabel(liveProgress)}</span>
               <span className={STAT}>
                 <span className="num text-ink">
                   {fmt.int(liveProgress.doneMarkets)}/{fmt.int(liveProgress.totalMarkets)}
@@ -205,9 +208,23 @@ export function SyncHero({
               <span className={STAT}>
                 <span className="num text-ink">{liveProgress.percent}%</span>
               </span>
+              {Boolean(liveProgress.marketDatasetsTotal) && (
+                <span className={STAT}>
+                  {fmt.int(liveProgress.marketDatasetsDone ?? 0)}/
+                  {fmt.int(liveProgress.marketDatasetsTotal ?? 0)} datasets in current market
+                  {' · '}
+                  {fmt.int(liveProgress.marketFieldsFetched ?? 0)} fields fetched
+                </span>
+              )}
               <span className={STAT}>
                 Elapsed{' '}
-                <span className="num text-ink">{fmt.duration(liveProgress.elapsedSeconds)}</span>
+                <span className="num text-ink">
+                  {liveProgress.startedAt ? (
+                    <Elapsed since={liveProgress.startedAt} />
+                  ) : (
+                    fmt.duration(liveProgress.elapsedSeconds)
+                  )}
+                </span>
               </span>
               {liveProgress.etaSeconds != null && liveProgress.etaSeconds > 0 && (
                 <span className={STAT}>
@@ -275,7 +292,7 @@ export function SyncHero({
             variant="bar"
             label={
               liveProgress
-                ? `Syncing ${liveProgress.currentMarket ?? 'markets'}`
+                ? syncLabel(liveProgress)
                 : running?.stage === 'details'
                   ? 'Filling dataset details'
                   : 'Syncing data fields'

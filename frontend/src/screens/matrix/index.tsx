@@ -28,7 +28,7 @@ import { Confirm, Menu, Tooltip } from '@/ui/overlay'
 export function MatrixScreen() {
   return (
     <Page>
-      <PageHeader title="Simulation Matrix" description="What each core is running right now." />
+      <PageHeader title="Simulation Matrix" description="Track active simulations and the queue." />
       <SimulationMatrix />
     </Page>
   )
@@ -137,7 +137,7 @@ function SimulationMatrix() {
   return (
     <Panel
       title={`${slots} cores × ${maxBatch} Alphas`}
-      description="Every Alpha in one batch shares the same Type, Region, Delay, Instrument Type and Language. Only simulations that have started are shown here. Waiting ones start as soon as a core is free; the queued count shows how many are waiting."
+      description="Queued simulations start when a core is free."
       actions={
         status && (
           <div className="flex flex-wrap items-center gap-2 text-body-compact">

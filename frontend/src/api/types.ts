@@ -77,12 +77,26 @@ export interface AlphaCheck {
 
 export type SyncMarket = Schemas['SyncMarket']
 
-export type SyncRun = Omit<Schemas['SyncRunRow'], 'status'> & {
+export type SyncRun = Omit<Schemas['SyncRunRow'], 'status' | 'phase'> & {
   status: Schemas['SyncStatus'] | 'PARTIAL'
+  phase?: 'discovering' | 'datasets' | 'fields' | 'saving'
   stage?: 'fields' | 'details'
   scopesDone?: number
   scopesTotal?: number
   markets?: SyncMarket[]
+}
+
+export type CatalogSyncProgress = SyncRun & {
+  totalMarkets: number
+  doneMarkets: number
+  currentMarket: string | null
+  currentDataset?: string | null
+  marketDatasetsDone?: number
+  marketDatasetsTotal?: number
+  marketFieldsFetched?: number
+  percent: number
+  elapsedSeconds: number
+  etaSeconds: number | null
 }
 
 export type Session = Schemas['Session']

@@ -1,7 +1,7 @@
 .activity-ribbon {
   --ac-muted: var(--spec-ink-subtle, #a5a5af);
   --ac-base: var(--spec-surface-1, #171717);
-  --ac-ink: var(--spec-primary, #87b7ff);
+  --ac-ink: var(--spec-primary, #9280ff);
   color: var(--spec-ink, #fafafa);
   background: var(--ac-base);
   box-shadow: var(

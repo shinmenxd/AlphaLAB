@@ -384,34 +384,102 @@ impl SyncEngine {
         fields: &[Value],
         now: i64,
     ) -> Result<(), sqlx::Error> {
-        for f in fields {
-            let id = f["field_id"]
-                .as_str()
-                .or_else(|| f["id"].as_str())
-                .unwrap_or_default();
-            if id.is_empty() {
-                continue;
-            }
-            let raw = serde_json::to_string(f).unwrap_or_else(|_| "{}".into());
-            // Themes arrive as a joined string from map_brain_field;
-            // a raw BRAIN array is flattened the same way.
-            let themes = f["themes"].as_str().map(str::to_string).or_else(|| {
-                f["themes"].as_array().map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| t["name"].as_str().or_else(|| t.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-            });
-            sqlx::query(
-                r#"
-                INSERT INTO fields (
+        let rows: Vec<_> = fields
+            .iter()
+            .filter_map(|field| {
+                field["field_id"]
+                    .as_str()
+                    .or_else(|| field["id"].as_str())
+                    .filter(|id| !id.is_empty())
+                    .map(|id| (field, id))
+            })
+            .collect();
+        // Write multiple fields per SQLite round trip while staying below its bind limit.
+        for batch in rows.chunks(128) {
+            let mut query = sqlx::QueryBuilder::new(
+                r#"INSERT INTO fields (
                     field_id, region, delay, universe, dataset_id, category, subcategory,
                     field_type, coverage, raw_json, updated_at,
                     description, dataset_name, category_id, subcategory_id, date_coverage,
                     date_created, pyramid_multiplier, themes, user_count, alpha_count
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
-                ON CONFLICT(field_id, region, delay, universe) DO UPDATE SET
+                ) "#,
+            );
+            query.push_values(batch, |mut row, &(f, id)| {
+                let raw = serde_json::to_string(f).unwrap_or_else(|_| "{}".into());
+                // Themes arrive as a joined string from map_brain_field;
+                // a raw BRAIN array is flattened the same way.
+                let themes = f["themes"].as_str().map(str::to_string).or_else(|| {
+                    f["themes"].as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|t| t["name"].as_str().or_else(|| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                });
+                row.push_bind(id)
+                    .push_bind(f["region"].as_str().unwrap_or("USA"))
+                    .push_bind(f["delay"].as_i64().unwrap_or(1))
+                    .push_bind(f["universe"].as_str().unwrap_or("TOP3000"))
+                    .push_bind(
+                        f["dataset_id"]
+                            .as_str()
+                            .or_else(|| f["dataset"]["id"].as_str()),
+                    )
+                    .push_bind(
+                        f["category_name"]
+                            .as_str()
+                            .or_else(|| f["category"]["name"].as_str()),
+                    )
+                    .push_bind(
+                        f["subcategory_name"]
+                            .as_str()
+                            .or_else(|| f["subcategory"]["name"].as_str()),
+                    )
+                    .push_bind(f["field_type"].as_str().or_else(|| f["type"].as_str()))
+                    .push_bind(f["coverage"].as_f64())
+                    .push_bind(raw)
+                    .push_bind(now)
+                    .push_bind(f["description"].as_str())
+                    .push_bind(
+                        f["dataset_name"]
+                            .as_str()
+                            .or_else(|| f["dataset"]["name"].as_str()),
+                    )
+                    .push_bind(
+                        f["category_id"]
+                            .as_str()
+                            .or_else(|| f["category"]["id"].as_str()),
+                    )
+                    .push_bind(
+                        f["subcategory_id"]
+                            .as_str()
+                            .or_else(|| f["subcategory"]["id"].as_str()),
+                    )
+                    .push_bind(
+                        f["date_coverage"]
+                            .as_f64()
+                            .or_else(|| f["dateCoverage"].as_f64()),
+                    )
+                    .push_bind(
+                        f["date_created"]
+                            .as_str()
+                            .or_else(|| f["dateCreated"].as_str()),
+                    )
+                    .push_bind(
+                        f["pyramid_multiplier"]
+                            .as_f64()
+                            .or_else(|| f["pyramidMultiplier"].as_f64()),
+                    )
+                    .push_bind(themes)
+                    .push_bind(f["user_count"].as_i64().or_else(|| f["userCount"].as_i64()))
+                    .push_bind(
+                        f["alpha_count"]
+                            .as_i64()
+                            .or_else(|| f["alphaCount"].as_i64()),
+                    );
+            });
+            query.push(
+                r#" ON CONFLICT(field_id, region, delay, universe) DO UPDATE SET
                     dataset_id=excluded.dataset_id, category=excluded.category,
                     subcategory=excluded.subcategory, field_type=excluded.field_type,
                     coverage=excluded.coverage, raw_json=excluded.raw_json,
@@ -420,32 +488,9 @@ impl SyncEngine {
                     subcategory_id=excluded.subcategory_id, date_coverage=excluded.date_coverage,
                     date_created=excluded.date_created,
                     pyramid_multiplier=excluded.pyramid_multiplier, themes=excluded.themes,
-                    user_count=excluded.user_count, alpha_count=excluded.alpha_count
-                "#,
-            )
-            .bind(id)
-            .bind(f["region"].as_str().unwrap_or("USA"))
-            .bind(f["delay"].as_i64().unwrap_or(1))
-            .bind(f["universe"].as_str().unwrap_or("TOP3000"))
-            .bind(f["dataset_id"].as_str().or_else(|| f["dataset"]["id"].as_str()))
-            .bind(f["category_name"].as_str().or_else(|| f["category"]["name"].as_str()))
-            .bind(f["subcategory_name"].as_str().or_else(|| f["subcategory"]["name"].as_str()))
-            .bind(f["field_type"].as_str().or_else(|| f["type"].as_str()))
-            .bind(f["coverage"].as_f64())
-            .bind(raw)
-            .bind(now)
-            .bind(f["description"].as_str())
-            .bind(f["dataset_name"].as_str().or_else(|| f["dataset"]["name"].as_str()))
-            .bind(f["category_id"].as_str().or_else(|| f["category"]["id"].as_str()))
-            .bind(f["subcategory_id"].as_str().or_else(|| f["subcategory"]["id"].as_str()))
-            .bind(f["date_coverage"].as_f64().or_else(|| f["dateCoverage"].as_f64()))
-            .bind(f["date_created"].as_str().or_else(|| f["dateCreated"].as_str()))
-            .bind(f["pyramid_multiplier"].as_f64().or_else(|| f["pyramidMultiplier"].as_f64()))
-            .bind(themes)
-            .bind(f["user_count"].as_i64().or_else(|| f["userCount"].as_i64()))
-            .bind(f["alpha_count"].as_i64().or_else(|| f["alphaCount"].as_i64()))
-            .execute(&mut **tx)
-            .await?;
+                    user_count=excluded.user_count, alpha_count=excluded.alpha_count "#,
+            );
+            query.build().execute(&mut **tx).await?;
         }
         Ok(())
     }

@@ -694,11 +694,12 @@ async fn prepare_server(
         state.engine.configure_from_permissions(&perms);
         *state.permissions.write().await = perms;
         let st = state.clone();
-        let needs_full_catalog = st.brain_datasets.read().await.is_empty();
         tokio::spawn(async move {
-            seed_offered_markets(&st).await;
-            if needs_full_catalog {
+            let empty_catalog = st.brain_datasets.read().await.is_empty();
+            if seed_offered_markets(&st).await {
                 let _ = catalog_download::start(&st, false, None).await;
+            }
+            if empty_catalog {
                 fetch_brain_account_data(&st).await;
             } else {
                 refresh_account_snapshot(&st).await;
@@ -5536,8 +5537,7 @@ async fn fetch_and_store_brain_session(
     // then sync account alphas in the background without blocking login.
     let st = state.clone();
     tokio::spawn(async move {
-        seed_offered_markets(&st).await;
-        if st.brain_datasets.read().await.is_empty() {
+        if seed_offered_markets(&st).await {
             let _ = catalog_download::start(&st, false, None).await;
         }
         fetch_brain_account_data(&st).await;
@@ -5849,11 +5849,22 @@ async fn simulation_options(state: &AppState, refresh: bool) -> Result<Value, er
     Ok(options)
 }
 
-async fn seed_offered_markets(state: &Arc<AppState>) {
-    if let Ok(options) = simulation_options(state, true).await {
-        let rows = offered_market_rows(&extract_offered_markets_all(&options, true));
-        let _ = state.sync.seed_catalog_markets(&rows).await;
-    }
+async fn seed_offered_markets(state: &Arc<AppState>) -> bool {
+    let options = match simulation_options(state, true).await {
+        Ok(options) => options,
+        Err(error) => {
+            tracing::warn!(%error, "could not refresh the BRAIN market list");
+            return false;
+        }
+    };
+    let rows = offered_market_rows(&extract_offered_markets_all(&options, true));
+    let _ = state.sync.seed_catalog_markets(&rows).await;
+    let cached = catalog::markets(state.db.pool()).await.unwrap_or_default();
+    rows.iter().filter(|row| row["region"] != "ALL").any(|row| {
+        !cached
+            .iter()
+            .any(|market| catalog_download::completed_market(market, row))
+    })
 }
 
 async fn refresh_alpha_counts(state: &AppState) {
@@ -6216,8 +6227,7 @@ async fn api_auth_login(
             state.engine.clone().dispatch(&state).await;
             let st = state.clone();
             tokio::spawn(async move {
-                seed_offered_markets(&st).await;
-                if st.brain_datasets.read().await.is_empty() {
+                if seed_offered_markets(&st).await {
                     let _ = catalog_download::start(&st, false, None).await;
                 }
                 fetch_brain_account_data(&st).await;
@@ -9481,12 +9491,13 @@ async fn api_catalog_sync_cancel(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<u64>,
 ) -> Json<Value> {
+    let mut cancellation = state.sync_cancelled.write().await;
     let progress = state.sync_progress.read().await;
     let cancelled = progress
         .as_ref()
         .is_some_and(|run| run["status"] == "RUNNING" && run["id"].as_u64() == Some(run_id));
     if cancelled {
-        *state.sync_cancelled.write().await = true;
+        *cancellation = true;
     }
     Json(json!({ "cancelled": cancelled }))
 }

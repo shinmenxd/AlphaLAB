@@ -14,6 +14,7 @@ import { catalog } from '@/api/catalog'
 import { simulations, today } from '@/api/core'
 import type { components } from '@/api/generated'
 import { http } from '@/api/http'
+import type { CatalogSyncProgress } from '@/api/types'
 import { cn } from '@/lib/cn'
 import { fmt } from '@/lib/format'
 import { useLive } from '@/lib/live'
@@ -25,6 +26,7 @@ import { ActivityRibbon, type ActivityRibbonPoint } from '@/ui/activity-ribbon'
 import AILoader from '@/ui/ai-loader'
 import {
   Badge,
+  Button,
   ErrorNotice,
   LINK,
   Page,
@@ -194,6 +196,7 @@ export function DashboardScreen() {
           <Skeleton className="mx-1 mt-2 h-18 w-2/3 rounded-xl" label="Loading today's figures" />
         )
       )}
+      <GettingStarted today={day.data} />
       <section aria-label="BRAIN activity" className="grid gap-4 lg:grid-cols-2">
         <ActivityChart
           title="Simulation activity"
@@ -214,7 +217,6 @@ export function DashboardScreen() {
         level={genius.data?.geniusLevel ?? genius.data?.level}
         loading={genius.isPending}
       />
-      <GettingStarted today={day.data} />
       <WorkInFlight />
       {day.isError && <ErrorNotice error={day.error} title="Today's figures could not load" />}
 
@@ -480,6 +482,7 @@ export function DashboardScreen() {
 }
 
 function WorkInFlight() {
+  const [showDetails, setShowDetails] = useState(false)
   const liveSims = useLive((s) => s.simulations)
   const liveSync = useLive((s) => s.sync)
   const simsQuery = useQuery({
@@ -495,16 +498,7 @@ function WorkInFlight() {
   })
   const syncProgress = useQuery({
     queryKey: ['catalog', 'sync-progress'],
-    queryFn: () =>
-      http.get<{
-        status: string
-        totalMarkets: number
-        doneMarkets: number
-        currentMarket: string | null
-        elapsedSeconds: number
-        etaSeconds: number | null
-        percent: number
-      }>('/api/catalog/sync-progress'),
+    queryFn: () => http.get<CatalogSyncProgress | { status: 'IDLE' }>('/api/catalog/sync-progress'),
     refetchInterval: 2500,
   })
   const scopes = useQuery({ queryKey: ['catalog', 'scopes'], queryFn: catalog.scopes })
@@ -515,7 +509,7 @@ function WorkInFlight() {
   const runningTasks = (tasksQuery.data?.tasks ?? []).filter(
     (t) => t.status === 'RUNNING' || t.status === 'QUEUED',
   )
-  const sp = syncProgress.data
+  const sp = syncProgress.data?.status === 'IDLE' ? undefined : syncProgress.data
   const syncing = sp?.status === 'RUNNING' || liveSync?.status === 'RUNNING'
   const syncedMarketsCount = scopes.data?.length ?? 0
 
@@ -525,15 +519,21 @@ function WorkInFlight() {
       description="Live simulations, background research tasks, and catalog syncs currently active."
       className="rounded-2xl"
       actions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Badge
             tone={runningSlots > 0 || runningTasks.length > 0 || syncing ? 'profit' : 'neutral'}
           >
             {runningSlots > 0 || runningTasks.length > 0 || syncing ? 'Active' : 'Idle'}
           </Badge>
-          <Link to="/matrix" className={TILE_LINK}>
-            Simulation Matrix
-          </Link>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-expanded={showDetails}
+            aria-controls="work-in-flight-details"
+            onClick={() => setShowDetails((open) => !open)}
+          >
+            {showDetails ? 'Less details' : 'More details'}
+          </Button>
         </div>
       }
       bodyClassName="grid grid-cols-1 gap-3 p-4 sm:grid-cols-3 sm:p-5"
@@ -610,6 +610,63 @@ function WorkInFlight() {
           Open Sync
         </Link>
       </div>
+      {showDetails && (
+        <div
+          id="work-in-flight-details"
+          className="grid gap-3 rounded-xl border border-hairline p-3 sm:col-span-3 sm:grid-cols-3"
+        >
+          <section className="min-w-0">
+            <h3 className="font-medium text-ink">Simulation queue</h3>
+            <p className="text-caption text-ink-subtle">
+              {runningSlots} running · {queuedSims} queued
+            </p>
+            {simRows.length > 0 && (
+              <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto text-caption text-ink-subtle">
+                {simRows.map((simulation) => (
+                  <li key={simulation.id} className="break-words">
+                    {simulation.status} · {simulation.expression || `Simulation ${simulation.id}`}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+          <section className="min-w-0">
+            <h3 className="font-medium text-ink">Laboratory tasks</h3>
+            {runningTasks.length ? (
+              <ul className="space-y-1 text-caption text-ink-subtle">
+                {runningTasks.map((task) => (
+                  <li key={task.id} className="break-words">
+                    {task.status} · {task.expression || task.lab}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-caption text-ink-subtle">No running or queued tasks</p>
+            )}
+          </section>
+          <section className="min-w-0 text-caption text-ink-subtle">
+            <h3 className="font-medium text-ink">Catalog sync</h3>
+            {sp ? (
+              <>
+                <p>
+                  {sp.status} · {sp.doneMarkets}/{sp.totalMarkets} markets
+                  {sp.currentMarket ? ` · ${sp.currentMarket}` : ''}
+                </p>
+                {sp.currentDataset && <p className="break-words">Dataset {sp.currentDataset}</p>}
+                {Boolean(sp.marketDatasetsTotal) && (
+                  <p>
+                    {sp.marketDatasetsDone ?? 0}/{sp.marketDatasetsTotal} datasets ·{' '}
+                    {fmt.int(sp.marketFieldsFetched ?? 0)} fields fetched
+                  </p>
+                )}
+                {sp.error && <p className="break-words text-pnl-negative-text">{sp.error}</p>}
+              </>
+            ) : (
+              <p>No catalog sync in this session</p>
+            )}
+          </section>
+        </div>
+      )}
     </Panel>
   )
 }
@@ -634,7 +691,7 @@ function Hero({ name, text }: { name?: string | null | undefined; text?: string 
     .trim()
 
   return (
-    <header className="flex flex-wrap items-center justify-between alpha-welcome gap-4 rounded-xl border border-hairline px-4 py-4 sm:px-5">
+    <header className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-hairline bg-surface-1 px-5 py-4">
       <div className="flex flex-col gap-1">
         <h1 className="text-balance text-2xl font-semibold text-ink sm:text-[28px] sm:leading-tight">
           {name ? `Welcome, ${name}` : 'Welcome'}

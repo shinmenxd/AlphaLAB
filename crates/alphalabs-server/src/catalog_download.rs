@@ -9,6 +9,7 @@ use super::{
 const FIELD_API: &str = "application/json;version=3.0";
 const DATASET_API: &str = "application/json;version=2.0";
 const PAGE_SIZE: usize = 50;
+const BULK_FIELD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +31,12 @@ pub(super) async fn start(
             "Sign in to BRAIN to sync",
         ));
     }
+    if let Some(seconds) = state.brain.cooldown_remaining_secs().await {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("BRAIN is rate limiting catalog requests. Try again in {seconds} seconds."),
+        ));
+    }
 
     let id = state
         .next_task_id
@@ -48,14 +55,16 @@ pub(super) async fn start(
     let run = json!({
         "id": id, "status": "RUNNING", "all": true, "label": label, "datasetId": selected_dataset,
         "region": if agnostic { "ALL" } else { "" }, "instrumentType": "EQUITY",
-        "delay": 0, "universe": "", "phase": "datasets",
+        "delay": 0, "universe": "", "phase": "discovering",
         "startedAt": chrono::Utc::now().to_rfc3339(), "finishedAt": null,
         "fraction": 0, "percent": 0, "elapsedSeconds": 0, "etaSeconds": null,
         "totalMarkets": 0, "doneMarkets": 0, "scopesTotal": 0, "scopesDone": 0,
         "fieldsSynced": 0, "datasetsSynced": 0,
-        "currentMarket": null, "markets": [], "error": null
+        "currentMarket": null, "currentDataset": null, "marketDatasetsDone": 0,
+        "marketDatasetsTotal": 0, "marketFieldsFetched": 0, "markets": [], "error": null
     });
     {
+        let mut cancelled = state.sync_cancelled.write().await;
         let mut progress = state.sync_progress.write().await;
         if progress
             .as_ref()
@@ -66,7 +75,7 @@ pub(super) async fn start(
                 "A catalog sync is already running",
             ));
         }
-        *state.sync_cancelled.write().await = false;
+        *cancelled = false;
         *progress = Some(run.clone());
     }
     state.engine.emit("sync", run.clone());
@@ -105,19 +114,57 @@ async fn download(state: &AppState, agnostic: bool, selection: Option<Selection>
                 .collect();
             let total = markets.len();
             let mut rows = offered_market_rows(&markets);
+            let mut resume = false;
+            // Continue a partial download from the committed market snapshots.
+            // When the catalog is already complete, a full sync refreshes it.
+            if selection.is_none()
+                && let Ok(cached) = super::catalog::markets(state.db.pool()).await
+            {
+                let completed: Vec<_> = rows
+                    .iter()
+                    .map(|row| cached.iter().find(|market| completed_market(market, row)))
+                    .collect();
+                resume = completed.iter().any(Option::is_none);
+                if resume {
+                    rows = rows
+                        .into_iter()
+                        .zip(completed)
+                        .map(|(row, cached)| cached.cloned().unwrap_or(row))
+                        .collect();
+                    done = rows
+                        .iter()
+                        .filter(|market| market["state"] == "done")
+                        .count();
+                }
+            }
             run["totalMarkets"] = json!(total);
             run["scopesTotal"] = json!(total);
+            run["doneMarkets"] = json!(done);
+            run["scopesDone"] = json!(done);
+            if total > 0 {
+                run["fraction"] = json!(done as f64 / total as f64);
+                run["percent"] = json!(100 * done / total);
+            }
             if total == 0 {
                 failures
                     .push("BRAIN does not offer the selected market for this account".to_owned());
             }
             for (index, (region, delay, universe)) in markets.into_iter().enumerate() {
+                if resume && rows[index]["state"] == "done" {
+                    continue;
+                }
                 if *state.sync_cancelled.read().await {
                     break;
                 }
                 let label = format!("{region} D{delay} {universe}");
                 rows[index]["state"] = json!("fetching");
                 run["currentMarket"] = json!(label);
+                run["phase"] = json!("datasets");
+                run["currentDataset"] = Value::Null;
+                run["marketDatasetsDone"] = json!(0);
+                run["marketDatasetsTotal"] = json!(0);
+                run["marketFieldsFetched"] = json!(0);
+                run["elapsedSeconds"] = json!(started.elapsed().as_secs());
                 run["markets"] = json!(rows);
                 publish(state, &run).await;
 
@@ -127,7 +174,7 @@ async fn download(state: &AppState, agnostic: bool, selection: Option<Selection>
                         .await
                         .map(|fields| (1, fields))
                 } else {
-                    download_market(state, &region, delay, &universe, &mut row).await
+                    download_market(state, &region, delay, &universe, &mut row, &mut run).await
                 };
                 match outcome {
                     Ok((datasets, fields)) => {
@@ -188,6 +235,7 @@ async fn download(state: &AppState, agnostic: bool, selection: Option<Selection>
     run["status"] = json!(status);
     run["error"] = json!(error);
     run["currentMarket"] = Value::Null;
+    run["currentDataset"] = Value::Null;
     run["finishedAt"] = json!(chrono::Utc::now().to_rfc3339());
     run["elapsedSeconds"] = json!(started.elapsed().as_secs());
 
@@ -215,6 +263,12 @@ async fn download(state: &AppState, agnostic: bool, selection: Option<Selection>
         .await;
     drop(cancellation);
     publish(state, &run).await;
+}
+
+pub(super) fn completed_market(stored: &Value, offered: &Value) -> bool {
+    stored["state"] == "done"
+        && stored["complete"] == true
+        && super::same_catalog_market(stored, offered)
 }
 
 fn market_query(region: &str, delay: i64, universe: &str) -> anyhow::Result<String> {
@@ -401,10 +455,14 @@ async fn download_market(
     delay: i64,
     universe: &str,
     market: &mut Value,
+    run: &mut Value,
 ) -> anyhow::Result<(usize, usize)> {
     let query = market_query(region, delay, universe)?;
     let mut datasets = list_datasets(state, region, delay, universe).await?;
-    let mut fields = read_market_fields(state, &query, region, &datasets).await?;
+    run["phase"] = json!("fields");
+    run["marketDatasetsTotal"] = json!(datasets.len());
+    publish(state, run).await;
+    let mut fields = read_market_fields(state, &query, region, &datasets, run).await?;
 
     if *state.sync_cancelled.read().await {
         anyhow::bail!("Sync cancelled");
@@ -424,14 +482,23 @@ async fn download_market(
         .filter_map(|dataset| Some((dataset["id"].as_str()?, dataset)))
         .collect();
 
-    seen.clear();
-    for field in &mut fields {
+    let mut unique_fields: Vec<Value> = Vec::with_capacity(fields.len());
+    let mut by_id = std::collections::HashMap::<String, usize>::new();
+    for field in fields.drain(..) {
         let Some(id) = field["id"].as_str() else {
             anyhow::bail!("BRAIN returned a field without an ID");
         };
-        if !seen.insert(id.to_owned()) {
-            anyhow::bail!("Duplicate field ID from BRAIN: {id}");
+        if let Some(index) = by_id.get(id).copied() {
+            if field_rank(&field) < field_rank(&unique_fields[index]) {
+                unique_fields[index] = field;
+            }
+        } else {
+            by_id.insert(id.to_owned(), unique_fields.len());
+            unique_fields.push(field);
         }
+    }
+    let mut fields = unique_fields;
+    for field in &mut fields {
         let mut mapped = map_brain_field(field);
         set_scope(&mut mapped, region, delay, universe);
         if let Some(dataset) = mapped["dataset_id"]
@@ -451,6 +518,10 @@ async fn download_market(
     if *cancellation {
         anyhow::bail!("Sync cancelled");
     }
+    run["phase"] = json!("saving");
+    run["marketDatasetsDone"] = json!(datasets.len());
+    run["marketFieldsFetched"] = json!(fields.len());
+    publish(state, run).await;
     state
         .sync
         .replace_catalog_market(market, &datasets, &fields)
@@ -461,44 +532,54 @@ async fn download_market(
     Ok((datasets.len(), fields.len()))
 }
 
-/// The whole-market response can exceed BRAIN's gateway deadline.
+fn field_rank(field: &Value) -> u8 {
+    match field["type"].as_str() {
+        Some("MATRIX") => 0,
+        Some("VECTOR") => 1,
+        Some("GROUP") => 2,
+        _ => 3,
+    }
+}
+
+/// Give large whole-market responses time to finish before switching to dataset requests.
 async fn read_market_fields(
     state: &AppState,
     query: &str,
     region: &str,
     datasets: &[Value],
+    run: &mut Value,
 ) -> anyhow::Result<Vec<Value>> {
     if region != "ALL" {
         let path = format!("/data-fields?{query}");
-        let whole = state.brain.versioned_json(
-            reqwest::Method::GET,
-            &path,
-            FIELD_API,
-            Duration::from_secs(32),
-        );
-        match tokio::time::timeout(Duration::from_secs(35), whole).await {
-            Ok(Ok(body)) => match catalog_rows(body) {
-                Ok(rows) if bulk_fields_cover_datasets(&rows, datasets) => return Ok(rows),
+        let whole =
+            state
+                .brain
+                .versioned_json(reqwest::Method::GET, &path, FIELD_API, BULK_FIELD_TIMEOUT);
+        match whole.await {
+            Ok(body) => match catalog_rows(body) {
+                Ok(rows)
+                    if !rows.is_empty()
+                        && (rows.len() != 10_000
+                            || bulk_fields_cover_datasets(&rows, datasets)) =>
+                {
+                    return Ok(rows);
+                }
                 Ok(_) | Err(_) => tracing::warn!(
                     region,
                     "BRAIN bulk catalog was incomplete; checking datasets individually"
                 ),
             },
-            Ok(Err(error @ (AppError::Unauthorized(_) | AppError::RateLimited { .. }))) => {
+            Err(error @ (AppError::Unauthorized(_) | AppError::RateLimited { .. })) => {
                 return Err(error.into());
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 tracing::warn!(region, %error, "BRAIN bulk catalog failed; checking datasets individually")
             }
-            Err(_) => tracing::warn!(
-                region,
-                "BRAIN bulk catalog timed out; checking datasets individually"
-            ),
         }
     }
 
     let mut fields = Vec::new();
-    for dataset in datasets {
+    for (index, dataset) in datasets.iter().enumerate() {
         let id = dataset["id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -506,13 +587,18 @@ async fn read_market_fields(
         if *state.sync_cancelled.read().await {
             anyhow::bail!("Sync cancelled");
         }
+        run["currentDataset"] = json!(id);
+        publish(state, run).await;
         let rows = if region == "ALL" {
             dataset_fields(state, query, id, true).await?
         } else {
             recover_dataset_fields(state, query, id, dataset).await?
         };
         fields.extend(rows);
+        run["marketDatasetsDone"] = json!(index + 1);
+        run["marketFieldsFetched"] = json!(fields.len());
     }
+    run["currentDataset"] = Value::Null;
     Ok(fields)
 }
 
@@ -621,6 +707,20 @@ fn catalog_rows(body: Value) -> anyhow::Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_skips_only_complete_snapshots_for_the_same_market() {
+        let offered = json!({"region": "USA", "delay": 1, "universe": "TOP3000"});
+        let mut stored = offered.clone();
+        stored["state"] = json!("done");
+        stored["complete"] = json!(true);
+        assert!(completed_market(&stored, &offered));
+        stored["complete"] = json!(false);
+        assert!(!completed_market(&stored, &offered));
+        stored["complete"] = json!(true);
+        stored["delay"] = json!(0);
+        assert!(!completed_market(&stored, &offered));
+    }
 
     #[test]
     fn bulk_field_validation_rejects_a_truncated_dataset() {
