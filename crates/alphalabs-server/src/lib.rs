@@ -11494,7 +11494,7 @@ mod tests {
                 .as_str()
                 .is_some_and(|id| id.starts_with("alphas-sync"))
         );
-        assert!(val["since"].is_string());
+        assert!(val["since"].is_null());
     }
 
     #[test]

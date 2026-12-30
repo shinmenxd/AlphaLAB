@@ -75,11 +75,7 @@ function CompetitionCard({ competition: c }: { competition: Competition }) {
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
           <Metric boxed label="Ends" value={fmt.date(c.endDate)} />
           <Metric boxed label="Days Left" value={left === null ? '—' : fmt.int(left)} />
-          <Metric
-            boxed
-            label="Your Rank"
-            value={rank ? `#${fmt.int(rank)}` : '—'}
-          />
+          <Metric boxed label="Your Rank" value={rank ? `#${fmt.int(rank)}` : '—'} />
           <Metric boxed label="Your Alphas" value={fmt.int(c.standing?.alphas)} />
         </div>
         {cac && (
@@ -87,7 +83,11 @@ function CompetitionCard({ competition: c }: { competition: Competition }) {
             <h3 className="text-title">Official BRAIN leaderboard</h3>
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
               <Metric boxed label="Merged PnL" value={cac.mergedPnl?.toLocaleString() ?? 'N/A'} />
-              <Metric boxed label="BC Combo IR · as returned" value={cac.beforeCostIr?.toString() ?? 'N/A'} />
+              <Metric
+                boxed
+                label="BC Combo IR · as returned"
+                value={cac.beforeCostIr?.toString() ?? 'N/A'}
+              />
               <Metric boxed label="OS AC Combo IR" value="Unavailable" />
             </div>
           </section>

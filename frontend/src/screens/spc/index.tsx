@@ -357,18 +357,29 @@ export function SpcScreen() {
             />
           </label>
         </div>
-        <label className="grid gap-1">
+        <label htmlFor="spc-prompt" className="grid gap-1">
           Prompt text <span className="text-ink-subtle">{[...prompt].length} characters</span>
-          <Textarea rows={7} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          <Textarea
+            id="spc-prompt"
+            rows={7}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+          />
         </label>
         <div className="grid gap-3 lg:grid-cols-2">
-          <label className="grid gap-1">
+          <label htmlFor="spc-predictions" className="grid gap-1">
             Exact prediction JSON
-            <Textarea rows={7} value={sample} onChange={(e) => setSample(e.target.value)} />
+            <Textarea
+              id="spc-predictions"
+              rows={7}
+              value={sample}
+              onChange={(e) => setSample(e.target.value)}
+            />
           </label>
-          <label className="grid gap-1">
+          <label htmlFor="spc-reference" className="grid gap-1">
             Permitted equity reference JSON
             <Textarea
+              id="spc-reference"
               rows={7}
               value={reference}
               onChange={(e) => setReference(e.target.value)}
