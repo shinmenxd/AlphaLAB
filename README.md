@@ -1,6 +1,6 @@
 # AlphaLAB
 
-AlphaLAB is a local research workspace for WorldQuant BRAIN. Use it to browse data fields, try alpha ideas, track simulations, and review results in one place. It runs on Windows, macOS, Linux, and Android.
+AlphaLAB is a local research workspace for WorldQuant BRAIN. Start with a data field, an existing alpha, or a research question. From there, you can draft an expression, run it through a lab, and review the results before deciding whether to submit. AlphaLAB runs on Windows, macOS, Linux, and Android.
 
 [Download AlphaLAB](https://github.com/shinmenxd/AlphaLAB/releases/latest) · [Release notes](CHANGELOG.md) · [SPC Lab guide](SPC-LAB.md)
 
@@ -24,6 +24,16 @@ Open AlphaLAB and sign in with your BRAIN account. Go to **Sync Datasets** to do
 - **Review alphas.** Import all submitted alphas and up to 20,000 recent unsubmitted alphas. Inspect expressions, BRAIN checks, and available PnL. Decision Maker accepts a Signal ID and compares it with local alternatives under the same market settings. Alpha submissions require confirmation.
 - **Analyze a portfolio.** Filter submitted alphas and inspect their historical PnL and correlations. Independently calculated estimates are labeled separately from official BRAIN metrics.
 - **Research SPC prompts.** Generate and test research prompts with a configured model, validate predictions against an imported equity reference, and export a package for manual review. [Read the SPC Lab guide](SPC-LAB.md).
+
+### Decision Maker
+
+Open **Decision Maker** from the sidebar and paste a Signal ID. AlphaLAB shows the reported Sharpe and fitness figures, available PnL, and BRAIN submission checks. The recommendation explains what passed, what failed, and what still needs evidence. When comparable signals are available, it suggests candidates from the same market and explains the trade-off it used to rank them.
+
+### Alpha Chatbox
+
+Use **Alpha Chatbox** to work through a hypothesis or turn a prompt into a FastExpr draft. For example, ask for a mean-reversion idea using a field you've already synced. Review the proposed expression and market settings, then hand the draft to the Laboratory to edit and run. Connect a model through **LLM Integration**.
+
+![Alpha Chatbox with its conversation view and model selector](docs/screenshots/alpha-chatbox.png)
 
 ## A look inside
 
