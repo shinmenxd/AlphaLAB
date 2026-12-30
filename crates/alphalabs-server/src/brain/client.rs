@@ -561,6 +561,11 @@ impl BrainClient {
     /// One attempt, no retry loop: the engine owns backoff so it can honour
     /// `Retry-After` and surface quota pauses instead of hiding them.
     /// A single silent re-auth is still attempted on 401.
+    pub(crate) async fn submit_alpha(&self, alpha_id: &str) -> Result<BrainHttpResponse, AppError> {
+        self.raw_request(Method::POST, &format!("/alphas/{alpha_id}/submit"), None)
+            .await
+    }
+
     async fn raw_request(
         &self,
         method: Method,

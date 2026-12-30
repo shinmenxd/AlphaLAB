@@ -23,7 +23,6 @@ import { useRefetchOn } from '@/lib/ws'
 import { PyramidsScreen } from '@/screens/pyramids'
 import { labTasks } from '@/screens/tasks/api'
 import { ActivityRibbon, type ActivityRibbonPoint } from '@/ui/activity-ribbon'
-import AILoader from '@/ui/ai-loader'
 import {
   Badge,
   Button,
@@ -516,7 +515,6 @@ function WorkInFlight() {
   return (
     <Panel
       title="Work in Flight"
-      description="Live simulations, background research tasks, and catalog syncs currently active."
       className="rounded-2xl"
       actions={
         <div className="flex flex-wrap items-center gap-2">
@@ -536,84 +534,64 @@ function WorkInFlight() {
           </Button>
         </div>
       }
-      bodyClassName="grid grid-cols-1 gap-3 p-4 sm:grid-cols-3 sm:p-5"
+      bodyClassName="p-0"
     >
-      <div className="flex flex-col justify-between gap-2 rounded-xl border border-hairline bg-surface-2 px-3.5 py-3">
-        <div className="flex items-center justify-between gap-2 text-caption font-medium text-ink-subtle">
-          <span>BRAIN Simulations</span>
-          <ActivityIcon className="size-3.5 text-primary" aria-hidden />
-        </div>
-        <div className="flex items-baseline gap-2">
-          <span className="num text-xl font-semibold text-ink">{fmt.int(runningSlots)}</span>
-          <span className="text-caption text-ink-subtle">
-            running · <span className="num text-ink">{fmt.int(queuedSims)}</span> queued
+      <ul className="divide-y divide-hairline">
+        <li className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3">
+          <span className="flex min-w-40 items-center gap-2 font-medium">
+            <ActivityIcon className="size-4 text-primary" aria-hidden />
+            Simulations
           </span>
-        </div>
-        <Link to="/matrix" className={cn(TILE_LINK, 'w-fit text-[11px]')}>
-          Inspect slots
-        </Link>
-      </div>
-
-      <div className="flex flex-col justify-between gap-2 rounded-xl border border-hairline bg-surface-2 px-3.5 py-3">
-        <div className="flex items-center justify-between gap-2 text-caption font-medium text-ink-subtle">
-          <span>Lab Tasks</span>
-          <CpuIcon className="size-3.5 text-primary" aria-hidden />
-        </div>
-        {runningTasks.length > 0 ? (
-          <div className="flex flex-col gap-1">
-            <AILoader
-              variant="dots"
-              label={`${runningTasks.length} ${runningTasks.length === 1 ? 'task' : 'tasks'} in queue`}
-              showElapsed
+          <span className="flex-1 text-body-compact text-ink-subtle">
+            {fmt.int(runningSlots)} running · {fmt.int(queuedSims)} queued
+          </span>
+          <Link to="/matrix" className={TILE_LINK}>
+            View queue
+          </Link>
+        </li>
+        <li className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3">
+          <span className="flex min-w-40 items-center gap-2 font-medium">
+            <CpuIcon className="size-4 text-primary" aria-hidden />
+            Laboratory tasks
+          </span>
+          <span className="flex-1 text-body-compact text-ink-subtle">
+            {fmt.int(runningTasks.length)} running or queued
+          </span>
+          <Link to="/tasks" className={TILE_LINK}>
+            View tasks
+          </Link>
+        </li>
+        <li className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-3">
+          <span className="flex min-w-40 items-center gap-2 font-medium">
+            <LayersIcon className="size-4 text-primary" aria-hidden />
+            Catalog sync
+          </span>
+          <span className="flex-1 text-body-compact text-ink-subtle">
+            {syncing && sp ? (
+              <>
+                {sp.doneMarkets}/{sp.totalMarkets} markets ·{' '}
+                {sp.currentMarket ?? 'Discovering markets'}
+              </>
+            ) : (
+              <>{fmt.int(syncedMarketsCount)} markets synced</>
+            )}
+          </span>
+          <Link to="/sync" className={TILE_LINK}>
+            View sync
+          </Link>
+          {syncing && sp && sp.totalMarkets > 0 && (
+            <Progress
+              value={sp.doneMarkets / sp.totalMarkets}
+              className="basis-full"
+              label="Catalog sync progress"
             />
-            <span className="truncate text-[11px] text-ink-subtle">
-              {runningTasks[0]?.expression ?? runningTasks[0]?.lab ?? 'Running task'}
-            </span>
-          </div>
-        ) : (
-          <div className="flex items-baseline gap-2">
-            <span className="num text-xl font-semibold text-ink">0</span>
-            <span className="text-caption text-ink-subtle">tasks running</span>
-          </div>
-        )}
-        <Link to="/tasks" className={cn(TILE_LINK, 'w-fit text-[11px]')}>
-          Open Tasks
-        </Link>
-      </div>
-
-      <div className="flex flex-col justify-between gap-2 rounded-xl border border-hairline bg-surface-2 px-3.5 py-3">
-        <div className="flex items-center justify-between gap-2 text-caption font-medium text-ink-subtle">
-          <span>Catalog &amp; Alpha Sync</span>
-          <LayersIcon className="size-3.5 text-primary" aria-hidden />
-        </div>
-        {syncing && sp ? (
-          <div className="flex flex-col gap-1.5">
-            <AILoader
-              variant="bar"
-              label={`Syncing ${sp.currentMarket ?? 'catalog'}`}
-              showElapsed
-            />
-            <span className="num text-[11px] text-ink-subtle">
-              {sp.doneMarkets}/{sp.totalMarkets} markets · {sp.percent}%
-              {sp.etaSeconds != null ? ` · ETA ~${fmt.duration(sp.etaSeconds)}` : ''}
-            </span>
-          </div>
-        ) : (
-          <div className="flex items-baseline gap-2">
-            <span className="num text-xl font-semibold text-ink">
-              {fmt.int(syncedMarketsCount)}
-            </span>
-            <span className="text-caption text-ink-subtle">markets synced</span>
-          </div>
-        )}
-        <Link to="/sync" className={cn(TILE_LINK, 'w-fit text-[11px]')}>
-          Open Sync
-        </Link>
-      </div>
+          )}
+        </li>
+      </ul>
       {showDetails && (
         <div
           id="work-in-flight-details"
-          className="grid gap-3 rounded-xl border border-hairline p-3 sm:col-span-3 sm:grid-cols-3"
+          className="grid divide-y divide-hairline border-t border-hairline [&>section]:px-4 [&>section]:py-3"
         >
           <section className="min-w-0">
             <h3 className="font-medium text-ink">Simulation queue</h3>

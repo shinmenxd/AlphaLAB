@@ -53,10 +53,15 @@ export type VaultOverview = Schemas['VaultOverview'] & {
 export type AlphaRow = Schemas['AlphaRow']
 export type AlphaPage = Schemas['AlphaPage']
 export type AlphaSettings = Schemas['AlphaSettings']
-export type AlphaDetail = Omit<Schemas['AlphaDetail'], 'checks'> & { checks: AlphaCheck[] }
-export type AlphaPnl = Schemas['AlphaPnl']
-export type SubmittableAlpha = Omit<Schemas['SubmittableAlpha'], 'checks'> & {
+export type AlphaDetail = Omit<Schemas['AlphaDetail'], 'checks'> & {
   checks: AlphaCheck[]
+  status?: string | null
+}
+export type AlphaPnl = Schemas['AlphaPnl']
+export type SubmittableAlpha = Omit<Schemas['SubmittableAlpha'], 'checks' | 'settings'> & {
+  checks: AlphaCheck[]
+  type?: string | null
+  settings: Schemas['SubmittableAlpha']['settings'] & { instrumentType?: string }
 }
 export type SubmittableResponse = Omit<
   Schemas['SubmittableResponse'],
@@ -99,6 +104,8 @@ export const pool = {
     http.get<AlphaDetail>(`/api/vault/alphas/${encodeURIComponent(alphaId)}/detail`),
   pnl: (alphaId: string) =>
     http.get<AlphaPnl>(`/api/vault/alphas/${encodeURIComponent(alphaId)}/pnl`),
+  submit: (alphaId: string) =>
+    http.post<{ message: string }>(`/api/alphas/${encodeURIComponent(alphaId)}/submit`, {}),
   submittable: (scope: Scope, limit = 200, implausible = false) =>
     http.get<SubmittableResponse>(
       `/api/vault/submittable${qs({ region: scope.region, delay: scope.delay, universe: scope.universe, instrument_type: scope.instrumentType, limit, implausible: implausible || undefined })}`,

@@ -458,11 +458,27 @@ async fn download_market(
     run: &mut Value,
 ) -> anyhow::Result<(usize, usize)> {
     let query = market_query(region, delay, universe)?;
-    let mut datasets = list_datasets(state, region, delay, universe).await?;
+    run["phase"] = json!("fields");
+    if region == "ALL" {
+        run["phase"] = json!("datasets");
+    }
+    publish(state, run).await;
+    let (mut datasets, bulk) = tokio::try_join!(
+        list_datasets(state, region, delay, universe),
+        fetch_bulk_market_fields(state, &query, region),
+    )?;
     run["phase"] = json!("fields");
     run["marketDatasetsTotal"] = json!(datasets.len());
     publish(state, run).await;
-    let mut fields = read_market_fields(state, &query, region, &datasets, run).await?;
+    let mut fields = match bulk {
+        Some(rows)
+            if !rows.is_empty()
+                && (rows.len() != 10_000 || bulk_fields_cover_datasets(&rows, &datasets)) =>
+        {
+            rows
+        }
+        _ => read_market_fields(state, &query, region, &datasets, run).await?,
+    };
 
     if *state.sync_cancelled.read().await {
         anyhow::bail!("Sync cancelled");
@@ -541,14 +557,12 @@ fn field_rank(field: &Value) -> u8 {
     }
 }
 
-/// Give large whole-market responses time to finish before switching to dataset requests.
-async fn read_market_fields(
+/// Fetch market fields while the independent dataset metadata request is in flight.
+async fn fetch_bulk_market_fields(
     state: &AppState,
     query: &str,
     region: &str,
-    datasets: &[Value],
-    run: &mut Value,
-) -> anyhow::Result<Vec<Value>> {
+) -> anyhow::Result<Option<Vec<Value>>> {
     if region != "ALL" {
         let path = format!("/data-fields?{query}");
         let whole =
@@ -557,14 +571,8 @@ async fn read_market_fields(
                 .versioned_json(reqwest::Method::GET, &path, FIELD_API, BULK_FIELD_TIMEOUT);
         match whole.await {
             Ok(body) => match catalog_rows(body) {
-                Ok(rows)
-                    if !rows.is_empty()
-                        && (rows.len() != 10_000
-                            || bulk_fields_cover_datasets(&rows, datasets)) =>
-                {
-                    return Ok(rows);
-                }
-                Ok(_) | Err(_) => tracing::warn!(
+                Ok(rows) => return Ok(Some(rows)),
+                Err(_) => tracing::warn!(
                     region,
                     "BRAIN bulk catalog was incomplete; checking datasets individually"
                 ),
@@ -577,7 +585,16 @@ async fn read_market_fields(
             }
         }
     }
+    Ok(None)
+}
 
+async fn read_market_fields(
+    state: &AppState,
+    query: &str,
+    region: &str,
+    datasets: &[Value],
+    run: &mut Value,
+) -> anyhow::Result<Vec<Value>> {
     let mut fields = Vec::new();
     for (index, dataset) in datasets.iter().enumerate() {
         let id = dataset["id"]

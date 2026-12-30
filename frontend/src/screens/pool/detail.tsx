@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { MaximizeIcon } from 'lucide-react'
 import { useState } from 'react'
@@ -18,7 +18,7 @@ import {
   Notice,
   Skeleton,
 } from '@/ui/kit'
-import { Sheet, SheetSteps } from '@/ui/overlay'
+import { Confirm, Sheet, SheetSteps } from '@/ui/overlay'
 import {
   AlphaActionsMenu,
   AstInspector,
@@ -108,6 +108,8 @@ function Body({ alphaId }: { alphaId: string }) {
     retry: false,
   })
   const [kinds, setKinds] = useState<Kind[]>([])
+  const [confirmSubmit, setConfirmSubmit] = useState(false)
+  const submit = useMutation({ mutationFn: () => pool.submit(alphaId) })
   const flip = useFlipSign()
 
   if (detail.isPending) return <Skeleton className="h-60" />
@@ -126,11 +128,39 @@ function Body({ alphaId }: { alphaId: string }) {
           <MaximizeIcon aria-hidden />
           Open Full Page
         </Button>
-        <OpenInBrain url={d.brainUrl} />
+        <OpenInBrain
+          url={d.brainUrl}
+          label={d.status === 'UNSUBMITTED' ? 'Review submission in BRAIN' : 'Open in BRAIN'}
+        />
+        {d.status === 'UNSUBMITTED' && (
+          <Button
+            size="sm"
+            disabled={submit.isPending || submit.isSuccess || submit.isError}
+            onClick={() => setConfirmSubmit(true)}
+          >
+            Submit Alpha
+          </Button>
+        )}
+        <Confirm
+          open={confirmSubmit}
+          onOpenChange={setConfirmSubmit}
+          title={`Submit Alpha ${alphaId} to BRAIN?`}
+          confirmLabel="Submit Alpha"
+          onConfirm={() => {
+            setConfirmSubmit(false)
+            submit.mutate()
+          }}
+        >
+          BRAIN will evaluate this submission for your account.
+        </Confirm>
         <RecheckButton alphaId={d.alphaId} />
         <AlphaActionsMenu alphaId={d.alphaId} {...flip.offer(d.alphaId, d.sharpe)} />
         {flip.dialog}
       </div>
+      {submit.data && <Notice tone="warn">{submit.data.message}</Notice>}
+      {submit.isError && (
+        <ErrorNotice error={submit.error} title="Submission could not be confirmed" />
+      )}
 
       <PnlSection alphaId={d.alphaId} />
 

@@ -78,6 +78,12 @@ export const NAV = [
     tabs: TOOL_TABS,
   },
   {
+    to: '/spc',
+    group: 'Laboratory',
+    label: 'SPC Lab',
+    icon: FlaskConicalIcon,
+  },
+  {
     to: '/sandbox',
     group: 'Laboratory',
     label: 'Alpha Chatbox',
@@ -95,6 +101,12 @@ export const NAV = [
     label: 'Alphas',
     icon: CandlestickChartIcon,
     tabs: POOL_TABS,
+  },
+  {
+    to: '/decision-maker',
+    group: 'Results',
+    label: 'Decision Maker',
+    icon: TargetIcon,
   },
   {
     to: '/portfolio',

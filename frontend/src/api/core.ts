@@ -28,10 +28,10 @@ export const preferences = {
   put: (body: Preferences) => http.put<Preferences>('/api/preferences', body),
 }
 
-export type Competition = Schemas['Competition']
+export type Competition = Schemas['Competition'] & { leaderboard?: Record<string, unknown> | null }
 
 export const competitions = {
-  list: () => http.get<Schemas['Competitions']>('/api/competitions'),
+  list: () => http.get<{ competitions: Competition[] }>('/api/competitions'),
 }
 
 export const today = {

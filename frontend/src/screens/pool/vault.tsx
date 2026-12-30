@@ -18,12 +18,8 @@ export function SyncAlphasButton() {
   const [open, setOpen] = useState(false)
   const sync = useMutation({
     mutationFn: pool.sync,
-    onSuccess: (r) => {
-      toast.success(
-        r.since
-          ? `Syncing Alphas created since ${fmt.date(r.since)} from BRAIN`
-          : 'Syncing every Alpha from BRAIN',
-      )
+    onSuccess: () => {
+      toast.success('Refreshing the local Alpha catalog')
       void queryClient.invalidateQueries({ queryKey: ['pool'] })
     },
     onSettled: () => setOpen(false),
@@ -45,8 +41,7 @@ export function SyncAlphasButton() {
           sync.mutate()
         }}
       >
-        Imports the Alphas created since the last sync, reading only the Alpha list. Runs in the
-        background and spends no simulations.
+        Imports all submitted Alphas and up to 20,000 recent unsubmitted Alphas in the background.
       </Confirm>
     </>
   )
@@ -81,10 +76,14 @@ export function AlphaCounts() {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {brain.data ? (
           <>
-            <Metric boxed label="Unsubmitted" value={fmt.int(brain.data['unsubmitted'] ?? 0)} />
             <Metric
               boxed
-              label="Submitted"
+              label="Unsubmitted on BRAIN"
+              value={fmt.int(brain.data['unsubmitted'] ?? 0)}
+            />
+            <Metric
+              boxed
+              label="Submitted on BRAIN"
               value={fmt.int(
                 brain.data['submitted'] ??
                   (brain.data['active'] ?? 0) + (brain.data['decommissioned'] ?? 0),

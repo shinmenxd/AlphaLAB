@@ -181,6 +181,10 @@ fn main() {
                 .visible(false)
                 .background_color(tauri::window::Color(0, 0, 0, 255));
 
+            if let Some(icon) = app.default_window_icon() {
+                win = win.icon(icon.clone())?;
+            }
+
             #[cfg(not(target_os = "macos"))]
             {
                 win = win.decorations(false);

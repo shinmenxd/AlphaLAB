@@ -13,6 +13,7 @@ const ENGINE_BATCHES_SQL: &str = include_str!("migrations/004_engine_batches.sql
 const LLM_SQL: &str = include_str!("migrations/005_llm.sql");
 const CHAT_DRAFTS_SQL: &str = include_str!("migrations/007_chat_drafts.sql");
 const CATALOG_SQL: &str = include_str!("migrations/006_catalog.sql");
+const SPC_SQL: &str = include_str!("migrations/008_spc.sql");
 
 #[derive(Clone)]
 pub struct Database {
@@ -75,6 +76,7 @@ impl Database {
             ("005_llm.sql", LLM_SQL),
             ("006_catalog.sql", CATALOG_SQL),
             ("007_chat_drafts.sql", CHAT_DRAFTS_SQL),
+            ("008_spc.sql", SPC_SQL),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&pool)

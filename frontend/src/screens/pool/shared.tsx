@@ -17,11 +17,11 @@ import { type AstKind, tokenizeBrainAst } from './brain-ast'
 export const checkFigure = (name: string, v: number | null | undefined) =>
   name.includes('TURNOVER') ? CORE_METRICS.turnover.show(v) : fmt.ratio(v)
 
-export function OpenInBrain({ url }: { url: string }) {
+export function OpenInBrain({ url, label = 'Open in BRAIN' }: { url: string; label?: string }) {
   return (
     <Button size="sm" onClick={() => useBrowserChoice.getState().requestOpen(url)}>
       <ExternalLinkIcon aria-hidden />
-      Open in BRAIN
+      {label}
     </Button>
   )
 }

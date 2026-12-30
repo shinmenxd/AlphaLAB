@@ -1,0 +1,6 @@
+CREATE TABLE IF NOT EXISTS spc_drafts (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    package_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

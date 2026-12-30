@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLinkIcon, RefreshCwIcon, TrophyIcon } from 'lucide-react'
 import { type Competition, competitions } from '@/api/core'
 import { PLATFORM_COMPETITIONS_URL } from '@/api/platform'
-import { fmt } from '@/lib/format'
+import { fmt, isNum } from '@/lib/format'
 import { useBrowserChoice } from '@/shell/browser-picker'
 import {
   Badge,
@@ -25,9 +25,24 @@ const DAY_MS = 86_400_000
 const daysLeft = (iso: string | null) =>
   iso ? Math.max(0, Math.ceil((new Date(iso).getTime() - Date.now()) / DAY_MS)) : null
 
+function cacLeaderboard(competition: Competition) {
+  if (competition.id !== 'CAC2026' || !competition.enrolled || !competition.leaderboard) return null
+  const official = competition.leaderboard
+  const rank = official['rank']
+  const mergedPnl = official['mergedPNL']
+  const beforeCostIr = official['isBeforeCostIR']
+  return {
+    rank: isNum(rank) && rank > 0 ? rank : null,
+    mergedPnl: isNum(mergedPnl) ? mergedPnl : null,
+    beforeCostIr: isNum(beforeCostIr) ? beforeCostIr : null,
+  }
+}
+
 function CompetitionCard({ competition: c }: { competition: Competition }) {
   const left = daysLeft(c.endDate)
   const signUpOpen = !c.enrolled && (daysLeft(c.signUpEndDate) ?? 0) > 0
+  const cac = cacLeaderboard(c)
+  const rank = cac?.rank ?? c.standing?.rank
 
   return (
     <Panel
@@ -63,10 +78,20 @@ function CompetitionCard({ competition: c }: { competition: Competition }) {
           <Metric
             boxed
             label="Your Rank"
-            value={c.standing?.rank ? `#${fmt.int(c.standing.rank)}` : '—'}
+            value={rank ? `#${fmt.int(rank)}` : '—'}
           />
           <Metric boxed label="Your Alphas" value={fmt.int(c.standing?.alphas)} />
         </div>
+        {cac && (
+          <section className="grid gap-2">
+            <h3 className="text-title">Official BRAIN leaderboard</h3>
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+              <Metric boxed label="Merged PnL" value={cac.mergedPnl?.toLocaleString() ?? 'N/A'} />
+              <Metric boxed label="BC Combo IR · as returned" value={cac.beforeCostIr?.toString() ?? 'N/A'} />
+              <Metric boxed label="OS AC Combo IR" value="Unavailable" />
+            </div>
+          </section>
+        )}
         {signUpOpen && (
           <p className="text-body text-ink-subtle">
             Sign up on BRAIN by {fmt.date(c.signUpEndDate)} for your Alphas to count. AlphaLAB never

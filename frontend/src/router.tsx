@@ -11,7 +11,7 @@ import { today } from '@/api/core'
 import { MOD } from '@/shell/desktop'
 import { Shell } from '@/shell/shell'
 import { SignIn } from '@/shell/sign-in'
-import { Button, Empty, ErrorNotice, Page, Panel } from '@/ui/kit'
+import { Button, Empty, ErrorNotice, Page, Panel, Skeleton } from '@/ui/kit'
 
 const root = createRootRoute({ component: Shell })
 
@@ -167,7 +167,19 @@ const poolIndex = createRoute({
 const poolTab = createRoute({
   getParentRoute: () => pool,
   path: '$tab',
+  beforeLoad: ({ params }) => {
+    if (params.tab === 'decision-maker') throw redirect({ to: '/decision-maker' })
+  },
   component: lazyRouteComponent(() => import('@/screens/pool'), 'PoolScreen'),
+})
+
+const decisionMaker = createRoute({
+  getParentRoute: () => root,
+  path: '/decision-maker',
+  component: lazyRouteComponent(
+    () => import('@/screens/pool/decision-maker'),
+    'DecisionMakerScreen',
+  ),
 })
 
 const alphasAlias = createRoute({
@@ -182,6 +194,12 @@ const portfolio = createRoute({
   getParentRoute: () => root,
   path: '/portfolio',
   component: lazyRouteComponent(() => import('@/screens/portfolio'), 'PortfolioScreen'),
+})
+
+const spc = createRoute({
+  getParentRoute: () => root,
+  path: '/spc',
+  component: lazyRouteComponent(() => import('@/screens/spc'), 'SpcScreen'),
 })
 
 const alpha = createRoute({
@@ -267,8 +285,10 @@ const routeTree = root.addChildren([
   goalsRoute,
   tasks.addChildren([tasksIndex, taskResults]),
   pool.addChildren([poolIndex, poolTab]),
+  decisionMaker,
   alphasAlias,
   portfolio,
+  spc,
   alpha,
   ai.addChildren([aiIndex, aiTab, aiThread]),
   pyramids,
@@ -281,7 +301,12 @@ function RouteError({ error, reset }: ErrorComponentProps) {
   return (
     <Page>
       <ErrorNotice error={error} title="This screen failed to render" />
-      <Button onClick={reset}>Try again</Button>
+      <div className="flex gap-2">
+        <Button onClick={reset}>Try again</Button>
+        <Button variant="secondary" onClick={() => window.location.reload()}>
+          Reload AlphaLAB
+        </Button>
+      </div>
     </Page>
   )
 }
@@ -301,6 +326,15 @@ function NotFound() {
 export const router = createRouter({
   routeTree,
   defaultPreload: 'intent',
+  defaultPendingMs: 150,
+  defaultPendingComponent: () => (
+    <Page>
+      <Skeleton className="h-24" label="Opening screen" />
+      <p role="status" className="text-body-compact text-ink-subtle">
+        Opening screen…
+      </p>
+    </Page>
+  ),
   defaultErrorComponent: RouteError,
   defaultNotFoundComponent: NotFound,
 })
