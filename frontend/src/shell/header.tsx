@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query'
 import { Link, useRouter, useRouterState } from '@tanstack/react-router'
-import { ArrowLeftIcon, ArrowRightIcon, ClockIcon, PauseIcon, ZapIcon } from 'lucide-react'
+import { ArrowLeftIcon, ArrowRightIcon, BellIcon, ClockIcon, PauseIcon, ZapIcon } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { simulations, today } from '@/api/core'
 import type { Today } from '@/api/types'
@@ -10,11 +10,10 @@ import { useCores, useLive } from '@/lib/live'
 import { coreBlocks } from '@/lib/matrix'
 import { useNow } from '@/lib/now'
 import { useRefetchOn } from '@/lib/ws'
-import { Tooltip } from '@/ui/overlay'
+import { Menu, Tooltip } from '@/ui/overlay'
 import { inDesktop, onMac, WindowControls } from './desktop'
-import { NAV } from './nav'
 import { pausesOf } from './pause'
-import { AccountMenu } from './sidebar'
+import { AccountMenu, SidebarToggle } from './sidebar'
 import { UpdateBadge } from './update'
 
 function HistoryNav() {
@@ -84,9 +83,6 @@ function HistoryNav() {
 }
 
 export function Header({ you }: { you: Today['you'] }) {
-  const pathname = useRouterState({ select: (s) => s.location.pathname })
-  const current = NAV.find((item) => pathname === item.to || pathname.startsWith(`${item.to}/`))
-
   return (
     <header
       data-tauri-drag-region={inDesktop ? 'deep' : undefined}
@@ -96,19 +92,15 @@ export function Header({ you }: { you: Today['you'] }) {
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-2.5 overflow-hidden">
+        <SidebarToggle />
         <HistoryNav />
-        {current && (
-          <span className="hidden min-w-0 items-center gap-2 text-[13px] text-ink-subtle 2xl:inline-flex">
-            <span className="shrink-0 text-ink-tertiary">/</span>
-            <span className="truncate font-medium text-ink">{current.label}</span>
-          </span>
-        )}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-1.5">
         <Clocks />
         <PauseChip />
         <ConnectionNotice />
         <UpdateBadge compact />
+        <NotificationBell />
         <AccountMenu you={you} />
         {inDesktop && !onMac && <WindowControls />}
       </div>
@@ -298,6 +290,46 @@ function ConnectionNotice() {
   )
 }
 
+function NotificationBell() {
+  const liveSims = useLive((s) => s.simulations)
+  const liveSync = useLive((s) => s.sync)
+  const runningCount = (liveSims ?? []).filter((s) => s.status === 'RUNNING').length
+  const queuedCount = (liveSims ?? []).filter((s) => s.status !== 'RUNNING').length
+  const syncing = liveSync?.status === 'RUNNING'
+  const hasUnread = runningCount > 0 || queuedCount > 0 || syncing
+
+  return (
+    <Menu
+      align="end"
+      trigger={
+        <button
+          type="button"
+          aria-label="Notifications"
+          className="relative flex size-7 cursor-pointer items-center justify-center rounded-full border border-hairline bg-surface-2 text-ink-muted transition-colors hover:border-hairline-strong hover:bg-surface-3 hover:text-ink"
+        >
+          <BellIcon className="size-3.5" aria-hidden />
+          {hasUnread && (
+            <span
+              aria-hidden
+              className="absolute top-1 right-1 size-1.5 rounded-full bg-status-warning"
+            />
+          )}
+        </button>
+      }
+      items={[
+        {
+          label: `Simulations: ${runningCount} running · ${queuedCount} queued`,
+          onClick: () => {},
+        },
+        {
+          label: syncing ? 'Catalog sync: Running…' : 'Catalog sync: Up to date',
+          onClick: () => {},
+        },
+      ]}
+    />
+  )
+}
+
 function Clocks() {
   const bar = useQuery({
     queryKey: ['bar'],
@@ -314,11 +346,10 @@ function Clocks() {
   const { remaining, exact } = bar.data.simulations
 
   return (
-    <div className="flex h-7 items-center gap-2 rounded-full border border-hairline bg-surface-1 px-3 text-body-compact text-ink-subtle transition-colors hover:border-hairline-strong">
+    <div className="flex h-7 items-center gap-2 rounded-full border border-hairline bg-surface-1 px-2.5 text-caption text-ink-muted transition-colors hover:border-hairline-strong">
       <Tooltip content="BRAIN Session Time To Live">
-        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <span className="inline-flex items-center gap-1 whitespace-nowrap">
           <ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />
-          <span className="max-sm:sr-only">Session</span>
           <span
             className={cn(
               'num font-medium',
@@ -329,22 +360,19 @@ function Clocks() {
           </span>
         </span>
       </Tooltip>
-      <span className="h-3 w-px bg-hairline-strong" aria-hidden />
+      <span className="h-2.5 w-px bg-hairline-strong" aria-hidden />
       <Tooltip content="Simulations Left in Today's Quota">
-        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-          <ZapIcon className="size-3.5 text-primary" aria-hidden />
+        <span className="inline-flex items-center gap-1 whitespace-nowrap">
+          <ZapIcon className="size-3 text-primary" aria-hidden />
           <span className="num font-semibold text-ink">
             {exact ? '' : '~'}
             {fmt.int(remaining)}
           </span>
-          <span className="max-sm:sr-only">left</span>
         </span>
       </Tooltip>
-      <span className="max-lg:hidden h-3 w-px bg-hairline-strong" aria-hidden />
+      <span className="max-lg:hidden h-2.5 w-px bg-hairline-strong" aria-hidden />
       <Tooltip content="Simulation Quota Reset in">
-        <span className="max-lg:hidden inline-flex items-center gap-1.5 whitespace-nowrap">
-          <ClockIcon className="size-3.5 text-ink-subtle" aria-hidden />
-          <span>Reset</span>
+        <span className="max-lg:hidden inline-flex items-center gap-1 whitespace-nowrap">
           <span className="num font-medium text-ink">
             {fmt.countdown(Math.max(0, bar.data.resetsInSeconds - elapsed))}
           </span>

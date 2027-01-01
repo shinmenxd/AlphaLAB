@@ -1,6 +1,6 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { ChartLineIcon, CopyIcon, SearchIcon } from 'lucide-react'
+import { ChartLineIcon, CopyIcon, SearchIcon, XIcon } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { errorMessage } from '@/api/http'
@@ -217,32 +217,71 @@ export function Stored({
       {market && <SeedPickBar market={market} />}
       <Panel
         title="Stored Alphas"
+        className="rounded-2xl"
         description={
           <>
-            Green rows are unsubmitted Alphas nothing BRAIN checked refuses: ready to submit, or
-            still being judged. The{' '}
+            Filter by Regular, Power Pool, or Failed checks, or open the{' '}
             <Link to="/pool/$tab" params={{ tab: 'submittable' }} className={LINK}>
               Submittable
             </Link>{' '}
-            tab picks the best of them.
+            tab for the top candidates.
           </>
         }
         bodyClassName="flex flex-col gap-4"
       >
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-full max-w-sm">
+          <div className="relative w-full sm:w-64">
             <SearchIcon
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-tertiary"
+              className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-ink-tertiary"
               aria-hidden
             />
             <Input
               aria-label="Search Alpha id, name or expression"
               placeholder="Search id, name or expression"
-              className="num pl-8"
+              className="num h-8 rounded-full pl-8"
               value={search}
               onChange={(e) => reset(setSearch)(e.target.value)}
             />
           </div>
+          {(
+            [
+              { value: 'regular', label: 'Regular' },
+              { value: 'power-pool', label: 'Power Pool' },
+              { value: 'unsubmittable', label: 'Failed' },
+            ] as const
+          ).map((tier) => {
+            const active = submittableTiers.includes(tier.value)
+            return (
+              <button
+                key={tier.value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  const next = active
+                    ? submittableTiers.filter((t) => t !== tier.value)
+                    : [...submittableTiers, tier.value]
+                  reset(setSubmittableTiers)(next)
+                }}
+                className={
+                  active
+                    ? 'inline-flex h-8 cursor-pointer items-center rounded-full border border-solid border-primary bg-primary/15 px-3 text-caption font-medium text-ink transition-colors'
+                    : 'inline-flex h-8 cursor-pointer items-center rounded-full border border-dashed border-hairline-strong bg-surface-1 px-3 text-caption font-medium text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink'
+                }
+              >
+                {tier.label}
+              </button>
+            )
+          })}
+          {submittableTiers.length > 0 && (
+            <button
+              type="button"
+              onClick={() => reset(setSubmittableTiers)([])}
+              className="inline-flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-caption text-ink-subtle transition-colors hover:bg-surface-2 hover:text-ink"
+            >
+              Reset
+              <XIcon className="size-3" aria-hidden />
+            </button>
+          )}
           {!market && (
             <Segmented
               label="Submitted"

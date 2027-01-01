@@ -8925,6 +8925,173 @@ async fn api_account_genius(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+async fn api_account_payments(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let signed_in = *state.signed_in.read().await;
+    if !signed_in {
+        return Json(json!({
+            "signedIn": false,
+            "consultantEligible": false,
+            "totalAllTime": 0.0,
+            "basePayments": [],
+            "otherPayments": []
+        }));
+    }
+
+    let uid = state
+        .user_id
+        .read()
+        .await
+        .clone()
+        .unwrap_or_else(|| "self".into());
+    let has_consultant_perm = state
+        .permissions
+        .read()
+        .await
+        .iter()
+        .any(|p| p == "CONSULTANT");
+
+    let as_num = |val: &Value| -> f64 {
+        val.as_f64()
+            .or_else(|| val.as_str().and_then(|s| s.parse::<f64>().ok()))
+            .unwrap_or(0.0)
+    };
+
+    let base_key = format!("base_payments:{uid}");
+    let mut base_val: Option<Value> = None;
+    for endpoint in [
+        "/users/self/activities/base-payment",
+        "/users/self/activities/payments",
+    ] {
+        if let Ok(v) = state.brain.get_json::<Value>(endpoint).await {
+            state.sync.cache_set_json(&base_key, &v).await;
+            base_val = Some(v);
+            break;
+        }
+    }
+    if base_val.is_none() {
+        base_val = state.sync.cache_get_json(&base_key).await;
+    }
+
+    let other_key = format!("other_payments:{uid}");
+    let mut other_val: Option<Value> = None;
+    for endpoint in [
+        "/users/self/activities/other-payment",
+        "/users/self/payments",
+    ] {
+        if let Ok(v) = state.brain.get_json::<Value>(endpoint).await {
+            state.sync.cache_set_json(&other_key, &v).await;
+            other_val = Some(v);
+            break;
+        }
+    }
+    if other_val.is_none() {
+        other_val = state.sync.cache_get_json(&other_key).await;
+    }
+
+    let mut base_payments: Vec<Value> = Vec::new();
+    let mut total_all_time = 0.0_f64;
+
+    if let Some(v) = base_val.as_ref() {
+        if let Some(total) = v["total"]["value"]
+            .as_f64()
+            .or_else(|| v["allTime"].as_f64())
+            .or_else(|| v["totalPayment"].as_f64())
+        {
+            total_all_time = total;
+        }
+        let records = v["records"]["records"]
+            .as_array()
+            .or_else(|| v["records"].as_array())
+            .or_else(|| v["results"].as_array());
+        if let Some(arr) = records {
+            for item in arr {
+                if let Some(row) = item.as_array() {
+                    let date = row.first().and_then(|d| d.as_str()).unwrap_or("");
+                    if !date.is_empty() {
+                        let regular = row.get(1).map(as_num).unwrap_or(0.0);
+                        let super_amt = row.get(2).map(as_num).unwrap_or(0.0);
+                        base_payments.push(json!({
+                            "date": &date[..date.len().min(10)],
+                            "regular": regular,
+                            "super": super_amt
+                        }));
+                    }
+                } else if let Some(obj) = item.as_object() {
+                    let date = obj
+                        .get("date")
+                        .or_else(|| obj.get("start"))
+                        .and_then(|d| d.as_str())
+                        .unwrap_or("");
+                    if !date.is_empty() {
+                        let regular = obj.get("regular").map(as_num).unwrap_or_else(|| {
+                            obj.get("amount").map(as_num).unwrap_or(0.0)
+                        });
+                        let super_amt = obj.get("super").map(as_num).unwrap_or(0.0);
+                        base_payments.push(json!({
+                            "date": &date[..date.len().min(10)],
+                            "regular": regular,
+                            "super": super_amt
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut other_payments: Vec<Value> = Vec::new();
+    if let Some(v) = other_val.as_ref() {
+        let items = v["records"]["records"]
+            .as_array()
+            .or_else(|| v["records"].as_array())
+            .or_else(|| v["results"].as_array())
+            .or_else(|| v.as_array());
+        if let Some(arr) = items {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    let title = obj
+                        .get("title")
+                        .or_else(|| obj.get("name"))
+                        .or_else(|| obj.get("description"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("Payment");
+                    let date = obj
+                        .get("date")
+                        .or_else(|| obj.get("created"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    let amount = obj
+                        .get("amount")
+                        .or_else(|| obj.get("value"))
+                        .map(as_num)
+                        .unwrap_or(0.0);
+                    other_payments.push(json!({
+                        "title": title,
+                        "date": &date[..date.len().min(10)],
+                        "amount": amount
+                    }));
+                }
+            }
+        }
+    }
+
+    if total_all_time == 0.0 && (!base_payments.is_empty() || !other_payments.is_empty()) {
+        let base_sum: f64 = base_payments
+            .iter()
+            .map(|p| as_num(&p["regular"]) + as_num(&p["super"]))
+            .sum();
+        let other_sum: f64 = other_payments.iter().map(|p| as_num(&p["amount"])).sum();
+        total_all_time = base_sum + other_sum;
+    }
+
+    Json(json!({
+        "signedIn": true,
+        "consultantEligible": has_consultant_perm || !base_payments.is_empty() || !other_payments.is_empty(),
+        "totalAllTime": (total_all_time * 100.0).round() / 100.0,
+        "basePayments": base_payments,
+        "otherPayments": other_payments
+    }))
+}
+
 async fn api_submission_performance(State(state): State<Arc<AppState>>) -> Json<Value> {
     let signed_in = *state.signed_in.read().await;
     if !signed_in {
@@ -10887,6 +11054,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/spc/library", get(spc::library).post(spc::save))
         .route("/api/spc/returns", post(spc::analyze_returns))
         .route("/api/account/genius", get(api_account_genius))
+        .route("/api/account/payments", get(api_account_payments))
         .route(
             "/api/account/submission-performance",
             get(api_submission_performance),

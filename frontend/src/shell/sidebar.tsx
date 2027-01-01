@@ -27,7 +27,7 @@ import { errorMessage } from '@/api/http'
 import { PLATFORM_URL } from '@/api/platform'
 import type { Today } from '@/api/types'
 import { cn } from '@/lib/cn'
-import { Button, Empty, Kbd } from '@/ui/kit'
+import { Empty } from '@/ui/kit'
 import { Confirm, Dialog, Menu, Tooltip } from '@/ui/overlay'
 import { inDesktop, MOD } from './desktop'
 import { AlphaLabLogo, AlphaLabMark } from './logo'
@@ -122,26 +122,18 @@ export const SIDEBAR_SHORTCUT = `${MOD}B`
 
 export function SidebarToggle() {
   const hidden = useSidebarHidden((s) => s.hidden)
-  const toggle = useSidebarHidden((s) => s.toggle)
   const label = hidden ? 'Show sidebar' : 'Hide sidebar'
   return (
-    <Tooltip
-      content={
-        <span className="flex items-center gap-2">
-          {label} <Kbd>{SIDEBAR_SHORTCUT}</Kbd>
-        </span>
-      }
+    <button
+      type="button"
+      aria-label={label}
+      aria-expanded={!hidden}
+      title={`${label} (${SIDEBAR_SHORTCUT})`}
+      onClick={() => useSidebarHidden.getState().toggle()}
+      className="inline-flex size-7 cursor-pointer items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink active:scale-95"
     >
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        aria-label={label}
-        aria-expanded={!hidden}
-        onClick={toggle}
-      >
-        <PanelLeftIcon />
-      </Button>
-    </Tooltip>
+      <PanelLeftIcon className="size-4" aria-hidden />
+    </button>
   )
 }
 
@@ -244,7 +236,7 @@ export function Sidebar({
         'relative flex h-full shrink-0 flex-col bg-canvas',
         dragWidth !== null
           ? 'select-none transition-none'
-          : 'transition-[width] duration-150 ease-out',
+          : 'transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]',
       )}
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
@@ -287,7 +279,7 @@ export function Sidebar({
         <div
           data-slot="sidebar-dock"
           className={cn(
-            'relative flex min-h-0 max-h-full flex-col rounded-r-2xl border-y border-r border-hairline bg-surface-1 shadow-custom',
+            'relative flex min-h-0 max-h-full flex-col rounded-r-2xl border-y border-r border-hairline bg-surface-1 shadow-custom transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]',
             effectiveCollapsed ? 'items-center py-2.5' : 'py-2.5',
           )}
         >
@@ -338,15 +330,19 @@ export function Sidebar({
                 {group.items.map((item) => {
                   const needsAttention =
                     ONBOARDING.includes(item.to.slice(1)) && !visited.includes(item.to.slice(1))
-                  const link = effectiveCollapsed ? (
+                  return effectiveCollapsed ? (
                     <Tooltip key={item.to} content={item.label}>
                       <Link
                         to={item.to}
                         aria-label={item.label}
-                        className="group relative flex size-9 items-center justify-center rounded-lg text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-primary/14 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--color-primary)_35%,transparent)]"
+                        className="group relative flex size-9 items-center justify-center rounded-xl border border-transparent text-[#F5F5F3] transition-all duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-surface-2 hover:text-white active:scale-95 data-[status=active]:border-white/15 data-[status=active]:bg-[#18181F] data-[status=active]:text-white"
                       >
+                        <span
+                          aria-hidden
+                          className="pointer-events-none absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-[#9D7DF2] opacity-0 transition-opacity duration-200 group-data-[status=active]:opacity-100"
+                        />
                         <item.icon
-                          className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
+                          className="size-4 shrink-0 text-[#F5F5F3] transition-colors duration-250 group-data-[status=active]:text-white"
                           aria-hidden
                         />
                         {needsAttention && (
@@ -361,11 +357,15 @@ export function Sidebar({
                     <Link
                       key={item.to}
                       to={item.to}
-                      className="group flex items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink data-[status=active]:bg-primary/14 data-[status=active]:text-ink data-[status=active]:shadow-[inset_0_0_0_1px_color-mix(in_oklab,var(--color-primary)_35%,transparent)]"
+                      className="group relative flex items-center justify-between gap-2.5 rounded-xl border border-transparent px-2.5 py-1.5 text-[13px] font-medium whitespace-nowrap text-[#F5F5F3] transition-all duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] hover:translate-x-0.5 hover:bg-surface-2 hover:text-white active:scale-[0.98] data-[status=active]:border-white/15 data-[status=active]:bg-[#18181F] data-[status=active]:text-white"
                     >
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute left-0 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-r-full bg-[#9D7DF2] opacity-0 transition-opacity duration-200 group-data-[status=active]:opacity-100"
+                      />
                       <span className="flex min-w-0 items-center gap-2.5">
                         <item.icon
-                          className="size-4 shrink-0 text-ink-subtle group-data-[status=active]:text-primary"
+                          className="size-4 shrink-0 text-[#F5F5F3] transition-colors duration-250 group-data-[status=active]:text-white"
                           aria-hidden
                         />
                         <span className="truncate">{item.label}</span>
@@ -378,7 +378,6 @@ export function Sidebar({
                       )}
                     </Link>
                   )
-                  return link
                 })}
               </div>
             ))}
@@ -406,8 +405,9 @@ export function AccountMenu({ you }: { you: Today['you'] }) {
     },
   })
 
-  const name = you.fullName ?? you.userId ?? 'Signed in'
-  const initials = name
+  const displayId = you.userId ?? you.fullName ?? 'Signed in'
+  const initialsSource = you.fullName ?? you.userId ?? 'U'
+  const initials = initialsSource
     .split(/\s+/)
     .map((part) => part[0])
     .join('')
@@ -421,14 +421,14 @@ export function AccountMenu({ you }: { you: Today['you'] }) {
         trigger={
           <button
             type="button"
-            aria-label={`Account: ${name}`}
-            className="flex h-8 cursor-pointer items-center gap-2 rounded-pill border border-hairline bg-surface-2 pr-2.5 pl-1 text-left transition-colors hover:border-hairline-strong hover:bg-surface-3 data-[popup-open]:bg-surface-4"
+            aria-label={`Account: ${displayId}`}
+            className="flex h-7 cursor-pointer items-center gap-2 rounded-pill border border-hairline bg-surface-2 pr-2.5 pl-1 text-left transition-colors hover:border-hairline-strong hover:bg-surface-3 data-[popup-open]:bg-surface-4"
           >
-            <span className="num flex size-6 shrink-0 items-center justify-center rounded-pill bg-primary text-[11px] font-semibold text-on-primary">
+            <span className="num flex size-5 shrink-0 items-center justify-center rounded-pill bg-surface-3 text-[11px] font-semibold text-ink">
               {initials}
             </span>
-            <span className="max-w-36 truncate text-caption font-medium text-ink max-sm:hidden">
-              {name}
+            <span className="num max-w-32 truncate text-caption font-medium text-ink max-sm:hidden">
+              {displayId}
             </span>
             <ChevronsUpDownIcon className="size-3.5 shrink-0 text-ink-subtle" aria-hidden />
           </button>

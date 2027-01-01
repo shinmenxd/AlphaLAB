@@ -19,7 +19,7 @@ const SHORTCUTS = [
   { path: '/sandbox', label: 'Chat' },
 ] as const
 
-const activeClass = 'bg-primary-subtle text-primary'
+const activeClass = 'bg-surface-3 text-ink'
 const inactiveClass = 'text-ink-muted hover:bg-surface-2 hover:text-ink'
 const matchesPath = (pathname: string, path: string) =>
   pathname === path || pathname.startsWith(`${path}/`)

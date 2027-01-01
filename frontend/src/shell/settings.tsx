@@ -75,32 +75,47 @@ export function SettingsDialog() {
         <BDialog.Backdrop className={BACKDROP} />
         <BDialog.Popup
           initialFocus={content}
-          className="fixed top-1/2 left-1/2 z-50 flex h-[min(40rem,calc(100vh-4rem))] w-[calc(100%-2rem)] max-w-4xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-lg border border-hairline-strong bg-surface-2 shadow-float outline-none sm:flex-row"
+          className="fixed top-1/2 left-1/2 z-50 flex h-[min(614px,calc(100dvh-32px))] w-[min(871px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-clip rounded-3xl border border-hairline-strong bg-canvas shadow-float outline-none sm:flex-row"
         >
           <nav
             aria-label="Settings sections"
-            className="flex shrink-0 flex-col gap-0.5 border-b border-hairline p-2 sm:w-56 sm:border-r sm:border-b-0"
+            className="flex shrink-0 flex-col gap-4 overflow-y-auto border-b border-hairline bg-surface-1 p-3 sm:w-56 lg:w-60 sm:border-e sm:border-b-0"
           >
-            <BDialog.Title className="px-2 pt-1 pb-2 text-caption font-medium text-ink-subtle">
+            <BDialog.Title className="px-2 pt-1 text-caption font-medium text-ink-subtle">
               Settings
             </BDialog.Title>
-            {SECTIONS.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                aria-current={s.id === section ? 'true' : undefined}
-                onClick={() => setSection(s.id)}
-                className="flex h-8 items-center gap-3 rounded-md px-2 text-left text-body text-ink-muted transition-colors hover:bg-surface-3 hover:text-ink aria-[current=true]:bg-surface-4 aria-[current=true]:font-medium aria-[current=true]:text-ink"
-              >
-                <s.icon className="size-4 shrink-0" aria-hidden />
-                {s.label}
-              </button>
-            ))}
+            <div className="flex flex-col gap-1">
+              {SECTIONS.slice(0, 3).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  aria-current={s.id === section ? 'page' : undefined}
+                  onClick={() => setSection(s.id)}
+                  className="flex w-full items-center gap-2.5 rounded-xl p-2 text-start text-body font-medium text-ink-subtle transition-colors hover:bg-surface-2 hover:text-ink aria-[current=page]:bg-surface-3 aria-[current=page]:text-ink"
+                >
+                  <s.icon className="size-4 shrink-0" aria-hidden />
+                  <span className="truncate">{s.label}</span>
+                </button>
+              ))}
+            </div>
+            <div className="flex flex-col gap-1">
+              <span className="px-2 text-[11px] font-medium text-ink-tertiary">Preferences</span>
+              {SECTIONS.slice(3).map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  aria-current={s.id === section ? 'page' : undefined}
+                  onClick={() => setSection(s.id)}
+                  className="flex w-full items-center gap-2.5 rounded-xl p-2 text-start text-body font-medium text-ink-subtle transition-colors hover:bg-surface-2 hover:text-ink aria-[current=page]:bg-surface-3 aria-[current=page]:text-ink"
+                >
+                  <s.icon className="size-4 shrink-0" aria-hidden />
+                  <span className="truncate">{s.label}</span>
+                </button>
+              ))}
+            </div>
             {userId && (
-              <div className="mt-auto border-t border-hairline px-2 pt-3 pb-1">
-                <div className="text-[11px] font-medium tracking-wide text-ink-subtle uppercase">
-                  BRAIN User ID
-                </div>
+              <div className="mt-auto rounded-2xl border border-hairline bg-surface-2 p-2.5">
+                <div className="text-[11px] font-medium text-ink-subtle">BRAIN User ID</div>
                 <button
                   type="button"
                   onClick={() => {
@@ -108,7 +123,7 @@ export function SettingsDialog() {
                     toast.success(`Copied ${userId}`)
                   }}
                   title="Click to copy User ID"
-                  className="mt-1 flex w-full items-center justify-between rounded-md border border-hairline bg-surface-2 px-2 py-1 text-left font-mono text-caption font-medium text-ink transition-colors hover:border-hairline-strong"
+                  className="mt-1 flex w-full items-center justify-between rounded-lg border border-hairline bg-surface-1 px-2.5 py-1 text-left font-mono text-caption font-medium text-ink transition-colors hover:border-hairline-strong"
                 >
                   <span>{userId}</span>
                   <span className="text-[10px] text-ink-subtle">Copy</span>
@@ -119,24 +134,33 @@ export function SettingsDialog() {
               </div>
             )}
           </nav>
-          <div
-            ref={content}
-            tabIndex={-1}
-            className="relative min-h-0 flex-1 overflow-y-auto px-6 py-5 outline-none"
-          >
-            <BDialog.Close
-              render={
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Close settings"
-                  className="absolute top-3 right-3"
-                />
-              }
+          <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex shrink-0 items-center justify-between px-8 pt-7 pb-3">
+              <div>
+                <h2 className="text-lg font-medium text-ink">
+                  {SECTIONS.find((s) => s.id === section)?.label}
+                </h2>
+                <p className="text-body-compact text-ink-subtle">{ABOUT[section]}</p>
+              </div>
+              <BDialog.Close
+                render={
+                  <button
+                    type="button"
+                    aria-label="Close settings"
+                    className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-surface-2 text-ink-muted transition-colors hover:bg-surface-3 hover:text-ink"
+                  />
+                }
+              >
+                <XIcon className="size-4" />
+              </BDialog.Close>
+            </div>
+            <div
+              ref={content}
+              tabIndex={-1}
+              className="min-h-0 flex-1 overflow-y-auto px-8 pb-8 outline-none"
             >
-              <XIcon />
-            </BDialog.Close>
-            <Section id={section} />
+              <Section id={section} />
+            </div>
           </div>
         </BDialog.Popup>
       </BDialog.Portal>
@@ -157,30 +181,29 @@ function Section({ id }: { id: SectionId }) {
   const saved = usePreferences()
   const save = useSavePreferences()
   const current = saved.data
-  const title = SECTIONS.find((s) => s.id === id)?.label ?? ''
   const change = (patch: Partial<Preferences>) => current && save.mutate({ ...current, ...patch })
 
   return (
-    <section className="flex flex-col gap-1">
-      <h2 className="pr-10 text-title font-medium text-ink">{title}</h2>
-      <p className="text-body-compact text-ink-subtle">{ABOUT[id]}</p>
-      <div className="mt-3 flex flex-col">
-        {id === 'appearance' ? (
-          <AppearanceRows />
-        ) : saved.isError ? (
+    <section className="rounded-2xl border border-hairline bg-surface-1 px-4">
+      {id === 'appearance' ? (
+        <AppearanceRows />
+      ) : saved.isError ? (
+        <div className="py-4">
           <ErrorNotice error={saved.error} title="Settings could not load" />
-        ) : !current ? (
+        </div>
+      ) : !current ? (
+        <div className="py-4">
           <Skeleton className="h-14" label="Loading settings" />
-        ) : id === 'simulations' ? (
-          <SimulationRows current={current} change={change} />
-        ) : id === 'tasks' ? (
-          <TaskRows current={current} change={change} />
-        ) : id === 'alphas' ? (
-          <AlphaRows current={current} change={change} />
-        ) : (
-          <UpdateRows current={current} change={change} />
-        )}
-      </div>
+        </div>
+      ) : id === 'simulations' ? (
+        <SimulationRows current={current} change={change} />
+      ) : id === 'tasks' ? (
+        <TaskRows current={current} change={change} />
+      ) : id === 'alphas' ? (
+        <AlphaRows current={current} change={change} />
+      ) : (
+        <UpdateRows current={current} change={change} />
+      )}
     </section>
   )
 }
@@ -758,7 +781,7 @@ function SettingRow({
   const id = useId()
   const labels = { 'aria-labelledby': `${id}-title`, 'aria-describedby': `${id}-about` }
   return (
-    <div className="flex flex-col gap-3 border-t border-hairline py-4">
+    <div className="flex flex-col gap-3 border-t border-hairline py-4 first:border-t-0">
       <div className={stacked ? 'flex flex-col gap-3' : 'flex items-start justify-between gap-6'}>
         <div className="flex min-w-0 flex-col gap-0.5">
           <span id={`${id}-title`} className="text-body font-medium text-ink">

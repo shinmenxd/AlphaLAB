@@ -1,0 +1,1 @@
+import{n as e}from"./useMatch-Cti-OOTw.js";function t(t){return e(t,`search`)}export{t};

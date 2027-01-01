@@ -22,7 +22,6 @@ import {
   OPTIONS,
   type Option,
   sortValue,
-  submittableTier,
 } from './columns'
 import type { AlphaTableRow } from './row'
 
@@ -160,14 +159,9 @@ export function sortAlphas<T extends AlphaTableRow>(
   })
 }
 
-export const PASSING_ROW = 'bg-pnl-positive-tint'
+export const PASSING_ROW = ''
 
-export const passingRow = (r: AlphaTableRow) => {
-  const tier = submittableTier(r)
-  if (tier === 'power-pool') return 'tier-row-power-pool'
-  if (tier === 'regular') return 'tier-row-regular'
-  return undefined
-}
+export const passingRow = (_r: AlphaTableRow) => undefined
 
 export function AlphaTable({
   view,

@@ -204,8 +204,8 @@ export function SpcScreen() {
   return (
     <Page>
       <PageHeader
-        title="SPC Lab"
-        description="Research, validate, and export equity prompts for the Systematic Predictions Challenge."
+        title="Systematic Problem Competition"
+        description="Research, validate, and export equity prompts for the Systematic Problem Competition (SPC)."
       />
       <Notice tone="warn">
         Research mode. Official eligibility, rank, and PnL are unavailable here. Verify current

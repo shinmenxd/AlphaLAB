@@ -1,0 +1,1 @@
+import{t}from"./react-QDGamRvR.js";import{n}from"./middleware-BPZ7TP3F.js";import{t as e}from"./tabs-ZPOXSkw3.js";import{t as r}from"./lab-task-CiYnrFfk.js";var i=t()(n(()=>r,{name:`alpha-labs-search-lab`,version:2,migrate:(t,n)=>{let{decay:e=0,...r}=t;return{...r,...n<1?{cores:null}:{},decays:String(e)}}}));e(i);export{i as t};

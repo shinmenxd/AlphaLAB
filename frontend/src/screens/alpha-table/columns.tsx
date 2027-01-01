@@ -201,34 +201,25 @@ export function submittableTier(r: AlphaTableRow): 'power-pool' | 'regular' | 'u
 
 const SUBMITTABLE_PILL: Record<
   'power-pool' | 'regular' | 'unsubmittable',
-  { label: string; rank: number; style: React.CSSProperties }
+  { label: string; rank: number; dot: string; title: string }
 > = {
   'power-pool': {
     label: 'Power Pool',
     rank: 2,
-    style: {
-      backgroundColor: 'var(--spec-tier-power-bg)',
-      color: 'var(--spec-tier-power-text)',
-      borderColor: 'var(--spec-tier-power-edge)',
-    },
+    dot: 'bg-ink',
+    title: 'Eligible for Power Pool submission',
   },
   regular: {
     label: 'Regular',
     rank: 1,
-    style: {
-      backgroundColor: 'var(--spec-tier-regular-bg)',
-      color: 'var(--spec-tier-regular-text)',
-      borderColor: 'var(--spec-tier-regular-edge)',
-    },
+    dot: 'bg-ink-muted',
+    title: 'Eligible for Regular submission',
   },
   unsubmittable: {
-    label: 'unsubmit',
+    label: "Failed — can't submit",
     rank: 0,
-    style: {
-      backgroundColor: 'transparent',
-      color: 'var(--color-ink-subtle)',
-      borderColor: 'var(--color-hairline)',
-    },
+    dot: 'bg-ink-tertiary',
+    title: "Regular power pool failed, we can't submit it",
   },
 }
 
@@ -238,16 +229,17 @@ export const OPTIONS: Option[] = [
     value: (r) => r.alphaId,
     cell: (r) => <span className="num text-ink">{r.alphaId ?? DASH}</span>,
   }),
-  option('Summary', 'submittable', 'Submittable', {
-    width: '148px',
+  option('Summary', 'submittable', 'Status', {
+    width: '128px',
     value: (r) => SUBMITTABLE_PILL[submittableTier(r)].rank,
     cell: (r) => {
       const cfg = SUBMITTABLE_PILL[submittableTier(r)]
       return (
         <span
-          className="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap"
-          style={cfg.style}
+          title={cfg.title}
+          className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-2 px-2.5 py-0.5 text-[11px] font-medium whitespace-nowrap text-ink"
         >
+          <span className={`size-1.5 shrink-0 rounded-full ${cfg.dot}`} aria-hidden />
           {cfg.label}
         </span>
       )

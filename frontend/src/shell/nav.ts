@@ -1,4 +1,5 @@
 import {
+  BarChart3Icon,
   BotMessageSquareIcon,
   BrainCircuitIcon,
   BriefcaseBusinessIcon,
@@ -9,6 +10,7 @@ import {
   LayoutDashboardIcon,
   ListChecksIcon,
   RefreshCwIcon,
+  SparklesIcon,
   TargetIcon,
   TrophyIcon,
   WrenchIcon,
@@ -47,13 +49,19 @@ export const TOOL_TABS = [
 export const NAV = [
   {
     to: '/dashboard',
-    group: '',
+    group: 'Overview',
     label: 'Dashboard',
     icon: LayoutDashboardIcon,
   },
   {
+    to: '/overview',
+    group: 'Overview',
+    label: 'Overview',
+    icon: BarChart3Icon,
+  },
+  {
     to: '/matrix',
-    group: '',
+    group: 'Overview',
     label: 'Simulation Matrix',
     icon: Grid3x3Icon,
   },
@@ -80,13 +88,13 @@ export const NAV = [
   {
     to: '/spc',
     group: 'Laboratory',
-    label: 'SPC Lab',
-    icon: FlaskConicalIcon,
+    label: 'SPC',
+    icon: SparklesIcon,
   },
   {
     to: '/sandbox',
     group: 'Laboratory',
-    label: 'Alpha Chatbox',
+    label: 'Chatbox',
     icon: BotMessageSquareIcon,
   },
   {
@@ -105,7 +113,7 @@ export const NAV = [
   {
     to: '/decision-maker',
     group: 'Results',
-    label: 'Decision Maker',
+    label: 'Analysis',
     icon: TargetIcon,
   },
   {
@@ -129,7 +137,7 @@ export const NAV = [
   {
     to: '/sync',
     group: 'BRAIN',
-    label: 'Sync Datasets',
+    label: 'Market',
     icon: RefreshCwIcon,
   },
   {

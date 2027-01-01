@@ -29,6 +29,12 @@ const dashboard = createRoute({
   component: lazyRouteComponent(() => import('@/screens/dashboard'), 'DashboardScreen'),
 })
 
+const overview = createRoute({
+  getParentRoute: () => root,
+  path: '/overview',
+  component: lazyRouteComponent(() => import('@/screens/dashboard/overview'), 'OverviewScreen'),
+})
+
 const matrix = createRoute({
   getParentRoute: () => root,
   path: '/matrix',
@@ -269,6 +275,7 @@ const login = createRoute({
 const routeTree = root.addChildren([
   index,
   dashboard,
+  overview,
   matrix,
   data,
   labs.addChildren([
